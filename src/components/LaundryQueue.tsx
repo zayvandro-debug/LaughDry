@@ -114,7 +114,7 @@ export const LaundryQueue: React.FC<LaundryQueueProps> = ({
 
   const handleClearAllActiveQueue = () => {
     if (confirm("Apakah Anda yakin ingin menghapus semua antrean cucian aktif di cabang ini?")) {
-      const remainingOrders = orders.filter(o => o.branchId !== currentUser.branchId || o.status === OrderStatus.SELESAI || o.status === OrderStatus.DIBATALKAN);
+      const remainingOrders = orders.filter(o => o.branchId !== currentUser.branchId || o.status === OrderStatus.SELESAI || o.status === OrderStatus.DIBATALKAN || o.status === OrderStatus.DIHAPUS);
       LaughDryDatabase.saveOrders(remainingOrders);
       setOrders(remainingOrders);
       LaughDryDatabase.logActivity(

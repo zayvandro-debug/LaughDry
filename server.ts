@@ -286,24 +286,20 @@ async function startServer() {
   // ==========================================
   // VITE DEVELOPMENT MIDDLEWARE & STATIC SERVING
   // ==========================================
-  const isCloudRun = Boolean(process.env.K_SERVICE || process.env.K_REVISION || process.env.CLOUD_RUN_JOB);
-  const isProduction = process.env.NODE_ENV === "production" || isCloudRun;
+  const distPath = path.resolve(__dirname, "dist");
+  const distIndexPath = path.join(distPath, "index.html");
+  const isDevMode = process.env.NODE_ENV === "development";
+  const isProduction = process.env.NODE_ENV === "production" || (!isDevMode && fs.existsSync(distIndexPath));
 
   if (isProduction) {
     // Production static serving
-    const distPath = path.resolve(__dirname, "dist");
-    const indexPath = path.join(distPath, "index.html");
     app.use(express.static(distPath));
     app.get("*", (req, res) => {
       if (req.path.startsWith("/api/")) {
         return res.status(404).json({ error: "Endpoint not found" });
       }
-      if (fs.existsSync(indexPath)) {
-        return res.sendFile(indexPath);
-      }
-      const rootIndex = path.resolve(__dirname, "index.html");
-      if (fs.existsSync(rootIndex)) {
-        return res.sendFile(rootIndex);
+      if (fs.existsSync(distIndexPath)) {
+        return res.sendFile(distIndexPath);
       }
       res.status(404).send("Application build not found");
     });

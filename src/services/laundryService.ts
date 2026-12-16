@@ -429,17 +429,17 @@ export class LaundryService {
       const expenses = await this.getExpenses();
 
       const totalRevenue = orders
-        .filter(o => o.paymentStatus === 'Lunas')
+        .filter(o => o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS)
         .reduce((sum, o) => sum + o.totalAmount, 0);
 
       const expenseSum = expenses.reduce((sum, e) => sum + e.amount, 0);
-      const orderCount = orders.length;
+      const orderCount = orders.filter(o => o.status !== OrderStatus.DIHAPUS).length;
 
       const completedOrders = orders.filter(o => o.status === OrderStatus.SELESAI).length;
       const completionRate = orderCount > 0 ? (completedOrders / orderCount) * 100 : 0;
 
       const activeQueueCount = orders.filter(o => 
-        o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN
+        o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS
       ).length;
 
       // Status aggregations
@@ -450,7 +450,7 @@ export class LaundryService {
 
       // Simple category breakdown
       const kiloanRev = orders
-        .filter(o => o.paymentStatus === 'Lunas')
+        .filter(o => o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS)
         .reduce((sum, o) => {
           const kiloanItems = o.items.filter(item => item.serviceName.toLowerCase().includes('kiloan') || item.serviceName.toLowerCase().includes('kg'));
           return sum + kiloanItems.reduce((s, i) => s + i.subtotal, 0);
@@ -550,11 +550,16 @@ export class LaundryService {
       callback(notifs);
     }, (error) => {
       if (unsubscribed) return;
-      console.warn("Error listening to push notifications with orderBy, falling back to unordered listener:", error);
+      const errCode = (error as any)?.code || '';
       const errMsg = (error?.message || '').toLowerCase();
       if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
         setFirebaseQuotaExceeded();
       }
+      if (errCode === 'permission-denied' || errMsg.includes('missing or insufficient permissions')) {
+        console.warn("Push notification listener permission denied for path:", `${parent}/push_notifications`);
+        return;
+      }
+      console.warn("Error listening to push notifications with orderBy, falling back to unordered listener:", error);
       
       // Fallback to unordered listener
       try {

@@ -167,10 +167,38 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
   });
 
   const [currentPage, setCurrentPage] = useState(1);
-  const itemsPerPage = 8;
-  const totalPages = Math.ceil(filteredBranchExps.length / itemsPerPage) || 1;
+  const [sortBy, setSortBy] = useState<'date' | 'amount' | 'category'>('date');
+  const [sortDir, setSortDir] = useState<'desc' | 'asc'>('desc');
+
+  const handleSortChange = (field: 'date' | 'amount' | 'category') => {
+    if (sortBy === field) {
+      setSortDir(prev => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setSortBy(field);
+      setSortDir(field === 'category' ? 'asc' : 'desc');
+    }
+    setCurrentPage(1);
+  };
+
+  const sortedBranchExps = [...filteredBranchExps].sort((a, b) => {
+    const dir = sortDir === 'asc' ? 1 : -1;
+    if (sortBy === 'amount') {
+      return ((Number(a.amount) || 0) - (Number(b.amount) || 0)) * dir;
+    }
+    if (sortBy === 'category') {
+      const catCmp = (a.category || '').localeCompare(b.category || '', 'id-ID');
+      if (catCmp !== 0) return catCmp * dir;
+      return new Date(b.date).getTime() - new Date(a.date).getTime();
+    }
+    const timeDiff = new Date(a.date).getTime() - new Date(b.date).getTime();
+    return timeDiff * dir;
+  });
+
+  const itemsPerPage = 20;
+  const totalPages = Math.ceil(sortedBranchExps.length / itemsPerPage) || 1;
   const safePage = Math.min(currentPage, totalPages);
-  const paginatedExpenses = filteredBranchExps.slice((safePage - 1) * itemsPerPage, safePage * itemsPerPage);
+  const paginatedExpenses = sortedBranchExps.slice((safePage - 1) * itemsPerPage, safePage * itemsPerPage);
+  const weeklyExpenseTotal = sortedBranchExps.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 animate-fadeIn" id="menu-content-expense">
@@ -278,50 +306,94 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
       </div>
 
       {/* History / Summary List Side */}
-      <div className="lg:col-span-7 space-y-4">
-        <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-3">
-          <div>
-            <h3 className="text-xs font-black text-slate-800 uppercase tracking-wider">
-              Riwayat Pengeluaran Cabang ({filteredBranchExps.length})
-            </h3>
-            <p className="text-[10.5px] text-slate-400 mt-0.5 hidden md:block">Daftar biaya operasional yang tercatat untuk cabang ini dalam 1 minggu terakhir.</p>
+      <div className="lg:col-span-7 space-y-3">
+        <div className="bg-white p-3.5 sm:p-4 rounded-2xl border border-slate-200 shadow-sm space-y-2.5">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2">
+            <div>
+              <h3 className="text-xs font-black text-slate-800 uppercase tracking-wider">
+                Riwayat Pengeluaran Cabang ({sortedBranchExps.length})
+              </h3>
+              <p className="text-[10px] text-slate-400 hidden md:block">7 hari terakhir</p>
+            </div>
+            <div className="text-right shrink-0">
+              <span className="text-[9.5px] font-bold text-slate-400 block leading-none">Total 7 Hari</span>
+              <span className="text-xs font-black text-rose-600 font-mono">Rp {weeklyExpenseTotal.toLocaleString('id-ID')}</span>
+            </div>
           </div>
 
-          <div className="max-h-96 overflow-y-auto space-y-2 pr-1">
+          {/* Sort By Controls */}
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Urutkan (Sort by):</span>
+            <div className="flex items-center gap-1 flex-wrap">
+              {[
+                { key: 'date' as const, label: 'Tanggal' },
+                { key: 'amount' as const, label: 'Jumlah' },
+                { key: 'category' as const, label: 'Kategori' }
+              ].map((opt) => {
+                const isActive = sortBy === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    onClick={() => handleSortChange(opt.key)}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-bold transition flex items-center gap-1 cursor-pointer border ${
+                      isActive
+                        ? 'bg-slate-800 text-white border-slate-800 shadow-2xs'
+                        : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    {isActive && (
+                      <span className="text-[9px] text-sky-300 font-black">
+                        {sortDir === 'desc' ? '↓' : '↑'}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="max-h-[460px] lg:max-h-[540px] overflow-y-auto divide-y divide-slate-100 pr-1">
             {filteredBranchExps.length === 0 ? (
-              <div className="py-12 text-center text-xs text-slate-400 font-medium whitespace-normal bg-slate-50 rounded-2xl border border-dashed border-slate-200">
+              <div className="py-10 text-center text-xs text-slate-400 font-medium whitespace-normal bg-slate-50 rounded-xl border border-dashed border-slate-200">
                 Belum ada pengeluaran rutin tercatat dalam 1 minggu terakhir.
               </div>
             ) : (
               paginatedExpenses.map(exp => (
-                <div key={exp.id} className={`p-3 border rounded-xl hover:border-slate-300 transition-all flex items-center justify-between gap-3 text-xs ${editingExpense?.id === exp.id ? 'bg-amber-50/50 border-amber-200' : 'bg-white border-slate-150'}`}>
+                <div
+                  key={exp.id}
+                  className={`py-1.5 px-2 transition-colors flex items-center justify-between gap-2 ${
+                    editingExpense?.id === exp.id ? 'bg-amber-50/70 rounded-lg' : 'hover:bg-slate-50/80'
+                  }`}
+                >
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5 flex-wrap">
-                      <span className="font-extrabold text-slate-800 text-[11.5px]">{exp.description}</span>
-                      <span className="bg-slate-100 text-slate-655 text-[9px] font-black px-1.5 py-0.25 rounded-md uppercase tracking-tight border border-slate-200">
-                        🏷️ {exp.category}
-                      </span>
-                      <span className={`text-[9.5px] font-black px-1.5 py-0.25 rounded-md uppercase tracking-tight border ${
-                        exp.paymentMethod === 'QRIS'
-                           ? 'bg-purple-50 text-purple-700 border-purple-200'
-                           : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      }`}>
-                        {exp.paymentMethod === 'QRIS' ? '📱 QRIS' : '💵 Cash'}
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="font-bold text-slate-800 text-[11px] truncate">{exp.description}</span>
+                      <span className="bg-slate-100 text-slate-600 text-[9px] font-semibold px-1.5 py-0.5 rounded shrink-0">
+                        {exp.category}
                       </span>
                     </div>
-                    <div className="text-[10px] text-slate-400 mt-1 font-semibold flex items-center gap-1.5 flex-wrap">
-                      <span>📅 {new Date(exp.date).toLocaleDateString('id-ID', { dateStyle: 'medium' })}</span>
+                    <div className="text-[9.5px] text-slate-400 font-medium flex items-center gap-1.5 truncate mt-0.5">
+                      <span>{new Date(exp.date).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' })}</span>
                       <span>&bull;</span>
-                      <span>Oleh: {exp.recordedBy}</span>
+                      <span className={exp.paymentMethod === 'QRIS' ? 'text-purple-600 font-semibold' : 'text-emerald-600 font-semibold'}>
+                        {exp.paymentMethod === 'QRIS' ? 'QRIS' : 'Cash'}
+                      </span>
+                      <span>&bull;</span>
+                      <span className="truncate">{exp.recordedBy}</span>
                     </div>
                   </div>
-                  <div className="flex items-center gap-2 text-right shrink-0 font-sans">
-                    <span className="font-black text-rose-650 text-sm">Rp {exp.amount.toLocaleString()}</span>
-                    <div className="flex items-center gap-1">
+
+                  <div className="flex items-center gap-1.5 shrink-0 font-sans">
+                    <span className="font-extrabold text-rose-600 text-[11.5px] font-mono whitespace-nowrap">
+                      Rp {exp.amount.toLocaleString('id-ID')}
+                    </span>
+                    <div className="flex items-center gap-0.5">
                       <button
                         type="button"
                         onClick={() => startEditExpense(exp)}
-                        className="p-1 bg-slate-50 hover:bg-sky-50 text-sky-600 border border-slate-150 rounded-lg transition text-[11px] cursor-pointer"
+                        className="w-6 h-6 flex items-center justify-center hover:bg-sky-50 text-sky-600 rounded-md transition text-[10.5px] cursor-pointer"
                         title="Edit Pengeluaran"
                       >
                         ✏️
@@ -329,7 +401,7 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
                       <button
                         type="button"
                         onClick={() => setDeleteConfirmExpense(exp)}
-                        className="p-1 px-1.8 bg-red-50 hover:bg-red-105 text-red-650 border border-slate-150 rounded-lg transition text-[11px] cursor-pointer"
+                        className="w-6 h-6 flex items-center justify-center hover:bg-rose-50 text-rose-500 rounded-md transition text-[11px] font-bold cursor-pointer"
                         title="Hapus Pengeluaran"
                       >
                         ✕

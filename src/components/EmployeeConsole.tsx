@@ -581,8 +581,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         }
 
         case 'total_charge': {
+          const isLunasOrDP = invoice.paymentStatus === 'Lunas' || invoice.paymentStatus === 'Bayar DP';
           t += justifyRowPrefix(showPfx ? "TOTAL BIAYA" : "TOTAL", `Rp ${(invoice.totalAmount || 0).toLocaleString('id-ID')}`, 32) + "\n";
-          t += justifyRowPrefix("Metode Bayar", invoice.paymentMethod || 'Cash', 32) + "\n";
+          if (isLunasOrDP && invoice.paymentMethod) {
+            t += justifyRowPrefix("Metode Bayar", invoice.paymentMethod, 32) + "\n";
+          }
           t += justifyRowPrefix("Status Bayar", invoice.paymentStatus || 'Belum Lunas', 32) + "\n";
           if (invoice.paymentStatus === 'Bayar DP') {
             const dpVal = invoice.paidAmount || invoice.downPaymentAmount || 0;
@@ -787,13 +790,20 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   const [kiloanWeightModalService, setKiloanWeightModalService] = useState<Service | null>(null);
   const [kiloanWeightInputText, setKiloanWeightInputText] = useState<string>("3.0");
 
-  // New Catalog Service details and real-time Midtrans QRIS status tracking states
+  // New Catalog Service details, QRIS tracking, and deferred new transaction draft state
   const [selectedCatalogService, setSelectedCatalogService] = useState<Service | null>(null);
   const [activeServiceGroupName, setActiveServiceGroupName] = useState<string | null>(null);
   const [midtransQrCodeUrl, setMidtransQrCodeUrl] = useState<string | null>(null);
   const [midtransTransactionId, setMidtransTransactionId] = useState<string | null>(null);
   const [midtransStatus, setMidtransStatus] = useState<'idle' | 'generating' | 'pending' | 'settlement' | 'expired'>('idle');
   const [midtransTimerSec, setMidtransTimerSec] = useState<number>(0);
+  const [pendingNewTransaction, setPendingNewTransaction] = useState<{
+    order: Order;
+    updatedCustomers: Customer[];
+    filteredDeposits?: ReturnType<typeof LaughDryDatabase.getDeposits>;
+    auditAction: string;
+    auditDetails: string;
+  } | null>(null);
 
   // Perfume option state
   const [perfumeSelection, setPerfumeSelection] = useState<string>('Floral');
@@ -913,11 +923,17 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   // Delete & Transition Confirm Modals
   const [showDeleteConfirmOrderModal, setShowDeleteConfirmOrderModal] = useState(false);
   const [deletingOrderId, setDeletingOrderId] = useState<string | null>(null);
+  const [deleteReason, setDeleteReason] = useState('');
+  const [deleteReasonError, setDeleteReasonError] = useState('');
   const [readyOrderToNotify, setReadyOrderToNotify] = useState<Order | null>(null);
 
   // 5 Menu POS Navigation State
   const [activeMenuTab, setActiveMenuTab] = useState<'input_transaksi' | 'antrean_cucian' | 'transaksi_selesai' | 'manajemen_pelanggan' | 'input_pengeluaran' | 'absensi_harian'>('input_transaksi');
   const [showKebabMenu, setShowKebabMenu] = useState(false);
+  const [selesaiSubView, setSelesaiSubView] = useState<'completed' | 'deleted'>('completed');
+  const [showSelesaiMoreMenu, setShowSelesaiMoreMenu] = useState(false);
+  const [deletedSearchQuery, setDeletedSearchQuery] = useState('');
+  const [deletedSelectedMonth, setDeletedSelectedMonth] = useState('all');
   
   // New filter & search states for Laundry Queue / Completed Transactions
   const [queueSearchQuery, setQueueSearchQuery] = useState('');
@@ -937,8 +953,15 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   }, [queueSearchQuery, queueServiceFilter, processGroupBy, activeMenuTab]);
 
   useEffect(() => {
+    if (activeMenuTab !== 'transaksi_selesai') {
+      setSelesaiSubView('completed');
+      setShowSelesaiMoreMenu(false);
+    }
+  }, [activeMenuTab]);
+
+  useEffect(() => {
     setCompletedLimit(50);
-  }, [completedSearchQuery, completedSelectedMonth, completedStartDate, completedEndDate, activeMenuTab]);
+  }, [completedSearchQuery, completedSelectedMonth, completedStartDate, completedEndDate, activeMenuTab, selesaiSubView]);
 
   useEffect(() => {
     return () => {
@@ -2384,40 +2407,139 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       return c;
     });
 
-    LaughDryDatabase.saveCustomers(updatedCustomers);
-    setCustomers(updatedCustomers);
+    let filteredDepositsToSave: ReturnType<typeof LaughDryDatabase.getDeposits> | undefined;
+    const isUsingDepositForPayment =
+      (finalPaymentStatus === 'Lunas' && paymentMethod === 'Deposit') ||
+      (finalPaymentStatus === 'Bayar DP' && dpPaymentMethod === 'Deposit');
 
-    if (paymentMethod === 'Deposit' || (isEditingExisting && existingOrder && existingOrder.paymentMethod === 'Deposit')) {
+    if (isUsingDepositForPayment || (isEditingExisting && existingOrder && existingOrder.paymentMethod === 'Deposit')) {
       const activeMutations = LaughDryDatabase.getDeposits();
       let filteredMutations = activeMutations.filter(m => m.invoiceReference !== invoiceNum);
 
-      if (paymentMethod === 'Deposit') {
+      if (isUsingDepositForPayment) {
         const usageMut = {
           id: `mut-${Date.now()}`,
           customerId: selectedCustomer.id,
           customerName: selectedCustomer.name,
           type: 'use' as 'use',
-          amount: totalCartAmount,
+          amount: finalPaidAmount,
           balanceAfter: (updatedCustomers.find(c => c.id === selectedCustomer.id)?.depositBalance) || 0,
           date: new Date().toISOString(),
           invoiceReference: invoiceNum
         };
         filteredMutations = [usageMut, ...filteredMutations];
       }
-      LaughDryDatabase.saveDeposits(filteredMutations);
+      filteredDepositsToSave = filteredMutations;
     }
 
-    // Save Order List
-    let activeOrders;
     if (isEditingExisting) {
-      activeOrders = orders.map(o => o.id === orderId ? newOrder : o);
+      LaughDryDatabase.saveCustomers(updatedCustomers);
+      setCustomers(updatedCustomers);
+      if (filteredDepositsToSave) {
+        LaughDryDatabase.saveDeposits(filteredDepositsToSave);
+      }
+
+      const activeOrders = orders.map(o => o.id === orderId ? newOrder : o);
+      LaughDryDatabase.saveOrders(activeOrders);
+      setOrders(activeOrders);
+
+      if (newOrder.paymentStatus === 'Lunas') {
+        try {
+          LaundryService.triggerPushNotification({
+            title: `Transaksi POS: ${newOrder.invoiceNumber}`,
+            body: `Kasir ${currentUser.name} menyelesaikan transaksi ${newOrder.invoiceNumber} senilai Rp ${newOrder.totalAmount.toLocaleString('id-ID')} (${newOrder.paymentMethod}) secara Lunas.`,
+            invoiceNumber: newOrder.invoiceNumber,
+            amount: newOrder.totalAmount,
+            cashierName: currentUser.name
+          });
+        } catch (e) {
+          console.error("FCM Push trigger failed:", e);
+        }
+      }
+
+      LaughDryDatabase.logActivity(
+        currentUser.id,
+        currentUser.name,
+        currentUser.role,
+        'ORDER_EDIT',
+        `Mengedit transaksi kasir ${invoiceNum} menjadi Rp ${totalCartAmount.toLocaleString()} via ${finalPaymentMethod}`
+      );
+
+      setActiveInvoice(newOrder);
+      setShowCheckoutConfirmModal(false);
+
+      if (isAutoPrintEnabled) {
+        handlePrintTrigger(newOrder);
+        setShowInvoiceChoiceModal(false);
+        showToast(`🖨️ [AUTO-PRINT] Silakan pilih template struk untuk ${invoiceNum}!`);
+      } else {
+        setShowInvoiceChoiceModal(true);
+      }
+
+      setSelectedCustomer(updatedCustomers.find(c => c.id === selectedCustomer.id) || null);
+      loadDB();
+      showToast(`Order ${invoiceNum} Sukses Diperbarui!`);
     } else {
-      activeOrders = [...orders, newOrder];
+      // Transaksi baru ditahan sementara di pendingNewTransaction sampai kasir menekan tombol "Selesai"
+      setPendingNewTransaction({
+        order: newOrder,
+        updatedCustomers,
+        filteredDeposits: filteredDepositsToSave,
+        auditAction: 'ORDER_CREATE',
+        auditDetails: `Membuat transaksi kasir ${invoiceNum} sebesar Rp ${totalCartAmount.toLocaleString()} via ${finalPaymentMethod}`
+      });
+      setActiveInvoice(newOrder);
+      setShowCheckoutConfirmModal(false);
+
+      if (isAutoPrintEnabled) {
+        handlePrintTrigger(newOrder);
+        setShowInvoiceChoiceModal(false);
+        showToast(`🖨️ [AUTO-PRINT] Pilih template & klik Selesai untuk memasukkan ${invoiceNum} ke antrean.`);
+      } else {
+        setShowInvoiceChoiceModal(true);
+      }
     }
+  };
+
+  const resetNewTransactionForm = () => {
+    setCartItems([]);
+    setNotes('');
+    setManualDiscountVal(0);
+    setManualDiscountType('nominal');
+    setCarrierBagDiscountChecked(false);
+    setIsLoyaltyRedeemed(false);
+    setActiveInvoice(null);
+    setSelectedCustomer(null);
+    setSelectedCustomerId('');
+    setPerfumeSelection(perfumes[0]?.name || 'Floral');
+    setCustomEntryDate('');
+    setCustomCompletionDate('');
+    setPaidStatus('Belum Lunas');
+    setPaymentMethod('Cash');
+    setDpAmountInput('');
+    setDpPaymentMethod('Cash');
+  };
+
+  const finalizePendingNewTransaction = () => {
+    if (!pendingNewTransaction) return;
+    const { order: newOrder, updatedCustomers, filteredDeposits, auditAction, auditDetails } = pendingNewTransaction;
+
+    LaughDryDatabase.saveCustomers(updatedCustomers);
+    setCustomers(updatedCustomers);
+
+    if (filteredDeposits) {
+      LaughDryDatabase.saveDeposits(filteredDeposits);
+    }
+
+    const latestOrders = LaughDryDatabase.getOrders();
+    const alreadyExists = latestOrders.some(o => o.id === newOrder.id);
+    const activeOrders = alreadyExists
+      ? latestOrders.map(o => o.id === newOrder.id ? newOrder : o)
+      : [...latestOrders, newOrder];
+
     LaughDryDatabase.saveOrders(activeOrders);
     setOrders(activeOrders);
 
-    // Trigger FCM real-time push notification if payment completed / cashier completed transaction
     if (newOrder.paymentStatus === 'Lunas') {
       try {
         LaundryService.triggerPushNotification({
@@ -2433,35 +2555,26 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     }
 
     LaughDryDatabase.logActivity(
-      currentUser.id, 
-      currentUser.name, 
-      currentUser.role, 
-      isEditingExisting ? 'ORDER_EDIT' : 'ORDER_CREATE', 
-      isEditingExisting 
-        ? `Mengedit transaksi kasir ${invoiceNum} menjadi Rp ${totalCartAmount.toLocaleString()} via ${paymentMethod}`
-        : `Membuat transaksi kasir ${invoiceNum} sebesar Rp ${totalCartAmount.toLocaleString()} via ${paymentMethod}`
+      currentUser.id,
+      currentUser.name,
+      currentUser.role,
+      auditAction,
+      auditDetails
     );
 
-    // Set Active invoice for printer / whatsapp receipt modals
-    setActiveInvoice(newOrder);
-    setShowCheckoutConfirmModal(false);
-
-    if (isAutoPrintEnabled) {
-      handlePrintTrigger(newOrder);
-      setShowInvoiceChoiceModal(false);
-      showToast(`🖨️ [AUTO-PRINT] Silakan pilih template struk untuk ${invoiceNum}!`);
-    } else {
-      setShowInvoiceChoiceModal(true);
-    }
-
-    // Keep inputs for cashier to re-edit if needed. Updating selected customer details
-    setSelectedCustomer(updatedCustomers.find(c => c.id === selectedCustomer.id) || null);
-
+    setPendingNewTransaction(null);
+    setShowInvoiceChoiceModal(false);
+    setShowTemplateChoiceModal(false);
+    setShowThermalReceiptModal(false);
+    setShowProcessSuccessModal(false);
+    setWhatsAppPreviewModal(prev => ({ ...prev, isOpen: false }));
+    resetNewTransactionForm();
     loadDB();
-    showToast(`Order ${invoiceNum} Sukses Terrekam!`);
+    triggerConfetti();
+    showToast(`✅ Order ${newOrder.invoiceNumber} Selesai & Masuk ke Antrean!`);
   };
 
-  // Midtrans Dynamic QRIS Payment generator & status tracker
+  // QRIS Payment generator tanpa gateway Midtrans
   const midtransPollingRef = React.useRef<any>(null);
 
   useEffect(() => {
@@ -2472,75 +2585,22 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     };
   }, []);
 
-  const generateMidtransQRIS = async () => {
+  const openLocalQRISPayment = () => {
     if (midtransPollingRef.current) {
       clearInterval(midtransPollingRef.current);
+      midtransPollingRef.current = null;
     }
 
-    setMidtransStatus('generating');
-    setMidtransQrCodeUrl(null);
-    setMidtransTransactionId(null);
-    
-    // Total Amount must be positive
     const amountToCharge = totalCartAmount;
+    const localTxId = `QRIS-${Date.now().toString().slice(-6)}`;
+    const qrPayload = `QRIS|LAUGHDRY|NMID:${settings.qrisMerchantId || 'LAUGHDRY'}|TOTAL:${amountToCharge}|CUST:${selectedCustomer ? selectedCustomer.name : 'Pelanggan Umum'}`;
+    const qrUrl = settings.qrisStaticQrUrl && settings.qrisStaticQrUrl.trim() !== ''
+      ? settings.qrisStaticQrUrl
+      : `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qrPayload)}`;
 
-    try {
-      const parentOrderId = `LD-${Date.now()}`;
-      const res = await fetch('/api/midtrans/qris', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify({
-          orderId: parentOrderId,
-          amount: amountToCharge,
-          customerName: selectedCustomer ? selectedCustomer.name : 'Pelanggan Umum',
-          customerEmail: selectedCustomer?.phone ? `${selectedCustomer.phone}@example.com` : 'laundry.user@example.com'
-        })
-      });
-
-      const responseData = await res.json();
-      if (responseData.success) {
-        setMidtransQrCodeUrl(responseData.qrCodeUrl);
-        setMidtransTransactionId(responseData.orderId);
-        setMidtransStatus('pending');
-
-        // Silently use the alternative fallback channel if setup keys are missing, as requested for production clean release.
-
-        const intervalId = setInterval(async () => {
-          try {
-            const cleanUrl = `/api/midtrans/status/${responseData.orderId}`;
-            const checkRes = await fetch(cleanUrl);
-            const checkData = await checkRes.json();
-            
-            if (checkData.isPaid) {
-              setMidtransStatus('settlement');
-              setPaymentMethod('QRIS');
-              setPaidStatus('Lunas');
-              showToast("🟢 Pembayaran QRIS Berhasil Terverifikasi Otomatis!");
-              
-              clearInterval(intervalId);
-              midtransPollingRef.current = null;
-              
-              setTimeout(() => {
-                setShowPaymentChoiceModal(false);
-                setMidtransStatus('idle');
-              }, 2000);
-            }
-          } catch (stErr) {
-            console.error("Error polling payment status from custom server:", stErr);
-          }
-        }, 2200);
-
-        midtransPollingRef.current = intervalId;
-      } else {
-        throw new Error(responseData.message || "Endpoint error");
-      }
-    } catch (apiError: any) {
-      console.error(apiError);
-      setMidtransStatus('idle');
-      showToast(`❌ Gagal terhubung ke modul Midtrans: ${apiError.message || apiError}`);
-    }
+    setMidtransTransactionId(localTxId);
+    setMidtransQrCodeUrl(qrUrl);
+    setMidtransStatus('pending');
   };
 
   // Status transition handler
@@ -2992,17 +3052,48 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
   const handleDeleteOrder = (orderId: string) => {
     setDeletingOrderId(orderId);
+    setDeleteReason('');
+    setDeleteReasonError('');
     setShowDeleteConfirmOrderModal(true);
   };
 
-  const executeDeleteOrder = (orderId: string) => {
-    const orderToDelete = orders.find(o => o.id === orderId);
-    const remainingOrders = orders.filter(o => o.id !== orderId);
-    LaughDryDatabase.saveOrders(remainingOrders);
-    setOrders(remainingOrders);
+  const executeDeleteOrder = (orderId: string, reasonInput?: string) => {
+    const trimmedReason = (reasonInput ?? deleteReason).trim().slice(0, 500);
+    if (!trimmedReason) {
+      setDeleteReasonError('Alasan penghapusan wajib diisi sebelum menghapus transaksi.');
+      return;
+    }
 
-    if (orderToDelete) {
-      const pDeduct = orderToDelete.pointsEarned !== undefined ? orderToDelete.pointsEarned : 1;
+    const orderToDelete = orders.find(o => o.id === orderId);
+    if (!orderToDelete) {
+      setDeletingOrderId(null);
+      setDeleteReason('');
+      setDeleteReasonError('');
+      setShowDeleteConfirmOrderModal(false);
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const updatedOrders = orders.map(o => {
+      if (o.id === orderId) {
+        return {
+          ...o,
+          status: OrderStatus.DIHAPUS,
+          deleteReason: trimmedReason,
+          deletedAt: nowIso,
+          deletedBy: currentUser.name,
+          deletedFromStatus: o.status,
+          updatedAt: nowIso
+        };
+      }
+      return o;
+    });
+
+    LaughDryDatabase.saveOrders(updatedOrders);
+    setOrders(updatedOrders);
+
+    const pDeduct = orderToDelete.pointsEarned !== undefined ? orderToDelete.pointsEarned : 0;
+    if (pDeduct > 0) {
       const allCustomers = LaughDryDatabase.getCustomers();
       const updatedCustomers = allCustomers.map(c => {
         if (c.id === orderToDelete.customerId) {
@@ -3017,10 +3108,18 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       setCustomers(updatedCustomers);
     }
 
-    LaughDryDatabase.logActivity(currentUser.id, currentUser.name, currentUser.role, 'ORDER_DELETE', `Menghapus orderan id [${orderId}]`);
+    LaughDryDatabase.logActivity(
+      currentUser.id,
+      currentUser.name,
+      currentUser.role,
+      'ORDER_DELETE',
+      `Menghapus orderan ${orderToDelete.invoiceNumber} [${orderId}] dari status ${orderToDelete.status}. Alasan: ${trimmedReason}`
+    );
     loadDB();
-    showToast("Pesanan cucian berhasil dihapus!");
+    showToast(`🗑️ Transaksi ${orderToDelete.invoiceNumber} dipindahkan ke menu Hapus.`);
     setDeletingOrderId(null);
+    setDeleteReason('');
+    setDeleteReasonError('');
     setShowDeleteConfirmOrderModal(false);
   };
 
@@ -3028,7 +3127,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     if (confirm("Apakah Anda yakin ingin menghapus semua antrean cucian aktif di cabang ini?")) {
       const remainingOrders = orders.filter(o => 
         o.branchId !== currentUser.branchId || 
-        [OrderStatus.SELESAI, OrderStatus.DIBATALKAN].includes(o.status)
+        [OrderStatus.SELESAI, OrderStatus.DIBATALKAN, OrderStatus.DIHAPUS].includes(o.status)
       );
       LaughDryDatabase.saveOrders(remainingOrders);
       setOrders(remainingOrders);
@@ -3045,7 +3144,12 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     .slice(0).reverse();
 
   return (
-    <div className="space-y-3.5 pb-20 md:pb-6 -mt-3.5 md:-mt-5 font-sans" id="employee-console-root">
+    <div
+      className={`space-y-3.5 -mt-3.5 md:-mt-5 font-sans flex-1 flex flex-col ${
+        activeMenuTab === 'antrean_cucian' ? 'pb-[70px] md:pb-2' : 'pb-[76px] md:pb-6'
+      }`}
+      id="employee-console-root"
+    >
       {/* Toast Alert */}
       {toastMessage && (
         <div className="fixed top-5 right-5 z-50 flex items-center gap-2 bg-[#0F172A] border border-slate-800 text-[#38BDF8] px-4 py-3 rounded-xl shadow-2xl animate-bounce">
@@ -3157,7 +3261,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       <div className="hidden md:grid md:grid-cols-3 lg:grid-cols-6 gap-2.5 bg-slate-100 p-2 rounded-2xl border border-slate-205">
         {[
           { key: 'input_transaksi', icon: <ShoppingCart className="w-4 h-4" />, label: '📥 Input Transaksi', desc: 'Nota & kasir baru' },
-          { key: 'antrean_cucian', icon: <Clock className="w-4 h-4" />, label: '📋 Antrean Cucian', desc: 'Proses kerja & siap ambil', badge: orders.filter(o => o.branchId === currentUser.branchId && o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN).length },
+          { key: 'antrean_cucian', icon: <Clock className="w-4 h-4" />, label: '📋 Antrean Cucian', desc: 'Proses kerja & siap ambil', badge: orders.filter(o => o.branchId === currentUser.branchId && o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS).length },
           { key: 'transaksi_selesai', icon: <CheckCircle className="w-4 h-4" />, label: '✅ Transaksi Selesai', desc: 'Riwayat bulanan selesai' },
           { key: 'manajemen_pelanggan', icon: <UserCheck className="w-4 h-4" />, label: '👥 Data Pelanggan', desc: 'Loyalitas, saldo & edit', badge: customers.length },
           { key: 'input_pengeluaran', icon: <DollarSign className="w-4 h-4" />, label: '💸 Pengeluaran Rutin', desc: 'Sewa, listrik & detergen' },
@@ -4092,9 +4196,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           animate={{ opacity: 1, y: 0 }}
           exit={{ opacity: 0, y: -12 }}
           transition={{ duration: 0.2 }}
-          className="bg-white p-2.5 sm:p-5 rounded-none sm:rounded-2xl border-x-0 sm:border border-slate-150 shadow-none sm:shadow-sm space-y-4 w-full"
+          className="bg-white p-2.5 sm:p-4 rounded-none sm:rounded-2xl border-x-0 sm:border border-slate-150 shadow-none sm:shadow-sm space-y-2.5 sm:space-y-3 w-full flex-1 flex flex-col"
         >
-          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2 px-1.5 sm:px-0">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-2 px-1.5 sm:px-0 shrink-0">
             <div>
               <h3 className="text-xs font-black text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
                 <span className="w-1.5 h-1.5 rounded-full bg-sky-500 animate-ping"></span>
@@ -4103,8 +4207,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
             </div>
           </div>
 
-          <div className="space-y-4">
-            <div className="bg-slate-50/40 p-2 sm:p-3 rounded-none sm:rounded-2xl border-x-0 sm:border border-slate-150 space-y-3">
+          <div className="space-y-2.5 sm:space-y-3 flex-1 flex flex-col min-h-0">
+            <div className="bg-slate-50/40 p-2 sm:p-3 rounded-none sm:rounded-2xl border-x-0 sm:border border-slate-150 space-y-2.5 flex-1 flex flex-col min-h-0">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-200 pb-2">
                 <span className="text-[11px] font-extrabold text-slate-707 uppercase tracking-wider flex items-center gap-1.5">
                   ⚙️ Proses Kerja & Siap Diambil
@@ -4168,7 +4272,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
                 return (
                   <>
-                    <div className="flex overflow-x-auto whitespace-nowrap sm:grid sm:grid-cols-5 gap-1 pt-0.5 pb-2 scrollbar-none [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden snap-x select-none border-b border-slate-150 sm:border-b-0 px-1 sm:px-0 scroll-smooth">
+                    <div className="grid grid-cols-5 gap-1 pt-0.5 pb-1.5 select-none border-b border-slate-150 sm:border-b-0 px-0">
                       {[
                         { key: 'queue', label: '🕒 Antrean', count: queueBranchOrders.filter(o => o.status === OrderStatus.ANTRI).length },
                         { key: 'laundry', label: '💦 Laundry', count: queueBranchOrders.filter(o => o.status === OrderStatus.DICUCI).length },
@@ -4182,7 +4286,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             key={tab.key}
                             type="button"
                             onClick={() => setProcessGroupBy(tab.key as any)}
-                            className={`relative text-center flex flex-row sm:flex-col items-center justify-center gap-1 sm:gap-0.5 py-1 sm:py-2 px-2.5 sm:px-1 rounded-lg sm:rounded-xl text-[9px] sm:text-[10px] font-extrabold transition-all duration-250 outline-none flex-shrink-0 min-w-[74px] sm:min-w-0 snap-center cursor-pointer border ${
+                            className={`relative text-center flex flex-col items-center justify-center gap-0.5 py-1 sm:py-2 px-0.5 sm:px-1 rounded-lg sm:rounded-xl text-[8.5px] sm:text-[10px] font-extrabold transition-all duration-250 outline-none min-w-0 w-full cursor-pointer border ${
                               isSelected
                                 ? 'border-transparent text-white font-black'
                                 : 'bg-white hover:bg-slate-50 border-slate-205 text-slate-500'
@@ -4198,8 +4302,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             )}
                             
                             {/* Text & label wrapper raised index for relative positioning over layoutId div */}
-                            <span className="relative z-10 truncate max-w-full px-0.5">{tab.label}</span>
-                            <span className={`relative z-10 mt-0 sm:mt-0.5 ml-0.5 sm:ml-0 px-1 py-0.2 sm:px-1.5 sm:py-0.5 text-[8px] rounded font-black ${
+                            <span className="relative z-10 truncate max-w-full px-0.5 leading-tight">{tab.label}</span>
+                            <span className={`relative z-10 px-1 py-0.2 sm:px-1.5 sm:py-0.5 text-[7.5px] sm:text-[8px] rounded font-black leading-tight ${
                               isSelected ? 'bg-sky-400 text-slate-950 shadow-xs' : 'bg-slate-150 text-slate-500'
                             }`}>{tab.count}</span>
                           </button>
@@ -4207,8 +4311,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       })}
                     </div>
 
-                    {/* Tableless In-progress lists - Animated container */}
-                    <div className="max-h-[440px] overflow-y-auto pr-1 pt-1">
+                    {/* Tableless In-progress lists - Expanded down to bottom tab menu */}
+                    <div className="flex-1 min-h-0 pt-1">
                       <AnimatePresence mode="wait">
                         <motion.div
                           key={processGroupBy}
@@ -4354,10 +4458,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                               <button
                                 type="button"
                                 onClick={() => setShowOrderDetailModal(o)}
-                                className="p-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-lg text-xs transition flex items-center justify-center cursor-pointer shadow-2xs"
+                                className="px-1.5 py-1 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-lg text-xs transition flex flex-col items-center justify-center gap-0.5 cursor-pointer shadow-2xs min-w-[34px]"
                                 title="Detail Order"
                               >
-                                  ℹ️
+                                <span className="leading-none">ℹ️</span>
+                                <span className="text-[7px] font-bold leading-none text-amber-900">Detail</span>
                               </button>
 
                               <button
@@ -4366,19 +4471,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                   setActiveInvoice(o);
                                   setShowInvoiceChoiceModal(true);
                                 }}
-                                className="p-1.5 bg-white hover:bg-sky-50 border border-slate-200 text-sky-855 rounded-lg text-xs transition flex items-center justify-center cursor-pointer"
+                                className="px-1.5 py-1 bg-white hover:bg-sky-50 border border-slate-200 text-sky-855 rounded-lg text-xs transition flex flex-col items-center justify-center gap-0.5 cursor-pointer min-w-[44px]"
                                 title="Cetak Struk"
                               >
-                                  📄
+                                <span className="leading-none">📄</span>
+                                <span className="text-[7px] font-bold leading-none text-slate-600 whitespace-nowrap">Cetak Struk</span>
                               </button>
 
                               <button
                                 type="button"
                                 onClick={() => handleOpenEditOrderModal(o)}
-                                className="p-1.5 bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-150 rounded-lg text-xs transition cursor-pointer"
+                                className="px-1.5 py-1 bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-150 rounded-lg text-xs transition flex flex-col items-center justify-center gap-0.5 cursor-pointer min-w-[32px]"
                                 title="Edit Jasa"
                               >
-                                ✏️
+                                <span className="leading-none">✏️</span>
+                                <span className="text-[7px] font-bold leading-none text-sky-800">Edit</span>
                               </button>
 
                               {/* Prominent Payment Button: Orange for Bayar DP, Green for Lunas, Red/Emerald for Belum Lunas */}
@@ -4463,20 +4570,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                   {o.invoiceNumber}
                                 </span>
 
-                                {/* Compact inline utility buttons (horizontal center alignment) */}
-                                <div className="flex items-center gap-1.5 bg-white/80 px-1.5 py-0.5 rounded-lg border border-slate-100">
+                                {/* Compact inline utility buttons (horizontal center alignment with micro labels) */}
+                                <div className="flex items-center gap-1 bg-white/90 px-1.5 py-0.5 rounded-lg border border-slate-100">
                                   <button
                                     type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       setShowOrderDetailModal(o);
                                     }}
-                                    className="w-5 h-5 rounded-full hover:bg-slate-100 text-slate-705 flex items-center justify-center text-[9px] transition cursor-pointer active:scale-90"
+                                    className="px-1 py-0.5 rounded hover:bg-slate-100 text-slate-705 flex flex-col items-center justify-center gap-0.5 transition cursor-pointer active:scale-90"
                                     title="Detail Order"
                                   >
-                                    ℹ️
+                                    <span className="text-[10px] leading-none">ℹ️</span>
+                                    <span className="text-[6.5px] font-bold leading-none text-slate-600">detail</span>
                                   </button>
-                                  <span className="text-slate-200 text-[8px]">|</span>
+                                  <span className="text-slate-200 text-[10px]">|</span>
                                   <button
                                     type="button"
                                     onClick={(e) => {
@@ -4484,22 +4592,24 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                       setActiveInvoice(o);
                                       setShowInvoiceChoiceModal(true);
                                     }}
-                                    className="w-5 h-5 rounded-full hover:bg-slate-100 text-slate-705 flex items-center justify-center text-[8.5px] transition cursor-pointer active:scale-90"
+                                    className="px-1 py-0.5 rounded hover:bg-slate-100 text-slate-705 flex flex-col items-center justify-center gap-0.5 transition cursor-pointer active:scale-90"
                                     title="Cetak Struk"
                                   >
-                                    📄
+                                    <span className="text-[10px] leading-none">📄</span>
+                                    <span className="text-[6.5px] font-bold leading-none text-slate-600 whitespace-nowrap">cetak struk</span>
                                   </button>
-                                  <span className="text-slate-200 text-[8px]">|</span>
+                                  <span className="text-slate-200 text-[10px]">|</span>
                                   <button
                                     type="button"
                                     onClick={(e) => {
                                       e.stopPropagation();
                                       handleOpenEditOrderModal(o);
                                     }}
-                                    className="w-5 h-5 rounded-full hover:bg-slate-100 text-slate-705 flex items-center justify-center text-[8.5px] transition cursor-pointer active:scale-90"
+                                    className="px-1 py-0.5 rounded hover:bg-slate-100 text-slate-705 flex flex-col items-center justify-center gap-0.5 transition cursor-pointer active:scale-90"
                                     title="Edit Jasa"
                                   >
-                                    ✏️
+                                    <span className="text-[10px] leading-none">✏️</span>
+                                    <span className="text-[6.5px] font-bold leading-none text-slate-600">edit</span>
                                   </button>
                                 </div>
 
@@ -4671,323 +4781,602 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       )}
 
       {/* ==================== TAB: TRANSAKSI SELESAI ==================== */}
-      {activeMenuTab === 'transaksi_selesai' && (
-        <motion.div
-          key="transaksi_selesai"
-          initial={{ opacity: 0, y: 12 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -12 }}
-          transition={{ duration: 0.2 }}
-          className="bg-white p-2.5 sm:p-5 rounded-none sm:rounded-2xl border-x-0 sm:border border-slate-150 shadow-none sm:shadow-sm space-y-4 w-full"
-        >
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3 px-1.5 sm:px-0">
-            <div>
-              <h3 className="text-xs font-black text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping"></span>
-                Daftar Transaksi Selesai (Cabang Utama)
-              </h3>
-              <p className="text-[10px] text-slate-400 font-semibold mt-0.5">Pengarsipan data pesanan yang telah diserahkan ke pelanggan</p>
-            </div>
-            
-            {/* Monthly Dropdown Filter */}
-            <div className="flex items-center gap-1.5 self-start sm:self-center">
-              <span className="text-[11px] font-bold text-slate-500 shrink-0">Pilih Bulan:</span>
-              <select
-                value={completedSelectedMonth}
-                onChange={(e) => setCompletedSelectedMonth(e.target.value)}
-                className="bg-slate-50 border border-slate-205 rounded-xl px-2.5 py-1.5 text-[11px] font-black text-slate-700 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 cursor-pointer shadow-xs"
-              >
-                <option value="all">📅 Semua Bulan</option>
-                {(() => {
-                  const completedOrdersForFilter = orders.filter(o => o.branchId === currentUser.branchId && o.status === OrderStatus.SELESAI);
-                  const monthsSet = new Set<string>();
-                  completedOrdersForFilter.forEach(o => {
-                    monthsSet.add(getOrderCompletedMonth(o));
-                  });
-                  return Array.from(monthsSet).sort((a,b) => b.localeCompare(a)).map(m => (
-                    <option key={m} value={m}>📅 {formatYearMonth(m)}</option>
-                  ));
-                })()}
-              </select>
-            </div>
-          </div>
+      {activeMenuTab === 'transaksi_selesai' && (() => {
+        const deletedOrdersForBranch = orders.filter(o => o.branchId === currentUser.branchId && o.status === OrderStatus.DIHAPUS);
+        const isDeletedView = selesaiSubView === 'deleted';
 
-          {/* Date Range Picker for Custom Filtering */}
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-xl">
-            <span className="text-[10.5px] font-black uppercase text-slate-500 shrink-0">Rentang Tanggal:</span>
-            <div className="flex items-center gap-2 flex-1">
-              <input
-                type="date"
-                value={completedStartDate}
-                onChange={(e) => setCompletedStartDate(e.target.value)}
-                className="bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs font-semibold text-slate-700 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 cursor-pointer flex-1"
-              />
-              <span className="text-xs text-slate-400">s/d</span>
-              <input
-                type="date"
-                value={completedEndDate}
-                onChange={(e) => setCompletedEndDate(e.target.value)}
-                className="bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs font-semibold text-slate-700 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 cursor-pointer flex-1"
-              />
-              {(completedStartDate || completedEndDate) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setCompletedStartDate('');
-                    setCompletedEndDate('');
-                  }}
-                  className="p-1 px-2.5 text-xs text-rose-600 hover:text-rose-800 font-bold bg-rose-50 hover:bg-rose-100 rounded border border-rose-200 transition-colors"
-                  title="Hapus filter rentang tanggal"
-                >
-                  Clear
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* Search Bar for Transaksi Selesai */}
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
-            <input
-              type="text"
-              placeholder="Cari transaksi selesai berdasarkan No. Nota, Nama Pelanggan, atau No. HP..."
-              value={completedSearchQuery}
-              onChange={(e) => setCompletedSearchQuery(e.target.value)}
-              className="w-full bg-slate-50 border border-slate-205 pl-9 pr-4 py-1.5 rounded-xl text-xs font-semibold focus:bg-white focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 shadow-3xs"
-            />
-          </div>
-
-          {/* Virtualized List Container */}
-          <div className="border border-slate-100 rounded-2xl overflow-hidden bg-white">
-            {(() => {
-              const completedOrders = orders.filter(o => o.branchId === currentUser.branchId && o.status === OrderStatus.SELESAI);
-              
-              // Apply filters
-              const filteredCompleted = completedOrders.filter(o => {
-                if (completedSearchQuery.trim()) {
-                  const q = completedSearchQuery.toLowerCase();
-                  return o.invoiceNumber.toLowerCase().includes(q) ||
-                         o.customerName.toLowerCase().includes(q) ||
-                         (o.customerPhone && o.customerPhone.toLowerCase().includes(q));
-                }
-                return true;
-              }).filter(o => {
-                const m = getOrderCompletedMonth(o);
-                return completedSelectedMonth === 'all' || m === completedSelectedMonth;
-              }).filter(o => {
-                const dateStr = o.completedAt || o.updatedAt || o.createdAt;
-                if (!dateStr) return true;
-                const oDate = dateStr.split('T')[0];
-                if (completedStartDate && oDate < completedStartDate) return false;
-                if (completedEndDate && oDate > completedEndDate) return false;
-                return true;
-              });
-
-              // Sort descending
-              const sortedFilteredCompleted = filteredCompleted.sort((a, b) => {
-                const dateA = a.completedAt || a.updatedAt || a.createdAt;
-                const dateB = b.completedAt || b.updatedAt || b.createdAt;
-                return dateB.localeCompare(dateA);
-              });
-
-              const hasMoreCompleted = sortedFilteredCompleted.length > completedLimit;
-              const visibleCompleted = sortedFilteredCompleted.slice(0, completedLimit);
-
-              // Group completed orders by month (for headers)
-              const groupedCompleted: { [month: string]: Order[] } = {};
-              visibleCompleted.forEach(o => {
-                const m = getOrderCompletedMonth(o);
-                if (!groupedCompleted[m]) {
-                  groupedCompleted[m] = [];
-                }
-                groupedCompleted[m].push(o);
-              });
-
-              const sortedMonths = Object.keys(groupedCompleted).sort((a, b) => b.localeCompare(a));
-
-              if (sortedMonths.length === 0) {
-                return (
-                  <div className="p-8 text-center text-xs text-slate-400 font-bold bg-slate-50 border border-slate-150 rounded-xl m-4">
-                    Tidak ada transaksi selesai yang ditemukan atau cocok dengan kriteria pencarian Anda.
-                  </div>
-                );
-              }
-
-              // Build flat list for virtualization
-              const flatList: ({ type: 'header'; month: string; count: number } | { type: 'item'; order: Order })[] = [];
-              sortedMonths.forEach(month => {
-                const monthOrders = groupedCompleted[month];
-                flatList.push({ type: 'header', month, count: monthOrders.length });
-                monthOrders.forEach(o => {
-                  flatList.push({ type: 'item', order: o });
-                });
-              });
-
-              // Calculate spacing and top offsets
-              let currentOffset = 0;
-              const itemOffsets = flatList.map(item => {
-                const top = currentOffset;
-                const height = item.type === 'header' ? 44 : 148;
-                currentOffset += height;
-                return { top, height };
-              });
-              const totalHeight = currentOffset;
-
-              // Filter elements in visible range
-              const viewportMin = completedScrollTop - 400;
-              const viewportMax = completedScrollTop + 550 + 400;
-
-              const visibleIndices: number[] = [];
-              for (let i = 0; i < flatList.length; i++) {
-                const { top, height } = itemOffsets[i];
-                const bottom = top + height;
-                if (bottom >= viewportMin && top <= viewportMax) {
-                  visibleIndices.push(i);
-                }
-              }
-
-              return (
-                <div 
-                  onScroll={handleCompletedScroll}
-                  className="max-h-[550px] overflow-y-auto pr-1"
-                  style={{ position: 'relative' }}
-                >
-                  <div style={{ height: `${totalHeight}px`, position: 'relative', width: '100%' }}>
-                    {visibleIndices.map(index => {
-                      const item = flatList[index];
-                      const { top, height } = itemOffsets[index];
-
-                      return (
-                        <div 
-                          key={item.type === 'header' ? `h-${item.month}` : `item-${item.order.id}`}
-                          style={{ 
-                            position: 'absolute', 
-                            top: `${top}px`, 
-                            left: 0, 
-                            right: 0, 
-                            height: `${height}px`,
-                            padding: '4px 8px'
-                          }}
-                        >
-                          {item.type === 'header' ? (
-                            <div className="flex items-center gap-2 border-b border-slate-110 pb-1.5 pt-1 bg-white">
-                              <span className="text-xs font-black text-slate-800 uppercase tracking-wide">
-                                📋 Bulan {formatYearMonth(item.month)}
-                              </span>
-                              <span className="text-[10px] bg-emerald-50 text-emerald-700 border border-emerald-110 font-bold px-1.5 py-0.2 select-none rounded-md">
-                                {item.count} Selesai
-                              </span>
-                            </div>
-                          ) : (
-                            (() => {
-                              const o = item.order;
-                              return (
-                                <div className="bg-white border border-slate-150 rounded-xl shadow-2xs hover:border-emerald-300 transition-all text-slate-755 hover:shadow-xs h-[140px] overflow-hidden flex flex-col justify-between p-2.5 sm:p-3">
-                                  {/* Top Row: Invoice, Customer Profile and Action Buttons */}
-                                  <div className="flex justify-between items-start gap-1.5 w-full min-w-0">
-                                    <div className="min-w-0 flex-1">
-                                      <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap">
-                                        <span className="font-mono font-black text-slate-900 text-[10px] sm:text-[11px] bg-slate-100 border border-slate-150 px-1.5 py-0.5 rounded-md shrink-0">
-                                          {o.invoiceNumber}
-                                        </span>
-                                        <span className="inline-block px-1.5 py-0.5 rounded text-[8px] font-black text-white bg-emerald-600 uppercase tracking-wider shrink-0 select-none">
-                                          🏆 Selesai
-                                        </span>
-                                        {o.clothesCount !== undefined && o.clothesCount > 0 && (
-                                          <span className="text-[8px] font-black bg-indigo-50 text-indigo-700 border border-indigo-150 px-1.5 py-0.5 rounded-md shrink-0 flex items-center gap-0.5 select-none">
-                                            👕 {o.clothesCount} Pcs
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="mt-1 flex items-baseline gap-1.5 min-w-0">
-                                        <span className="font-black text-slate-800 text-[11px] sm:text-xs truncate max-w-[100px] xs:max-w-[140px] sm:max-w-xs">{o.customerName}</span>
-                                        <span className="text-slate-400 font-mono text-[9px] truncate shrink-0">({o.customerPhone || 'Tanpa WA'})</span>
-                                      </div>
-                                    </div>
-
-                                    {/* Small modern button pair */}
-                                    <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 select-none">
-                                      <button
-                                        type="button"
-                                        onClick={() => setShowOrderDetailModal(o)}
-                                        className="p-1 sm:p-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-lg text-xs transition flex items-center justify-center cursor-pointer shadow-3xs"
-                                        title="Detail Rincian"
-                                      >
-                                        ℹ️
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setActiveInvoice(o);
-                                          setShowInvoiceChoiceModal(true);
-                                        }}
-                                        className="p-1 sm:p-1.5 bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 rounded-lg text-xs transition flex items-center justify-center cursor-pointer shadow-3xs"
-                                        title="Cetak Struk"
-                                      >
-                                        📄
-                                      </button>
-                                    </div>
-                                  </div>
-
-                                  {/* Middle Row: Product/Service Details and Financial Status */}
-                                  <div className="min-w-0 w-full">
-                                    <p className="text-[10px] text-slate-550 font-bold truncate">
-                                      {(o.items || []).map(it => it?.serviceName || '').filter(Boolean).join(', ')}
-                                    </p>
-                                    <div className="flex items-center gap-1 sm:gap-1.5 mt-0.5 text-[9.5px] sm:text-[10px] flex-wrap">
-                                      <span className="font-black text-emerald-700 tracking-tight">
-                                        Rp {(o.totalAmount || 0).toLocaleString('id-ID')}
-                                      </span>
-                                      <span className="text-slate-350 select-none">|</span>
-                                      <span className="text-slate-400 select-none">Metode:</span>
-                                      <span className="font-black text-slate-700 bg-slate-100 border border-slate-200 px-1.5 py-0.2 rounded-md uppercase text-[8.5px] tracking-wide">
-                                        {o.paymentMethod || '-'}
-                                      </span>
-                                    </div>
-                                  </div>
-
-                                  {/* Bottom Row: Elegant Compact Date Bar */}
-                                  <div className="flex items-center gap-1.5 text-[8.5px] sm:text-[9.2px] text-slate-400 bg-slate-50 border border-slate-100/80 px-2 py-1 rounded-lg justify-between select-none">
-                                    <div className="flex items-center gap-1 truncate">
-                                      <span className="text-slate-400">📥</span>
-                                      <span className="font-medium truncate">
-                                        Masuk: <span className="font-bold text-slate-600">{safeDateStr(o.createdAt)} {safeTimeStr(o.createdAt)}</span>
-                                      </span>
-                                    </div>
-                                    <span className="text-slate-300 font-bold shrink-0">➔</span>
-                                    <div className="flex items-center gap-1 truncate text-right">
-                                      <span className="text-slate-400">🏆</span>
-                                      <span className="font-bold text-emerald-700 truncate">
-                                        Selesai: <span>{safeDateStr(o.completedAt || o.updatedAt || o.createdAt)} {safeTimeStr(o.completedAt || o.updatedAt || o.createdAt)}</span>
-                                      </span>
-                                    </div>
-                                  </div>
-                                </div>
-                              );
-                            })()
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                  
-                  {hasMoreCompleted && (
-                    <div className="pt-4 text-center pb-8 px-4">
-                      <button
-                        type="button"
-                        onClick={() => setCompletedLimit(prev => prev + 50)}
-                        className="px-5 py-2.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-extrabold transition-all shadow-3xs cursor-pointer inline-flex items-center gap-1.5 w-full justify-center"
-                      >
-                        ➕ Tampilkan Lebih Banyak Transaksi Selesai ({sortedFilteredCompleted.length - completedLimit} Tersisa)
-                      </button>
-                    </div>
+        return (
+          <motion.div
+            key="transaksi_selesai"
+            initial={{ opacity: 0, y: 12 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -12 }}
+            transition={{ duration: 0.2 }}
+            className="bg-white p-2.5 sm:p-5 rounded-none sm:rounded-2xl border-x-0 sm:border border-slate-150 shadow-none sm:shadow-sm space-y-4 w-full"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3 px-1.5 sm:px-0">
+              <div className="flex items-start justify-between gap-2 w-full sm:w-auto">
+                <div>
+                  {isDeletedView ? (
+                    <>
+                      <h3 className="text-xs font-black text-rose-700 uppercase tracking-wider flex items-center gap-1.5">
+                        <span className="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
+                        Riwayat Transaksi Dihapus ({deletedOrdersForBranch.length})
+                      </h3>
+                      <p className="text-[10px] text-slate-400 font-semibold mt-0.5">Arsip transaksi berjalan yang dihapus beserta alasan penghapusan</p>
+                    </>
+                  ) : (
+                    <>
+                      <h3 className="text-xs font-black text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
+                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping"></span>
+                        Daftar Transaksi Selesai (Cabang Utama)
+                      </h3>
+                      <p className="text-[10px] text-slate-400 font-semibold mt-0.5">Pengarsipan data pesanan yang telah diserahkan ke pelanggan</p>
+                    </>
                   )}
                 </div>
-              );
-            })()}
-          </div>
-        </motion.div>
-      )}
+
+                {/* Mobile discreet menu button */}
+                <div className="relative sm:hidden">
+                  <button
+                    type="button"
+                    id="btn-selesai-more-menu-mobile"
+                    onClick={() => setShowSelesaiMoreMenu(prev => !prev)}
+                    className="p-1.5 rounded-lg text-slate-300 hover:text-slate-600 hover:bg-slate-100 transition cursor-pointer"
+                    title="Opsi lainnya"
+                    aria-label="Menu lainnya"
+                  >
+                    <MoreVertical className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+              
+              {/* Monthly Dropdown Filter + Discreet Menu */}
+              <div className="flex items-center gap-2 self-start sm:self-center">
+                {isDeletedView && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelesaiSubView('completed');
+                      setShowSelesaiMoreMenu(false);
+                    }}
+                    className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-[11px] font-bold transition cursor-pointer shrink-0"
+                  >
+                    ← Kembali
+                  </button>
+                )}
+
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] font-bold text-slate-500 shrink-0">Pilih Bulan:</span>
+                  {isDeletedView ? (
+                    <select
+                      value={deletedSelectedMonth}
+                      onChange={(e) => setDeletedSelectedMonth(e.target.value)}
+                      className="bg-slate-50 border border-slate-205 rounded-xl px-2.5 py-1.5 text-[11px] font-black text-slate-700 focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500 cursor-pointer shadow-xs"
+                    >
+                      <option value="all">📅 Semua Bulan</option>
+                      {(() => {
+                        const monthsSet = new Set<string>();
+                        deletedOrdersForBranch.forEach(o => {
+                          const dStr = o.deletedAt || o.updatedAt || o.createdAt;
+                          if (dStr) monthsSet.add(dStr.slice(0, 7));
+                        });
+                        return Array.from(monthsSet).sort((a, b) => b.localeCompare(a)).map(m => (
+                          <option key={m} value={m}>📅 {formatYearMonth(m)}</option>
+                        ));
+                      })()}
+                    </select>
+                  ) : (
+                    <select
+                      value={completedSelectedMonth}
+                      onChange={(e) => setCompletedSelectedMonth(e.target.value)}
+                      className="bg-slate-50 border border-slate-205 rounded-xl px-2.5 py-1.5 text-[11px] font-black text-slate-700 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 cursor-pointer shadow-xs"
+                    >
+                      <option value="all">📅 Semua Bulan</option>
+                      {(() => {
+                        const completedOrdersForFilter = orders.filter(o => o.branchId === currentUser.branchId && o.status === OrderStatus.SELESAI);
+                        const monthsSet = new Set<string>();
+                        completedOrdersForFilter.forEach(o => {
+                          monthsSet.add(getOrderCompletedMonth(o));
+                        });
+                        return Array.from(monthsSet).sort((a,b) => b.localeCompare(a)).map(m => (
+                          <option key={m} value={m}>📅 {formatYearMonth(m)}</option>
+                        ));
+                      })()}
+                    </select>
+                  )}
+                </div>
+
+                {/* Desktop discreet three-dot menu (agak tersembunyi) */}
+                <div className="relative hidden sm:block">
+                  <button
+                    type="button"
+                    id="btn-selesai-more-menu"
+                    onClick={() => setShowSelesaiMoreMenu(prev => !prev)}
+                    className="p-1.5 rounded-lg text-slate-300 hover:text-slate-600 hover:bg-slate-100 transition cursor-pointer"
+                    title="Opsi lainnya"
+                    aria-label="Menu lainnya"
+                  >
+                    <MoreVertical className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Discreet Floating Popover for Menu "Hapus" */}
+            {showSelesaiMoreMenu && (
+              <>
+                <div
+                  className="fixed inset-0 z-30"
+                  onClick={() => setShowSelesaiMoreMenu(false)}
+                />
+                <div className="relative z-40">
+                  <div className="absolute right-0 -top-2 w-48 bg-white border border-slate-200 rounded-xl shadow-xl py-1.5 text-xs animate-fadeIn">
+                    {isDeletedView ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelesaiSubView('completed');
+                          setShowSelesaiMoreMenu(false);
+                        }}
+                        className="w-full px-3.5 py-2 text-left font-bold text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 flex items-center gap-2 cursor-pointer transition"
+                      >
+                        <CheckCircle className="w-3.5 h-3.5 text-emerald-600" />
+                        <span>Transaksi Selesai</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        id="btn-open-deleted-history"
+                        onClick={() => {
+                          setSelesaiSubView('deleted');
+                          setShowSelesaiMoreMenu(false);
+                        }}
+                        className="w-full px-3.5 py-2 text-left font-bold text-slate-600 hover:bg-rose-50 hover:text-rose-700 flex items-center justify-between gap-2 cursor-pointer transition"
+                      >
+                        <span className="flex items-center gap-2">
+                          <Trash2 className="w-3.5 h-3.5 text-rose-500" />
+                          <span>Hapus</span>
+                        </span>
+                        {deletedOrdersForBranch.length > 0 && (
+                          <span className="text-[10px] font-black bg-rose-100 text-rose-700 px-1.5 py-0.5 rounded-md">
+                            {deletedOrdersForBranch.length}
+                          </span>
+                        )}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </>
+            )}
+
+            {isDeletedView ? (
+              <>
+                {/* Search Bar for Deleted History */}
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="text"
+                    placeholder="Cari transaksi terhapus berdasarkan No. Nota, Pelanggan, HP, atau Alasan..."
+                    value={deletedSearchQuery}
+                    onChange={(e) => setDeletedSearchQuery(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-205 pl-9 pr-4 py-1.5 rounded-xl text-xs font-semibold focus:bg-white focus:outline-none focus:border-rose-500 focus:ring-1 focus:ring-rose-500 shadow-3xs"
+                  />
+                </div>
+
+                {/* Deleted Transactions List */}
+                <div className="border border-slate-100 rounded-2xl overflow-hidden bg-white">
+                  {(() => {
+                    const filteredDeleted = deletedOrdersForBranch
+                      .filter(o => {
+                        if (deletedSelectedMonth !== 'all') {
+                          const dStr = o.deletedAt || o.updatedAt || o.createdAt || '';
+                          if (dStr.slice(0, 7) !== deletedSelectedMonth) return false;
+                        }
+                        if (deletedSearchQuery.trim()) {
+                          const q = deletedSearchQuery.toLowerCase();
+                          return (
+                            o.invoiceNumber.toLowerCase().includes(q) ||
+                            o.customerName.toLowerCase().includes(q) ||
+                            (o.customerPhone && o.customerPhone.toLowerCase().includes(q)) ||
+                            (o.deleteReason && o.deleteReason.toLowerCase().includes(q))
+                          );
+                        }
+                        return true;
+                      })
+                      .sort((a, b) => {
+                        const dateA = a.deletedAt || a.updatedAt || a.createdAt || '';
+                        const dateB = b.deletedAt || b.updatedAt || b.createdAt || '';
+                        return dateB.localeCompare(dateA);
+                      });
+
+                    if (filteredDeleted.length === 0) {
+                      return (
+                        <div className="p-8 text-center text-xs text-slate-400 font-bold bg-slate-50 border border-slate-150 rounded-xl m-4">
+                          {deletedSearchQuery || deletedSelectedMonth !== 'all'
+                            ? 'Tidak ada transaksi terhapus yang cocok dengan filter pencarian.'
+                            : 'Belum ada riwayat transaksi yang dihapus.'}
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div className="max-h-[550px] overflow-y-auto p-3 space-y-2.5">
+                        {filteredDeleted.map(o => {
+                          const deletedDateStr = o.deletedAt || o.updatedAt || o.createdAt;
+                          return (
+                            <div
+                              key={o.id}
+                              className="bg-white border border-rose-150 rounded-xl shadow-2xs hover:border-rose-300 transition-all p-3 space-y-2"
+                            >
+                              {/* Top Row */}
+                              <div className="flex justify-between items-start gap-2">
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-center gap-1.5 flex-wrap">
+                                    <span className="font-mono font-black text-slate-900 text-[10px] sm:text-[11px] bg-slate-100 border border-slate-150 px-1.5 py-0.5 rounded-md">
+                                      {o.invoiceNumber}
+                                    </span>
+                                    <span className="inline-block px-1.5 py-0.5 rounded text-[8px] font-black text-white bg-rose-600 uppercase tracking-wider select-none">
+                                      🗑️ Dihapus
+                                    </span>
+                                    {o.deletedFromStatus && (
+                                      <span className="text-[8px] font-bold bg-slate-100 text-slate-600 border border-slate-200 px-1.5 py-0.5 rounded-md">
+                                        Dari: {o.deletedFromStatus}
+                                      </span>
+                                    )}
+                                    {o.clothesCount !== undefined && o.clothesCount > 0 && (
+                                      <span className="text-[8px] font-black bg-indigo-50 text-indigo-700 border border-indigo-150 px-1.5 py-0.5 rounded-md">
+                                        👕 {o.clothesCount} Pcs
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="mt-1 flex items-baseline gap-1.5 min-w-0">
+                                    <span className="font-black text-slate-800 text-[11px] sm:text-xs truncate">{o.customerName}</span>
+                                    <span className="text-slate-400 font-mono text-[9px] truncate shrink-0">({o.customerPhone || 'Tanpa WA'})</span>
+                                  </div>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={() => setShowOrderDetailModal(o)}
+                                  className="p-1 sm:p-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-lg text-xs transition flex items-center justify-center cursor-pointer shadow-3xs shrink-0"
+                                  title="Detail Rincian"
+                                >
+                                  ℹ️
+                                </button>
+                              </div>
+
+                              {/* Middle Row */}
+                              <div className="min-w-0">
+                                <p className="text-[10px] text-slate-550 font-bold truncate">
+                                  {(o.items || []).map(it => it?.serviceName || '').filter(Boolean).join(', ')}
+                                </p>
+                                <div className="flex items-center gap-1.5 mt-0.5 text-[9.5px] sm:text-[10px] flex-wrap">
+                                  <span className="font-black text-slate-700 line-through">
+                                    Rp {(o.totalAmount || 0).toLocaleString('id-ID')}
+                                  </span>
+                                  <span className="text-slate-300">|</span>
+                                  <span className="text-[9px] font-bold text-slate-500">
+                                    {o.paymentStatus} ({o.paymentMethod || '-'})
+                                  </span>
+                                </div>
+                              </div>
+
+                              {/* Reason Box */}
+                              <div className="bg-rose-50/80 border border-rose-200/80 rounded-lg px-2.5 py-1.5 text-[10px] text-rose-900">
+                                <span className="font-black uppercase text-[8.5px] tracking-wider text-rose-700 block mb-0.5">
+                                  💬 Alasan Penghapusan:
+                                </span>
+                                <p className="font-semibold leading-snug break-words">
+                                  {o.deleteReason || 'Tidak ada alasan tercatat'}
+                                </p>
+                              </div>
+
+                              {/* Footer Timestamp & Actor */}
+                              <div className="flex flex-wrap items-center justify-between gap-1.5 text-[8.5px] sm:text-[9.2px] text-slate-400 bg-slate-50 border border-slate-100/80 px-2 py-1 rounded-lg select-none">
+                                <div className="flex items-center gap-1 truncate">
+                                  <span>📥</span>
+                                  <span>
+                                    Masuk: <strong className="text-slate-600">{safeDateStr(o.createdAt)} {safeTimeStr(o.createdAt)}</strong>
+                                  </span>
+                                </div>
+                                <div className="flex items-center gap-1 truncate text-rose-600 font-bold">
+                                  <span>🗑️</span>
+                                  <span>
+                                    Dihapus: {safeDateStr(deletedDateStr)} {safeTimeStr(deletedDateStr)}
+                                    {o.deletedBy ? ` • Oleh: ${o.deletedBy}` : ''}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+                </div>
+              </>
+            ) : (
+              <>
+                {/* Date Range Picker for Custom Filtering */}
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 p-3 bg-slate-50 border border-slate-200 rounded-xl">
+                  <span className="text-[10.5px] font-black uppercase text-slate-500 shrink-0">Rentang Tanggal:</span>
+                  <div className="flex items-center gap-2 flex-1">
+                    <input
+                      type="date"
+                      value={completedStartDate}
+                      onChange={(e) => setCompletedStartDate(e.target.value)}
+                      className="bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs font-semibold text-slate-700 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 cursor-pointer flex-1"
+                    />
+                    <span className="text-xs text-slate-400">s/d</span>
+                    <input
+                      type="date"
+                      value={completedEndDate}
+                      onChange={(e) => setCompletedEndDate(e.target.value)}
+                      className="bg-white border border-slate-200 rounded-lg px-2 py-1 text-xs font-semibold text-slate-700 focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 cursor-pointer flex-1"
+                    />
+                    {(completedStartDate || completedEndDate) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCompletedStartDate('');
+                          setCompletedEndDate('');
+                        }}
+                        className="p-1 px-2.5 text-xs text-rose-600 hover:text-rose-800 font-bold bg-rose-50 hover:bg-rose-100 rounded border border-rose-200 transition-colors"
+                        title="Hapus filter rentang tanggal"
+                      >
+                        Clear
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Search Bar for Transaksi Selesai */}
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-2.5" />
+                  <input
+                    type="text"
+                    placeholder="Cari transaksi selesai berdasarkan No. Nota, Nama Pelanggan, atau No. HP..."
+                    value={completedSearchQuery}
+                    onChange={(e) => setCompletedSearchQuery(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-205 pl-9 pr-4 py-1.5 rounded-xl text-xs font-semibold focus:bg-white focus:outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 shadow-3xs"
+                  />
+                </div>
+
+                {/* Virtualized List Container */}
+                <div className="border border-slate-100 rounded-2xl overflow-hidden bg-white">
+                  {(() => {
+                    const completedOrders = orders.filter(o => o.branchId === currentUser.branchId && o.status === OrderStatus.SELESAI);
+                    
+                    // Apply filters
+                    const filteredCompleted = completedOrders.filter(o => {
+                      if (completedSearchQuery.trim()) {
+                        const q = completedSearchQuery.toLowerCase();
+                        return o.invoiceNumber.toLowerCase().includes(q) ||
+                               o.customerName.toLowerCase().includes(q) ||
+                               (o.customerPhone && o.customerPhone.toLowerCase().includes(q));
+                      }
+                      return true;
+                    }).filter(o => {
+                      const m = getOrderCompletedMonth(o);
+                      return completedSelectedMonth === 'all' || m === completedSelectedMonth;
+                    }).filter(o => {
+                      const dateStr = o.completedAt || o.updatedAt || o.createdAt;
+                      if (!dateStr) return true;
+                      const oDate = dateStr.split('T')[0];
+                      if (completedStartDate && oDate < completedStartDate) return false;
+                      if (completedEndDate && oDate > completedEndDate) return false;
+                      return true;
+                    });
+
+                    // Sort descending
+                    const sortedFilteredCompleted = filteredCompleted.sort((a, b) => {
+                      const dateA = a.completedAt || a.updatedAt || a.createdAt;
+                      const dateB = b.completedAt || b.updatedAt || b.createdAt;
+                      return dateB.localeCompare(dateA);
+                    });
+
+                    const hasMoreCompleted = sortedFilteredCompleted.length > completedLimit;
+                    const visibleCompleted = sortedFilteredCompleted.slice(0, completedLimit);
+
+                    // Group completed orders by month (for headers)
+                    const groupedCompleted: { [month: string]: Order[] } = {};
+                    visibleCompleted.forEach(o => {
+                      const m = getOrderCompletedMonth(o);
+                      if (!groupedCompleted[m]) {
+                        groupedCompleted[m] = [];
+                      }
+                      groupedCompleted[m].push(o);
+                    });
+
+                    const sortedMonths = Object.keys(groupedCompleted).sort((a, b) => b.localeCompare(a));
+
+                    if (sortedMonths.length === 0) {
+                      return (
+                        <div className="p-8 text-center text-xs text-slate-400 font-bold bg-slate-50 border border-slate-150 rounded-xl m-4">
+                          Tidak ada transaksi selesai yang ditemukan atau cocok dengan kriteria pencarian Anda.
+                        </div>
+                      );
+                    }
+
+                    // Build flat list for virtualization (header shows overall completed count for selected period)
+                    const flatList: ({ type: 'header'; month: string; count: number } | { type: 'item'; order: Order })[] = [];
+                    sortedMonths.forEach(month => {
+                      const monthOrders = groupedCompleted[month];
+                      flatList.push({ type: 'header', month, count: sortedFilteredCompleted.length });
+                      monthOrders.forEach(o => {
+                        flatList.push({ type: 'item', order: o });
+                      });
+                    });
+
+                    // Calculate spacing and top offsets
+                    let currentOffset = 0;
+                    const itemOffsets = flatList.map(item => {
+                      const top = currentOffset;
+                      const height = item.type === 'header' ? 44 : 148;
+                      currentOffset += height;
+                      return { top, height };
+                    });
+                    const totalHeight = currentOffset;
+
+                    // Filter elements in visible range
+                    const viewportMin = completedScrollTop - 400;
+                    const viewportMax = completedScrollTop + 550 + 400;
+
+                    const visibleIndices: number[] = [];
+                    for (let i = 0; i < flatList.length; i++) {
+                      const { top, height } = itemOffsets[i];
+                      const bottom = top + height;
+                      if (bottom >= viewportMin && top <= viewportMax) {
+                        visibleIndices.push(i);
+                      }
+                    }
+
+                    return (
+                      <div 
+                        onScroll={handleCompletedScroll}
+                        className="max-h-[550px] overflow-y-auto pr-1"
+                        style={{ position: 'relative' }}
+                      >
+                        <div style={{ height: `${totalHeight}px`, position: 'relative', width: '100%' }}>
+                          {visibleIndices.map(index => {
+                            const item = flatList[index];
+                            const { top, height } = itemOffsets[index];
+
+                            return (
+                              <div 
+                                key={item.type === 'header' ? `h-${item.month}` : `item-${item.order.id}`}
+                                style={{ 
+                                  position: 'absolute', 
+                                  top: `${top}px`, 
+                                  left: 0, 
+                                  right: 0, 
+                                  height: `${height}px`,
+                                  padding: '4px 8px'
+                                }}
+                              >
+                                {item.type === 'header' ? (
+                                  <div className="flex items-center gap-2 border-b border-slate-110 pb-1.5 pt-1 bg-white">
+                                    <span className="text-xs font-black text-slate-800 uppercase tracking-wide">
+                                      📋 Bulan {formatYearMonth(item.month)}
+                                    </span>
+                                    <span className="text-[10px] bg-emerald-50 text-emerald-700 border border-emerald-110 font-bold px-1.5 py-0.2 select-none rounded-md">
+                                      {item.count} Selesai
+                                    </span>
+                                  </div>
+                                ) : (
+                                  (() => {
+                                    const o = item.order;
+                                    return (
+                                      <div className="bg-white border border-slate-150 rounded-xl shadow-2xs hover:border-emerald-300 transition-all text-slate-755 hover:shadow-xs h-[140px] overflow-hidden flex flex-col justify-between p-2.5 sm:p-3">
+                                        {/* Top Row: Invoice, Customer Profile and Action Buttons */}
+                                        <div className="flex justify-between items-start gap-1.5 w-full min-w-0">
+                                          <div className="min-w-0 flex-1">
+                                            <div className="flex items-center gap-1 sm:gap-1.5 flex-wrap">
+                                              <span className="font-mono font-black text-slate-900 text-[10px] sm:text-[11px] bg-slate-100 border border-slate-150 px-1.5 py-0.5 rounded-md shrink-0">
+                                                {o.invoiceNumber}
+                                              </span>
+                                              <span className="inline-block px-1.5 py-0.5 rounded text-[8px] font-black text-white bg-emerald-600 uppercase tracking-wider shrink-0 select-none">
+                                                🏆 Selesai
+                                              </span>
+                                              {o.clothesCount !== undefined && o.clothesCount > 0 && (
+                                                <span className="text-[8px] font-black bg-indigo-50 text-indigo-700 border border-indigo-150 px-1.5 py-0.5 rounded-md shrink-0 flex items-center gap-0.5 select-none">
+                                                  👕 {o.clothesCount} Pcs
+                                                </span>
+                                              )}
+                                            </div>
+                                            <div className="mt-1 flex items-baseline gap-1.5 min-w-0">
+                                              <span className="font-black text-slate-800 text-[11px] sm:text-xs truncate max-w-[100px] xs:max-w-[140px] sm:max-w-xs">{o.customerName}</span>
+                                              <span className="text-slate-400 font-mono text-[9px] truncate shrink-0">({o.customerPhone || 'Tanpa WA'})</span>
+                                            </div>
+                                          </div>
+
+                                          {/* Small modern button pair */}
+                                          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0 select-none">
+                                            <button
+                                              type="button"
+                                              onClick={() => setShowOrderDetailModal(o)}
+                                              className="p-1 sm:p-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-lg text-xs transition flex items-center justify-center cursor-pointer shadow-3xs"
+                                              title="Detail Rincian"
+                                            >
+                                              ℹ️
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setActiveInvoice(o);
+                                                setShowInvoiceChoiceModal(true);
+                                              }}
+                                              className="p-1 sm:p-1.5 bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 rounded-lg text-xs transition flex items-center justify-center cursor-pointer shadow-3xs"
+                                              title="Cetak Struk"
+                                            >
+                                              📄
+                                            </button>
+                                          </div>
+                                        </div>
+
+                                        {/* Middle Row: Product/Service Details and Financial Status */}
+                                        <div className="min-w-0 w-full">
+                                          <p className="text-[10px] text-slate-550 font-bold truncate">
+                                            {(o.items || []).map(it => it?.serviceName || '').filter(Boolean).join(', ')}
+                                          </p>
+                                          <div className="flex items-center gap-1 sm:gap-1.5 mt-0.5 text-[9.5px] sm:text-[10px] flex-wrap">
+                                            <span className="font-black text-emerald-700 tracking-tight">
+                                              Rp {(o.totalAmount || 0).toLocaleString('id-ID')}
+                                            </span>
+                                            <span className="text-slate-350 select-none">|</span>
+                                            <span className="text-slate-400 select-none">Metode:</span>
+                                            <span className="font-black text-slate-700 bg-slate-100 border border-slate-200 px-1.5 py-0.2 rounded-md uppercase text-[8.5px] tracking-wide">
+                                              {o.paymentMethod || '-'}
+                                            </span>
+                                          </div>
+                                        </div>
+
+                                        {/* Bottom Row: Elegant Compact Date Bar */}
+                                        <div className="flex items-center gap-1.5 text-[8.5px] sm:text-[9.2px] text-slate-400 bg-slate-50 border border-slate-100/80 px-2 py-1 rounded-lg justify-between select-none">
+                                          <div className="flex items-center gap-1 truncate">
+                                            <span className="text-slate-400">📥</span>
+                                            <span className="font-medium truncate">
+                                              Masuk: <span className="font-bold text-slate-600">{safeDateStr(o.createdAt)} {safeTimeStr(o.createdAt)}</span>
+                                            </span>
+                                          </div>
+                                          <span className="text-slate-300 font-bold shrink-0">➔</span>
+                                          <div className="flex items-center gap-1 truncate text-right">
+                                            <span className="text-slate-400">🏆</span>
+                                            <span className="font-bold text-emerald-700 truncate">
+                                              Selesai: <span>{safeDateStr(o.completedAt || o.updatedAt || o.createdAt)} {safeTimeStr(o.completedAt || o.updatedAt || o.createdAt)}</span>
+                                            </span>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    );
+                                  })()
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                        
+                        {hasMoreCompleted && (
+                          <div className="pt-4 text-center pb-8 px-4">
+                            <button
+                              type="button"
+                              onClick={() => setCompletedLimit(prev => prev + 50)}
+                              className="px-5 py-2.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 rounded-xl text-xs font-extrabold transition-all shadow-3xs cursor-pointer inline-flex items-center gap-1.5 w-full justify-center"
+                            >
+                              ➕ Tampilkan Lebih Banyak Transaksi Selesai ({sortedFilteredCompleted.length - completedLimit} Tersisa)
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
+              </>
+            )}
+          </motion.div>
+        );
+      })()}
 
       {/* ==================== TAB 3: MANAJEMEN PELANGGAN ==================== */}
       {activeMenuTab === 'manajemen_pelanggan' && (
@@ -5284,29 +5673,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       )}
     </AnimatePresence>
 
-      {/* MOBILE QUICK ACCESS FLOAT ACTION BUTTON (FAB) FOR NEW ORDERS */}
-      {activeMenuTab !== 'input_transaksi' && (
-        <div className="fixed bottom-20 right-5 z-[45] md:hidden animate-bounce" style={{ animationDuration: '3s' }}>
-          <button
-            type="button"
-            onClick={() => {
-              setActiveMenuTab('input_transaksi');
-              showToast("⚡ Silakan Pilih Pelanggan untuk mulai pesanan baru!");
-            }}
-            className="p-3.5 bg-gradient-to-r from-sky-500 to-indigo-600 text-white font-extrabold rounded-full shadow-xl flex items-center justify-center gap-1.5 border-2 border-white hover:scale-105 active:scale-[0.93] transition-all text-[11px] uppercase tracking-wide cursor-pointer"
-            id="mobile-fab-new-order"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Pesanan Baru</span>
-          </button>
-        </div>
-      )}
-
       {/* MOBILE BOTTOM NAVIGATION BAR BAR TAB MENU */}
       <div className="fixed bottom-0 left-0 right-0 z-45 bg-white/95 backdrop-blur-md border-t border-slate-150 shadow-2xl py-2 px-1 md:hidden flex justify-around items-center select-none" id="mobile-bottom-nav" style={{ backgroundColor: '#0f5a5a' }}>
         {[
           { key: 'input_transaksi', icon: <ShoppingCart className="w-5 h-5" />, label: 'Transaksi' },
-          { key: 'antrean_cucian', icon: <Clock className="w-5 h-5" />, label: 'Antrean', badge: orders.filter(o => o.branchId === currentUser.branchId && o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN).length },
+          { key: 'antrean_cucian', icon: <Clock className="w-5 h-5" />, label: 'Antrean', badge: orders.filter(o => o.branchId === currentUser.branchId && o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS).length },
           { key: 'transaksi_selesai', icon: <CheckCircle className="w-5 h-5" />, label: 'Selesai' },
           { key: 'manajemen_pelanggan', icon: <UserCheck className="w-5 h-5" />, label: 'Pelanggan' },
           { key: 'input_pengeluaran', icon: <DollarSign className="w-5 h-5" />, label: 'Pengeluaran' },
@@ -5368,7 +5739,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                 <div>Nota: {activeInvoice.invoiceNumber}</div>
                 <div>Cust: {activeInvoice.customerName}</div>
                 <div>Tgl: {new Date(activeInvoice.createdAt).toLocaleDateString()}</div>
-                <div>Status: {activeInvoice.paymentStatus} ({activeInvoice.paymentMethod})</div>
+                <div>Status: {activeInvoice.paymentStatus}{(activeInvoice.paymentStatus === 'Lunas' || activeInvoice.paymentStatus === 'Bayar DP') && activeInvoice.paymentMethod ? ` (${activeInvoice.paymentMethod})` : ''}</div>
                 <div className="border-b border-dashed border-slate-600 my-2"></div>
               </div>
 
@@ -5890,7 +6261,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   {[
                     { m: 'Cash', label: '💵 CASH / TUNAI', desc: 'Pembayaran fisik uang tunai langsung ke kasir' },
                     { m: 'Transfer', label: '🏦 TRANSFER BANK', desc: 'Transfer rekening bank usaha laundry' },
-                    { m: 'QRIS', label: '📱 QRIS DINAMIS (MIDTRANS)', desc: 'Generate QRIS otomatis real-time & scan e-wallet / m-banking' },
+                    { m: 'QRIS', label: '📱 QRIS', desc: 'Tampilkan kode QRIS & konfirmasi langsung tanpa gateway Midtrans' },
                     { m: 'Deposit', label: '💳 SALDO DEPOSIT', desc: 'Potong dari saldo deposit member aktif' }
                   ].map(opt => {
                     const isDeposit = opt.m === 'Deposit';
@@ -5902,7 +6273,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                         disabled={hasZeroDeposit}
                         onClick={() => {
                           if (opt.m === 'QRIS') {
-                            generateMidtransQRIS();
+                            openLocalQRISPayment();
                           } else {
                             setPaymentMethod(opt.m as any);
                             setPaidStatus('Lunas');
@@ -5913,7 +6284,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                         className={`w-full text-left p-3 rounded-xl border text-xs transition-all ${
                           hasZeroDeposit
                             ? 'bg-slate-50 border-slate-200 text-slate-400 cursor-not-allowed opacity-50'
-                            : 'bg-slate-50 hover:bg-sky-50 border-slate-150 hover:border-sky-300 font-bold text-slate-800'
+                            : 'bg-slate-50 hover:bg-sky-50 border-slate-150 hover:border-sky-300 font-bold text-slate-800 cursor-pointer'
                         }`}
                       >
                         <div className="flex justify-between items-center">
@@ -5936,122 +6307,105 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     onClick={() => {
                       setShowPaymentChoiceModal(false);
                     }}
-                    className="w-full py-2 bg-slate-200 hover:bg-slate-300 rounded-xl font-bold text-xs text-slate-700 transition"
+                    className="w-full py-2 bg-slate-200 hover:bg-slate-300 rounded-xl font-bold text-xs text-slate-700 transition cursor-pointer"
                   >
                     Batal (Tetap Belum Lunas)
                   </button>
                 </div>
               </>
             ) : (
-              // Midtrans Dynamic QRIS Processing and Polling Screen
+              // Local QRIS Screen (tanpa gateway Midtrans)
               <div className="text-center space-y-4 py-2 animate-fadeIn">
                 <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
-                  <span className="font-extrabold text-[10px] bg-sky-50 text-sky-800 px-2 py-1 rounded-md uppercase tracking-wider">Midtrans QRIS Engine</span>
-                  <div className="flex items-center gap-1">
-                    <span className="w-1.5 h-1.5 bg-sky-500 rounded-full animate-ping"></span>
-                    <span className="text-[9px] text-slate-400 font-mono">Real-time Hook</span>
-                  </div>
+                  <span className="font-extrabold text-[10px] bg-sky-50 text-sky-800 px-2 py-1 rounded-md uppercase tracking-wider">Pembayaran QRIS</span>
+                  <span className="text-[9px] text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md font-bold">Siap Scan</span>
                 </div>
 
-                {midtransStatus === 'generating' && (
-                  <div className="py-8 space-y-3 flex flex-col items-center">
-                    <div className="w-8 h-8 border-4 border-sky-400 border-t-white/0 rounded-full animate-spin"></div>
-                    <p className="text-xs font-bold text-slate-700">Menghubungi API Gateway Midtrans...</p>
-                    <p className="text-[10px] text-slate-400">Membuat order ID dan QRIS dinamis real-time...</p>
-                  </div>
-                )}
-
-                {(midtransStatus === 'pending' || midtransStatus === 'settlement') && (
-                  <div className="space-y-3 flex flex-col items-center">
-                    <div className="bg-slate-50 p-1.5 rounded-lg border border-slate-200 relative">
-                      {midtransQrCodeUrl ? (
-                        <img 
-                          src={midtransQrCodeUrl} 
-                          alt="Midtrans Dynamic QRIS" 
-                          referrerPolicy="no-referrer"
-                          className={`w-48 h-48 rounded object-contain transition-all duration-300 ${midtransStatus === 'settlement' ? 'opacity-20 blur-xs' : ''}`}
-                        />
-                      ) : (
-                        <div className="w-48 h-48 bg-slate-150 flex items-center justify-center font-bold text-xs text-slate-400">QR Gagal Dimuat</div>
-                      )}
-
-                      {/* Success Check overlay */}
-                      {midtransStatus === 'settlement' && (
-                        <div className="absolute inset-0 flex flex-col items-center justify-center space-y-1">
-                          <div className="w-12 h-12 bg-emerald-500 text-white rounded-full flex items-center justify-center text-xl font-black shadow-lg animate-bounce">
-                            ✓
-                          </div>
-                          <p className="text-emerald-700 font-extrabold text-[11px] uppercase tracking-widest bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-300">
-                            Lunas Terverifikasi
-                          </p>
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="text-xs">
-                      <p className="text-slate-400 font-medium">Tagihan Kasir (Gross Amount):</p>
-                      <p className="text-lg font-black text-slate-900 mt-0.5">Rp {totalCartAmount.toLocaleString()}</p>
-                    </div>
-
-                    <div className="w-full bg-[#FAFBFD] p-2 rounded-xl text-left border border-slate-100 space-y-1">
-                      <div className="flex justify-between text-[9px] text-slate-400 font-mono">
-                        <span>Invoice No:</span>
-                        <span className="font-bold text-slate-650">{midtransTransactionId || "Generating..."}</span>
-                      </div>
-                      <div className="flex justify-between text-[9px] text-slate-400 font-mono">
-                        <span>Pelanggan:</span>
-                        <span className="font-bold text-slate-650">{selectedCustomer ? selectedCustomer.name : 'Pelanggan Umum'}</span>
-                      </div>
-                    </div>
-
-                    {midtransStatus === 'pending' ? (
-                      <div className="space-y-2 w-full">
-                        <div className="w-full py-2 bg-amber-50 text-amber-800 border border-amber-200 rounded-xl text-[10.5px] font-bold animate-pulse flex items-center justify-center gap-1.5">
-                          <span>⏳ Menunggu scan & penyelesaian pembayaran...</span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (midtransPollingRef.current) {
-                              clearInterval(midtransPollingRef.current);
-                              midtransPollingRef.current = null;
-                            }
-                            setMidtransStatus('settlement');
-                            setPaymentMethod('QRIS');
-                            setPaidStatus('Lunas');
-                            showToast("🟢 Pembayaran QRIS Berhasil Dikonfirmasi Lunas!");
-                            setTimeout(() => {
-                              setShowPaymentChoiceModal(false);
-                              setMidtransStatus('idle');
-                            }, 1500);
-                          }}
-                          className="w-full py-2 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 font-extrabold text-[11px] text-white rounded-xl shadow-md transition cursor-pointer flex items-center justify-center gap-1.5"
-                          title="Konfirmasi pembayaran QRIS berhasil diterima"
-                        >
-                          ✅ KONFIRMASI PEMBAYARAN QRIS BERHASIL
-                        </button>
-                      </div>
+                <div className="space-y-3 flex flex-col items-center">
+                  <div className="bg-slate-50 p-2 rounded-xl border border-slate-200 relative flex flex-col items-center">
+                    {midtransQrCodeUrl ? (
+                      <img
+                        src={midtransQrCodeUrl}
+                        alt="QRIS Outlet"
+                        referrerPolicy="no-referrer"
+                        onError={() => setMidtransQrCodeUrl(null)}
+                        className={`w-48 h-48 rounded object-contain transition-all duration-300 ${midtransStatus === 'settlement' ? 'opacity-20 blur-xs' : ''}`}
+                      />
                     ) : (
-                      <div className="w-full py-2 bg-emerald-500 text-white rounded-xl text-[10.5px] font-extrabold flex items-center justify-center gap-1.5 animate-pulse">
-                        <span>🎉 Transaksi berhasil otomatis diselesaikan!</span>
+                      <div className="w-48 h-48 bg-white rounded border border-slate-200 flex flex-col items-center justify-center p-3 gap-2">
+                        <QrCode className="w-20 h-20 text-slate-800" />
+                        <span className="text-[10px] font-extrabold text-slate-700">SCAN QRIS OUTLET</span>
+                        {settings.qrisMerchantId && (
+                          <span className="text-[9px] font-mono text-slate-500">NMID: {settings.qrisMerchantId}</span>
+                        )}
+                      </div>
+                    )}
+
+                    {midtransStatus === 'settlement' && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center space-y-1">
+                        <div className="w-12 h-12 bg-emerald-500 text-white rounded-full flex items-center justify-center text-xl font-black shadow-lg animate-bounce">
+                          ✓
+                        </div>
+                        <p className="text-emerald-700 font-extrabold text-[11px] uppercase tracking-widest bg-emerald-50 px-2 py-0.5 rounded-md border border-emerald-300">
+                          Lunas QRIS
+                        </p>
                       </div>
                     )}
                   </div>
-                )}
+
+                  <div className="text-xs">
+                    <p className="text-slate-400 font-medium">Total Tagihan QRIS:</p>
+                    <p className="text-lg font-black text-slate-900 mt-0.5">Rp {totalCartAmount.toLocaleString('id-ID')}</p>
+                  </div>
+
+                  <div className="w-full bg-[#FAFBFD] p-2.5 rounded-xl text-left border border-slate-100 space-y-1">
+                    {settings.qrisMerchantId && (
+                      <div className="flex justify-between text-[9px] text-slate-400 font-mono">
+                        <span>NMID:</span>
+                        <span className="font-bold text-slate-650">{settings.qrisMerchantId}</span>
+                      </div>
+                    )}
+                    <div className="flex justify-between text-[9px] text-slate-400 font-mono">
+                      <span>Ref QRIS:</span>
+                      <span className="font-bold text-slate-650">{midtransTransactionId || '-'}</span>
+                    </div>
+                    <div className="flex justify-between text-[9px] text-slate-400 font-mono">
+                      <span>Pelanggan:</span>
+                      <span className="font-bold text-slate-650">{selectedCustomer ? selectedCustomer.name : 'Pelanggan Umum'}</span>
+                    </div>
+                  </div>
+
+                  {midtransStatus !== 'settlement' ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentMethod('QRIS');
+                        setPaidStatus('Lunas');
+                        setShowPaymentChoiceModal(false);
+                        setMidtransStatus('idle');
+                        showToast("🟢 Metode QRIS dipilih (Status Pembayaran: LUNAS)!");
+                      }}
+                      className="w-full py-2.5 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 font-extrabold text-[11px] text-white rounded-xl shadow-md transition cursor-pointer flex items-center justify-center gap-1.5"
+                      id="btn-confirm-qris-local"
+                    >
+                      ✅ KONFIRMASI PEMBAYARAN QRIS LUNAS
+                    </button>
+                  ) : (
+                    <div className="w-full py-2 bg-emerald-500 text-white rounded-xl text-[10.5px] font-extrabold flex items-center justify-center gap-1.5">
+                      <span>🎉 Pembayaran QRIS Lunas!</span>
+                    </div>
+                  )}
+                </div>
 
                 <div className="pt-2 border-t border-slate-100 flex gap-2">
                   <button
                     type="button"
                     onClick={() => {
-                      if (midtransPollingRef.current) {
-                        clearInterval(midtransPollingRef.current);
-                        midtransPollingRef.current = null;
-                      }
                       setMidtransStatus('idle');
                     }}
-                    className="flex-1 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs transition"
+                    className="flex-1 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-bold text-xs transition cursor-pointer"
                   >
-                    Batal & Reset QRIS
+                    ← Pilih Metode Lain
                   </button>
                 </div>
               </div>
@@ -6181,67 +6535,101 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       {/* ========================================================= */}
       {/* NEW: POPUP PILIHAN PRINT NOTA ATAU KIRIM WHATSAPP */}
       {/* ========================================================= */}
-      {showInvoiceChoiceModal && activeInvoice && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50" id="modal-invoice-options-choice">
-          <div className="bg-white rounded-3xl p-6 max-w-sm w-full border border-slate-150 shadow-2xl space-y-4">
-            <div className="text-center space-y-1">
-              <div className="text-3xl">🎉</div>
-              <h4 className="font-extrabold text-slate-900 text-sm">Pesanan Sukses Dibuat!</h4>
-              <p className="text-slate-500 font-mono text-[10px]">No. Nota: {activeInvoice.invoiceNumber}</p>
-              <p className="text-slate-500 text-[11px]">Silakan pilih langkah lanjutan berikutnya untuk struk pelanggan ini:</p>
-            </div>
+      {showInvoiceChoiceModal && activeInvoice && (() => {
+        const isPendingNew = !!pendingNewTransaction && pendingNewTransaction.order.id === activeInvoice.id;
+        return (
+          <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50" id="modal-invoice-options-choice">
+            <div className="bg-white rounded-3xl p-6 max-w-sm w-full border border-slate-150 shadow-2xl space-y-4">
+              <div className="text-center space-y-1">
+                <div className="text-3xl">{isPendingNew ? '🧾' : '🎉'}</div>
+                <h4 className="font-extrabold text-slate-900 text-sm">
+                  {isPendingNew ? 'Cetak Struk & Kirim WA' : 'Pesanan Sukses Dibuat!'}
+                </h4>
+                <p className="text-slate-500 font-mono text-[10px]">No. Nota: {activeInvoice.invoiceNumber}</p>
+                <p className="text-slate-500 text-[11px] leading-relaxed">
+                  {isPendingNew
+                    ? 'Silakan kirim WA atau cetak struk, lalu tekan tombol "Selesai" agar transaksi masuk ke antrean dan form otomatis di-reset.'
+                    : 'Silakan pilih langkah lanjutan berikutnya untuk struk pelanggan ini:'}
+                </p>
+              </div>
 
-            <div className="grid grid-cols-1 gap-2.5 pt-2">
-              {/* WhatsApp direct redirect option */}
-              <button
-                type="button"
-                onClick={() => {
-                  setShowInvoiceChoiceModal(false);
-                  redirectToWhatsApp(activeInvoice);
-                }}
-                className="w-full flex items-center justify-between p-3.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-2xl transition shadow-xs text-left cursor-pointer"
-                id="btn-invoice-choice-wa"
-              >
-                <div>
-                  <div className="text-xs font-black">📩 KIRIM WHATSAPP (Automatis)</div>
-                  <div className="text-[10px] text-emerald-600 font-medium mt-0.5">Mengalihkan langsung ke WhatsApp HP</div>
-                </div>
-                <Phone className="w-5 h-5 text-emerald-600 shrink-0" />
-              </button>
+              <div className="grid grid-cols-1 gap-2.5 pt-2">
+                {/* WhatsApp direct redirect option */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowInvoiceChoiceModal(false);
+                    redirectToWhatsApp(activeInvoice);
+                  }}
+                  className="w-full flex items-center justify-between p-3.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-2xl transition shadow-xs text-left cursor-pointer"
+                  id="btn-invoice-choice-wa"
+                >
+                  <div>
+                    <div className="text-xs font-black">📩 KIRIM WHATSAPP (Automatis)</div>
+                    <div className="text-[10px] text-emerald-600 font-medium mt-0.5">Mengalihkan langsung ke WhatsApp HP</div>
+                  </div>
+                  <Phone className="w-5 h-5 text-emerald-600 shrink-0" />
+                </button>
 
-              {/* Physical Thermal Printer option */}
-              <button
-                type="button"
-                onClick={() => {
-                  handlePrintTrigger(activeInvoice);
-                  setShowInvoiceChoiceModal(false);
-                }}
-                className="w-full flex items-center justify-between p-3.5 bg-slate-800 hover:bg-slate-900 text-white rounded-2xl transition shadow-xs text-left cursor-pointer"
-                id="btn-invoice-choice-print"
-              >
-                <div>
-                  <div className="text-xs font-black text-sky-400">🖨️ PRINT NOTA (POS 58mm)</div>
-                  <div className="text-[10px] text-slate-350 font-normal mt-0.5">Tampilan struk fisik printer bluetooth termal HP</div>
-                </div>
-                <Printer className="w-5 h-5 text-sky-400 shrink-0" />
-              </button>
-            </div>
+                {/* Physical Thermal Printer option */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    handlePrintTrigger(activeInvoice);
+                    setShowInvoiceChoiceModal(false);
+                  }}
+                  className="w-full flex items-center justify-between p-3.5 bg-slate-800 hover:bg-slate-900 text-white rounded-2xl transition shadow-xs text-left cursor-pointer"
+                  id="btn-invoice-choice-print"
+                >
+                  <div>
+                    <div className="text-xs font-black text-sky-400">🖨️ PRINT NOTA (POS 58mm)</div>
+                    <div className="text-[10px] text-slate-350 font-normal mt-0.5">Tampilan struk fisik printer bluetooth termal HP</div>
+                  </div>
+                  <Printer className="w-5 h-5 text-sky-400 shrink-0" />
+                </button>
+              </div>
 
-            <div className="pt-2 border-t border-slate-100">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowInvoiceChoiceModal(false);
-                  setShowCheckoutConfirmModal(true);
-                }}
-                className="w-full py-2 bg-slate-205 hover:bg-slate-300 text-slate-800 font-extrabold rounded-xl text-center text-xs transition cursor-pointer"
-              >
-                Tutup Saja
-              </button>
+              <div className="pt-2 border-t border-slate-100 space-y-2">
+                {isPendingNew ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={finalizePendingNewTransaction}
+                      className="w-full py-3 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white font-black rounded-xl text-center text-xs transition cursor-pointer shadow-md flex items-center justify-center gap-1.5"
+                      id="btn-invoice-choice-selesai"
+                    >
+                      <CheckCircle className="w-4 h-4" />
+                      <span>Selesai &amp; Masuk Antrean</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPendingNewTransaction(null);
+                        setShowInvoiceChoiceModal(false);
+                        setActiveInvoice(null);
+                        showToast("Transaksi dibatalkan dan tidak dimasukkan ke antrean.");
+                      }}
+                      className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-center text-[11px] transition cursor-pointer"
+                    >
+                      Batal (Jangan Masukkan Antrean)
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowInvoiceChoiceModal(false);
+                    }}
+                    className="w-full py-2 bg-slate-200 hover:bg-slate-300 text-slate-800 font-extrabold rounded-xl text-center text-xs transition cursor-pointer"
+                  >
+                    Tutup Saja
+                  </button>
+                )}
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ========================================================= */}
       {/* NEW: PHYSICAL THERMAL RECEIPT PREVIEW (58MM PRINTER WIDTH) */}
@@ -6257,10 +6645,15 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
               <button
                 type="button"
                 onClick={() => {
+                  const isPendingNew = !!pendingNewTransaction && pendingNewTransaction.order.id === activeInvoice.id;
                   setShowThermalReceiptModal(false);
-                  setShowProcessSuccessModal(true);
+                  if (isPendingNew) {
+                    setShowInvoiceChoiceModal(true);
+                  } else {
+                    setShowProcessSuccessModal(true);
+                  }
                 }}
-                className="text-slate-400 hover:text-white font-bold text-xs p-1"
+                className="text-slate-400 hover:text-white font-bold text-xs p-1 cursor-pointer"
               >
                 ✕
               </button>
@@ -6763,8 +7156,13 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   }
                   const txt = generateTextReceipt(activeInvoice, settings, currentUser, receiptTemplateMode);
                   printToBluetoothPrinter(txt);
+                  const isPendingNew = !!pendingNewTransaction && pendingNewTransaction.order.id === activeInvoice.id;
                   setShowThermalReceiptModal(false);
-                  setShowProcessSuccessModal(true);
+                  if (isPendingNew) {
+                    setShowInvoiceChoiceModal(true);
+                  } else {
+                    setShowProcessSuccessModal(true);
+                  }
                 }}
                 className="w-full py-2.5 bg-sky-500 hover:bg-sky-600 text-slate-950 font-extrabold rounded-xl text-xs flex items-center justify-center gap-2 transition cursor-pointer shadow-sm"
                 id="btn-thermal-confirm-print"
@@ -6784,17 +7182,42 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   <Phone className="w-3.5 h-3.5" /> Kirim WA Juga
                 </button>
 
+                {pendingNewTransaction && pendingNewTransaction.order.id === activeInvoice.id ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowThermalReceiptModal(false);
+                      setShowInvoiceChoiceModal(true);
+                    }}
+                    className="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-center text-[10px] transition cursor-pointer"
+                  >
+                    ← Kembali
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowThermalReceiptModal(false);
+                      setShowProcessSuccessModal(true);
+                    }}
+                    className="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-center text-[10px] transition cursor-pointer"
+                  >
+                    Tutup Struk
+                  </button>
+                )}
+              </div>
+
+              {pendingNewTransaction && pendingNewTransaction.order.id === activeInvoice.id && (
                 <button
                   type="button"
-                  onClick={() => {
-                    setShowThermalReceiptModal(false);
-                    setShowProcessSuccessModal(true);
-                  }}
-                  className="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-xl text-center text-[10px] transition cursor-pointer"
+                  onClick={finalizePendingNewTransaction}
+                  className="w-full py-2.5 bg-emerald-500 hover:bg-emerald-600 text-white font-black rounded-xl text-center text-xs transition flex items-center justify-center gap-1.5 cursor-pointer shadow-md"
+                  id="btn-thermal-selesai"
                 >
-                  Tutup Struk
+                  <CheckCircle className="w-4 h-4" />
+                  <span>Selesai &amp; Masuk Antrean</span>
                 </button>
-              </div>
+              )}
             </div>
 
           </div>
@@ -7470,7 +7893,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                        showOrderDetailModal.status === OrderStatus.DISETRIKA_DILIPAT ? '👔 Setrika' :
                        showOrderDetailModal.status === OrderStatus.DIKEMAS ? '📦 Kemas' :
                        showOrderDetailModal.status === OrderStatus.SIAP_DIAMBIL ? '✅ Ready' :
-                       showOrderDetailModal.status === OrderStatus.SELESAI ? '🏆 Selesai' : '❌ Batal'}
+                       showOrderDetailModal.status === OrderStatus.SELESAI ? '🏆 Selesai' :
+                       showOrderDetailModal.status === OrderStatus.DIHAPUS ? '🗑️ Dihapus' : '❌ Batal'}
                     </span>
                   </div>
                 </div>
@@ -7545,6 +7969,29 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                 <div className="p-2.5 bg-yellow-50 text-yellow-800 border border-yellow-150 rounded-xl">
                   <span className="font-black block uppercase text-[8.5px] tracking-wider mb-0.5">📌 Catatan Khusus Operator:</span>
                   <p className="italic text-[10px]">{showOrderDetailModal.notes}</p>
+                </div>
+              )}
+
+              {/* Deletion Audit Info */}
+              {showOrderDetailModal.status === OrderStatus.DIHAPUS && (
+                <div className="p-3 bg-rose-50 text-rose-900 border border-rose-200 rounded-xl space-y-1.5">
+                  <span className="font-black block uppercase text-[9px] tracking-wider text-rose-700">
+                    🗑️ Informasi Penghapusan Transaksi
+                  </span>
+                  <p className="text-[11px] font-bold leading-snug">
+                    Alasan: {showOrderDetailModal.deleteReason || 'Tidak ada alasan tercatat'}
+                  </p>
+                  <div className="text-[9.5px] text-rose-700/90 flex flex-wrap gap-x-3 gap-y-0.5 pt-0.5">
+                    {showOrderDetailModal.deletedFromStatus && (
+                      <span>Status sebelumnya: <strong>{showOrderDetailModal.deletedFromStatus}</strong></span>
+                    )}
+                    {showOrderDetailModal.deletedBy && (
+                      <span>Dihapus oleh: <strong>{showOrderDetailModal.deletedBy}</strong></span>
+                    )}
+                    <span>
+                      Waktu: <strong>{safeDateStr(showOrderDetailModal.deletedAt || showOrderDetailModal.updatedAt)} {safeTimeStr(showOrderDetailModal.deletedAt || showOrderDetailModal.updatedAt)}</strong>
+                    </span>
+                  </div>
                 </div>
               )}
 
@@ -7668,17 +8115,30 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                 📲 Kirim Struk WhatsApp
               </button>
 
-              {showOrderDetailModal.status !== OrderStatus.SELESAI && showOrderDetailModal.status !== OrderStatus.DIBATALKAN && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    handleOpenEditOrderModal(showOrderDetailModal);
-                    setShowOrderDetailModal(null);
-                  }}
-                  className="w-full py-2.5 bg-slate-850 hover:bg-slate-700 text-slate-200 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
-                >
-                  ✏️ Edit Rincian Jasa
-                </button>
+              {showOrderDetailModal.status !== OrderStatus.SELESAI && showOrderDetailModal.status !== OrderStatus.DIBATALKAN && showOrderDetailModal.status !== OrderStatus.DIHAPUS && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleOpenEditOrderModal(showOrderDetailModal);
+                      setShowOrderDetailModal(null);
+                    }}
+                    className="w-full py-2.5 bg-slate-850 hover:bg-slate-700 text-slate-200 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+                  >
+                    ✏️ Edit Rincian Jasa
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetId = showOrderDetailModal.id;
+                      setShowOrderDetailModal(null);
+                      handleDeleteOrder(targetId);
+                    }}
+                    className="w-full py-2.5 bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 font-bold rounded-xl text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+                  >
+                    🗑️ Hapus Transaksi
+                  </button>
+                </>
               )}
 
               <button
@@ -8105,10 +8565,10 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     key={perf.id}
                     type="button"
                     onClick={() => setEditingOrderPerfume(perf.name)}
-                    className={`py-2 px-1 rounded-xl border text-center font-bold capitalize transition cursor-pointer text-[11px] ${
+                    className={`py-2 px-1 rounded-xl border text-center font-black capitalize transition cursor-pointer text-[11px] ${
                       editingOrderPerfume === perf.name
-                        ? 'bg-sky-500 border-sky-600 text-white shadow-xs font-black'
-                        : 'bg-slate-50 border-slate-200 hover:bg-slate-100 text-slate-650'
+                        ? 'bg-sky-500 border-sky-400 text-slate-950 shadow-sm ring-2 ring-sky-300'
+                        : 'bg-slate-800 border-slate-700 hover:bg-slate-700 text-white'
                     }`}
                   >
                     {perf.icon || getPerfumeEmoji(perf.name)} {perf.name}
@@ -8376,38 +8836,82 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       {/* ========================================================= */}
       {/* 5. POPUP KONFIRMASI HAPUS TRANSAKSI (LAUNDRY QUEUE) */}
       {/* ========================================================= */}
-      {showDeleteConfirmOrderModal && deletingOrderId && (
-        <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-3xl p-6 max-w-sm w-full border border-slate-100 shadow-2xl space-y-4 animate-scaleIn text-center select-none animate-fadeIn">
-            <div className="space-y-2">
-              <span className="text-3xl block">⚠️</span>
-              <h4 className="font-extrabold text-slate-900 text-xs uppercase tracking-wider">Hapus Data Transaksi</h4>
-              <p className="text-slate-500 font-semibold text-[11.5px] leading-relaxed">
-                apakah ingin menghapus data transaksi ini?
-              </p>
-            </div>
-            <div className="flex gap-2 text-xs pt-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowDeleteConfirmOrderModal(false);
-                  setDeletingOrderId(null);
-                }}
-                className="flex-1 py-2 bg-slate-200 hover:bg-slate-250 text-slate-700 font-bold rounded-xl transition cursor-pointer"
-              >
-                Batal
-              </button>
-              <button
-                type="button"
-                onClick={() => executeDeleteOrder(deletingOrderId)}
-                className="flex-1 py-2 bg-rose-600 hover:bg-rose-700 text-white font-black rounded-xl transition shadow-md cursor-pointer"
-              >
-                Ya, Hapus Data
-              </button>
+      {showDeleteConfirmOrderModal && deletingOrderId && (() => {
+        const targetDeleteOrder = orders.find(o => o.id === deletingOrderId);
+        return (
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+            <div className="bg-white rounded-3xl p-5 sm:p-6 max-w-sm w-full border border-slate-100 shadow-2xl space-y-4 animate-scaleIn animate-fadeIn">
+              <div className="space-y-1.5 text-center select-none">
+                <span className="text-3xl block">🗑️</span>
+                <h4 className="font-extrabold text-slate-900 text-xs uppercase tracking-wider">Konfirmasi Hapus Transaksi</h4>
+                {targetDeleteOrder && (
+                  <div className="bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2 text-[11px] text-slate-700 font-semibold">
+                    <div className="font-mono font-black text-slate-900">{targetDeleteOrder.invoiceNumber}</div>
+                    <div className="truncate">{targetDeleteOrder.customerName} • Rp {targetDeleteOrder.totalAmount.toLocaleString('id-ID')}</div>
+                  </div>
+                )}
+                <p className="text-slate-500 font-semibold text-[11px] leading-relaxed pt-1">
+                  Transaksi yang dihapus akan dipindahkan ke riwayat tersembunyi pada tab Selesai.
+                </p>
+              </div>
+
+              <div className="space-y-1.5 text-left">
+                <label className="block text-[10.5px] font-extrabold text-slate-700 uppercase tracking-wide">
+                  Alasan Penghapusan <span className="text-rose-600">*</span>
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={500}
+                  autoFocus
+                  value={deleteReason}
+                  onChange={(e) => {
+                    setDeleteReason(e.target.value);
+                    if (deleteReasonError && e.target.value.trim()) {
+                      setDeleteReasonError('');
+                    }
+                  }}
+                  placeholder="Tuliskan alasan menghapus transaksi ini (misal: salah input berat/layanan, pelanggan batal, nota ganda)..."
+                  className={`w-full bg-slate-50 border rounded-xl p-2.5 text-xs font-semibold text-slate-800 focus:bg-white focus:outline-none transition resize-none ${
+                    deleteReasonError
+                      ? 'border-rose-400 focus:border-rose-500 ring-1 ring-rose-200'
+                      : 'border-slate-200 focus:border-rose-500'
+                  }`}
+                />
+                <div className="flex items-center justify-between text-[10px]">
+                  {deleteReasonError ? (
+                    <span className="text-rose-600 font-bold">{deleteReasonError}</span>
+                  ) : (
+                    <span className="text-slate-400 font-medium">Wajib diisi sebagai riwayat audit</span>
+                  )}
+                  <span className="text-slate-400 font-mono">{deleteReason.length}/500</span>
+                </div>
+              </div>
+
+              <div className="flex gap-2 text-xs pt-1 select-none">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDeleteConfirmOrderModal(false);
+                    setDeletingOrderId(null);
+                    setDeleteReason('');
+                    setDeleteReasonError('');
+                  }}
+                  className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  onClick={() => executeDeleteOrder(deletingOrderId, deleteReason)}
+                  className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-black rounded-xl transition shadow-md cursor-pointer active:scale-95"
+                >
+                  Ya, Hapus Data
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* ========================================================= */}
       {/* 7. POPUP PILIHAN METODE PEMBAYARAN SAAT SERAHKAN */}
@@ -8778,8 +9282,12 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
               <button
                 type="button"
                 onClick={() => {
+                  const readyOrderSnapshot: Order = {
+                    ...readyOrderToNotify,
+                    status: OrderStatus.SIAP_DIAMBIL,
+                  };
                   updateOrderStatus(readyOrderToNotify.id, OrderStatus.SIAP_DIAMBIL, OrderStatus.DIKEMAS);
-                  redirectToWhatsApp(readyOrderToNotify);
+                  redirectToWhatsApp(readyOrderSnapshot, 'siap_diambil');
                   setReadyOrderToNotify(null);
                 }}
                 className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl transition shadow-md flex items-center justify-center gap-1.5 cursor-pointer"
@@ -9216,7 +9724,13 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
               </div>
               <button
                 type="button"
-                onClick={() => setWhatsAppPreviewModal(prev => ({ ...prev, isOpen: false }))}
+                onClick={() => {
+                  const isPendingWaNew = !!pendingNewTransaction && whatsAppPreviewModal.order?.id === pendingNewTransaction.order.id;
+                  setWhatsAppPreviewModal(prev => ({ ...prev, isOpen: false }));
+                  if (isPendingWaNew) {
+                    setShowInvoiceChoiceModal(true);
+                  }
+                }}
                 className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-500 flex items-center justify-center font-bold text-xs transition cursor-pointer shrink-0 ml-2"
                 title="Tutup"
               >
@@ -9286,7 +9800,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     const encodedText = encodeURIComponent(whatsAppPreviewModal.messageText);
                     const waUrl = `https://wa.me/${whatsAppPreviewModal.cleanPhone}?text=${encodedText}`;
                     window.open(waUrl, '_blank', 'noopener,noreferrer');
+                    const isPendingWaNew = !!pendingNewTransaction && whatsAppPreviewModal.order?.id === pendingNewTransaction.order.id;
                     setWhatsAppPreviewModal(prev => ({ ...prev, isOpen: false }));
+                    if (isPendingWaNew) {
+                      setShowInvoiceChoiceModal(true);
+                    }
                     showToast("🚀 Mengarahkan langsung ke aplikasi WhatsApp...");
                   }}
                   className="flex-1 py-2.5 px-3 bg-emerald-500 hover:bg-emerald-600 active:scale-98 text-white rounded-xl font-black text-xs transition cursor-pointer flex items-center justify-center gap-1.5 shadow-md shadow-emerald-500/20"
@@ -9297,12 +9815,30 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                 </button>
               </div>
 
+              {pendingNewTransaction && whatsAppPreviewModal.order?.id === pendingNewTransaction.order.id && (
+                <button
+                  type="button"
+                  onClick={finalizePendingNewTransaction}
+                  className="w-full py-2.5 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white rounded-xl font-black text-xs transition cursor-pointer flex items-center justify-center gap-1.5 shadow-md"
+                  id="btn-wa-preview-selesai"
+                >
+                  <CheckCircle className="w-4 h-4" />
+                  <span>Selesai &amp; Masuk Antrean</span>
+                </button>
+              )}
+
               <button
                 type="button"
-                onClick={() => setWhatsAppPreviewModal(prev => ({ ...prev, isOpen: false }))}
+                onClick={() => {
+                  const isPendingWaNew = !!pendingNewTransaction && whatsAppPreviewModal.order?.id === pendingNewTransaction.order.id;
+                  setWhatsAppPreviewModal(prev => ({ ...prev, isOpen: false }));
+                  if (isPendingWaNew) {
+                    setShowInvoiceChoiceModal(true);
+                  }
+                }}
                 className="w-full py-1 text-center text-slate-400 hover:text-slate-600 text-[11px] font-bold cursor-pointer"
               >
-                Batal / Tutup
+                {pendingNewTransaction && whatsAppPreviewModal.order?.id === pendingNewTransaction.order.id ? '← Kembali ke Menu Struk / WA' : 'Batal / Tutup'}
               </button>
             </div>
           </div>

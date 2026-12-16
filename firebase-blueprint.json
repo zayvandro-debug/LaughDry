@@ -1,97 +1,106 @@
 {
   "entities": {
-    "Tenant": {
-      "title": "Tenant",
-      "description": "Dokumen Profil Tenant (Pemilik Bisnis Laundry)",
+    "EmailMapping": {
+      "title": "EmailMapping",
+      "description": "Pemetaan email akun ke Firebase UID pemilik database untuk sinkronisasi multi-perangkat",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "businessName": { "type": "string" },
-        "email": { "type": "string" },
-        "ownerName": { "type": "string" },
-        "createdAt": { "type": "string", "format": "date-time" }
+        "uid": { "type": "string", "maxLength": 128 }
       },
-      "required": ["id", "businessName", "email"]
+      "required": ["uid"]
+    },
+    "AuthorizedAccess": {
+      "title": "AuthorizedAccess",
+      "description": "Daftar UID atau email perangkat/cabang yang diizinkan mengakses database owner",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 200 },
+        "grantedAt": { "type": "string", "format": "date-time" },
+        "grantedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Data akun operator/owner/karyawan POS laundry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "role": { "type": "string", "enum": ["owner", "karyawan", "kasir", "admin"] },
+        "email": { "type": "string", "maxLength": 200 },
+        "username": { "type": "string", "maxLength": 80 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "password": { "type": "string", "maxLength": 150 },
+        "icon": { "type": "string", "maxLength": 50 }
+      },
+      "required": ["id", "name", "role", "email", "username", "branchId"]
     },
     "Branch": {
       "title": "Branch",
-      "description": "Tabel Cabang Laundry",
+      "description": "Data cabang outlet laundry",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "address": { "type": "string" },
-        "phone": { "type": "string" }
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "address": { "type": "string", "maxLength": 500 },
+        "phone": { "type": "string", "maxLength": 40 }
       },
       "required": ["id", "name", "address", "phone"]
     },
-    "Employee": {
-      "title": "Employee",
-      "description": "Tabel Data Akun & Login Karyawan Cabang",
-      "type": "object",
-      "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "role": { "type": "string", "enum": ["kasir", "karyawan", "admin"] },
-        "username": { "type": "string" },
-        "password": { "type": "string", "description": "PIN atau Password Login Karyawan" },
-        "isActive": { "type": "boolean" },
-        "branchId": { "type": "string" }
-      },
-      "required": ["id", "name", "role", "username", "password", "isActive", "branchId"]
-    },
     "Service": {
       "title": "Service",
-      "description": "Tabel Layanan yang Dapat Dikonfigurasi (Global per Tenant)",
+      "description": "Layanan laundry yang dikonfigurasi outlet",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "category": { "type": "string", "enum": ["kiloan", "satuan"] },
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "category": { "type": "string", "enum": ["kiloan", "satuan", "antar_jemput", "antar jemput"] },
         "price": { "type": "number" },
-        "unit": { "type": "string" },
-        "estimateHours": { "type": "integer" },
+        "unit": { "type": "string", "maxLength": 30 },
+        "estimateHours": { "type": "number" },
         "isActive": { "type": "boolean" },
-        "promiseName": { "type": "string" },
-        "promiseDurationText": { "type": "string" }
+        "promiseName": { "type": "string", "maxLength": 80 },
+        "promiseDurationText": { "type": "string", "maxLength": 80 }
       },
       "required": ["id", "name", "category", "price", "unit", "estimateHours", "isActive"]
     },
     "Perfume": {
       "title": "Perfume",
-      "description": "Tabel Pilihan Aroma Parfum (Global per Tenant)",
+      "description": "Pilihan aroma parfum laundry",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "description": { "type": "string" },
-        "isActive": { "type": "boolean" }
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 100 },
+        "description": { "type": "string", "maxLength": 300 },
+        "isActive": { "type": "boolean" },
+        "icon": { "type": "string", "maxLength": 30 }
       },
       "required": ["id", "name", "isActive"]
     },
     "SystemSettings": {
       "title": "SystemSettings",
-      "description": "Tabel Pengaturan Sistem Laundry (Doc Tunggal per Tenant)",
+      "description": "Pengaturan sistem outlet, struk termal, QRIS, dan poin loyalitas",
       "type": "object",
       "properties": {
         "logoUrl": { "type": "string" },
         "pointsMultiplier": { "type": "number" },
         "pointsValue": { "type": "number" },
-        "bluetoothPrinterAddress": { "type": "string" }
+        "bluetoothPrinterAddress": { "type": "string", "maxLength": 250 }
       },
       "required": ["logoUrl", "pointsMultiplier", "pointsValue", "bluetoothPrinterAddress"]
     },
     "Customer": {
       "title": "Customer",
-      "description": "Tabel Pelanggan CRM (Global per Tenant)",
+      "description": "Data pelanggan CRM beserta saldo deposit dan poin loyalitas",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "name": { "type": "string" },
-        "phone": { "type": "string" },
-        "address": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "address": { "type": "string", "maxLength": 500 },
         "depositBalance": { "type": "number" },
-        "loyaltyPoints": { "type": "integer" },
+        "loyaltyPoints": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "lastActive": { "type": "string", "format": "date-time" }
       },
@@ -99,53 +108,43 @@
     },
     "Expense": {
       "title": "Expense",
-      "description": "Tabel Pengeluaran Laundry Cabang",
+      "description": "Catatan pengeluaran operasional laundry",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "description": { "type": "string" },
-        "category": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 500 },
+        "category": { "type": "string", "maxLength": 100 },
         "amount": { "type": "number" },
+        "branchId": { "type": "string", "maxLength": 128 },
         "date": { "type": "string", "format": "date-time" },
-        "recordedBy": { "type": "string", "description": "employeeId atau userUid" }
+        "recordedBy": { "type": "string", "maxLength": 150 }
       },
-      "required": ["id", "description", "category", "amount", "date", "recordedBy"]
+      "required": ["id", "description", "category", "amount", "branchId", "date", "recordedBy"]
     },
     "Order": {
       "title": "Order",
-      "description": "Tabel Transaksi Utama Laundry Cabang",
+      "description": "Transaksi order laundry pelanggan",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "invoiceNumber": { "type": "string" },
-        "customerId": { "type": "string" },
-        "customerName": { "type": "string" },
-        "customerPhone": { "type": "string" },
-        "services": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "serviceId": { "type": "string" },
-              "name": { "type": "string" },
-              "qty": { "type": "number" },
-              "price": { "type": "number" },
-              "subtotal": { "type": "number" }
-            },
-            "required": ["serviceId", "name", "qty", "price", "subtotal"]
-          }
-        },
-        "perfumeId": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "invoiceNumber": { "type": "string", "maxLength": 80 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 150 },
+        "customerPhone": { "type": "string", "maxLength": 40 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "items": { "type": "array" },
         "totalAmount": { "type": "number" },
         "paymentMethod": { "type": "string", "enum": ["Cash", "QRIS", "Transfer", "Deposit"] },
-        "paymentStatus": { "type": "string", "enum": ["Lunas", "Belum Lunas"] },
-        "status": { "type": "string" },
-        "notes": { "type": "string" },
+        "paymentStatus": { "type": "string", "enum": ["Lunas", "Belum Lunas", "Bayar DP"] },
+        "status": { "type": "string", "maxLength": 60 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "estimatedCompletion": { "type": "string", "format": "date-time" },
-        "pointsEarned": { "type": "integer" },
-        "createdBy": { "type": "string", "description": "employeeId pencatat order" }
+        "pointsEarned": { "type": "number" },
+        "deleteReason": { "type": "string", "maxLength": 500 },
+        "deletedAt": { "type": "string", "format": "date-time" },
+        "deletedBy": { "type": "string", "maxLength": 150 },
+        "deletedFromStatus": { "type": "string", "maxLength": 60 }
       },
       "required": [
         "id",
@@ -153,94 +152,111 @@
         "customerId",
         "customerName",
         "customerPhone",
-        "services",
         "totalAmount",
         "paymentMethod",
         "paymentStatus",
         "status",
         "createdAt",
-        "updatedAt",
-        "estimatedCompletion",
-        "pointsEarned",
-        "createdBy"
+        "updatedAt"
       ]
     },
     "AttendanceRecord": {
       "title": "AttendanceRecord",
-      "description": "Tabel Absensi Karyawan harian per Cabang",
+      "description": "Catatan absensi masuk/pulang dan rekonsiliasi laci kasir",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 150 },
+        "branchId": { "type": "string", "maxLength": 128 },
         "checkIn": { "type": "string", "format": "date-time" },
         "checkOut": { "type": "string", "format": "date-time" },
-        "workDuration": { "type": "integer" },
-        "status": { "type": "string", "enum": ["Hadir", "Selesai"] },
-        "notes": { "type": "string" },
-        "latLong": { "type": "string" }
+        "status": { "type": "string", "enum": ["Hadir", "Selesai", "Ditolak"] }
       },
-      "required": ["id", "checkIn", "status"]
+      "required": ["id", "userId", "userName", "branchId", "checkIn", "status"]
     },
     "PushNotification": {
       "title": "PushNotification",
-      "description": "Notifikasi Push Real-Time untuk Owner",
+      "description": "Notifikasi push real-time transaksi dan operasional untuk Owner",
       "type": "object",
       "properties": {
-        "id": { "type": "string" },
-        "title": { "type": "string" },
-        "body": { "type": "string" },
+        "id": { "type": "string", "maxLength": 128 },
+        "title": { "type": "string", "maxLength": 200 },
+        "body": { "type": "string", "maxLength": 1000 },
         "createdAt": { "type": "string", "format": "date-time" },
-        "invoiceNumber": { "type": "string" },
-        "amount": { "type": "number" },
-        "cashierName": { "type": "string" },
         "isRead": { "type": "boolean" }
       },
-      "required": ["id", "title", "body", "createdAt"]
+      "required": ["id", "title", "body", "createdAt", "isRead"]
+    },
+    "WhatsAppTemplate": {
+      "title": "WhatsAppTemplate",
+      "description": "Template pesan WhatsApp untuk nota, pemberitahuan cucian selesai, dan promo",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 150 },
+        "category": { "type": "string", "enum": ["nota_layanan", "siap_diambil", "promo"] },
+        "body": { "type": "string", "maxLength": 5000 }
+      },
+      "required": ["id", "name", "category", "body"]
     }
   },
   "firestore": {
-    "/tenants/{ownerUid}": {
-      "schema": "Tenant",
-      "description": "Koleksi tenant pemilik bisnis laundry"
+    "/email_mappings/{email}": {
+      "schema": "EmailMapping",
+      "description": "Pemetaan email ke UID owner untuk sinkronisasi cloud multi-perangkat"
     },
-    "/tenants/{ownerUid}/branches/{branchId}": {
+    "/users_db/{ownerUid}/authorized_uids/{uid}": {
+      "schema": "AuthorizedAccess",
+      "description": "Daftar UID perangkat/staff yang diizinkan mengakses database owner"
+    },
+    "/users_db/{ownerUid}/authorized_emails/{email}": {
+      "schema": "AuthorizedAccess",
+      "description": "Daftar email terverifikasi yang diizinkan mengakses database owner"
+    },
+    "/users_db/{ownerUid}/users/{userId}": {
+      "schema": "User",
+      "description": "Akun pengguna/kasir milik outlet"
+    },
+    "/users_db/{ownerUid}/branches/{branchId}": {
       "schema": "Branch",
-      "description": "Subkoleksi cabang laundry milik tenant"
+      "description": "Daftar cabang outlet laundry"
     },
-    "/tenants/{ownerUid}/branches/{branchId}/employees/{employeeId}": {
-      "schema": "Employee",
-      "description": "Subkoleksi karyawan yang terdaftar di masing-masing cabang"
-    },
-    "/tenants/{ownerUid}/services/{serviceId}": {
+    "/users_db/{ownerUid}/services/{serviceId}": {
       "schema": "Service",
-      "description": "Koleksi variasi layanan global per tenant"
+      "description": "Daftar layanan laundry"
     },
-    "/tenants/{ownerUid}/perfumes/{perfumeId}": {
+    "/users_db/{ownerUid}/parfume/{perfumeId}": {
       "schema": "Perfume",
-      "description": "Koleksi pilihan aroma parfum global per tenant"
+      "description": "Daftar pilihan aroma parfum"
     },
-    "/tenants/{ownerUid}/settings/general": {
+    "/users_db/{ownerUid}/settings/{settingId}": {
       "schema": "SystemSettings",
-      "description": "Dokumen tunggal pengaturan sistem laundry per tenant"
+      "description": "Pengaturan sistem outlet"
     },
-    "/tenants/{ownerUid}/customers/{customerId}": {
+    "/users_db/{ownerUid}/customers/{customerId}": {
       "schema": "Customer",
-      "description": "Koleksi CRM pelanggan global per tenant"
+      "description": "Data pelanggan CRM"
     },
-    "/tenants/{ownerUid}/branches/{branchId}/expenses/{expenseId}": {
+    "/users_db/{ownerUid}/expenses/{expenseId}": {
       "schema": "Expense",
-      "description": "Koleksi pengeluaran laundry per cabang"
+      "description": "Data pengeluaran usaha"
     },
-    "/tenants/{ownerUid}/branches/{branchId}/orders/{orderId}": {
+    "/users_db/{ownerUid}/orders/{orderId}": {
       "schema": "Order",
-      "description": "Koleksi transaksi order laundry per cabang"
+      "description": "Transaksi order laundry"
     },
-    "/tenants/{ownerUid}/branches/{branchId}/employees/{employeeId}/attendance/{attendanceId}": {
+    "/users_db/{ownerUid}/attendance/{attendanceId}": {
       "schema": "AttendanceRecord",
-      "description": "Pencatatan absensi harian per karyawan"
+      "description": "Data absensi karyawan"
     },
-    "/tenants/{ownerUid}/notifications/{notificationId}": {
+    "/users_db/{ownerUid}/push_notifications/{notificationId}": {
       "schema": "PushNotification",
-      "description": "Koleksi notifikasi push real-time FCM untuk owner tenant"
+      "description": "Notifikasi real-time untuk owner"
+    },
+    "/users_db/{ownerUid}/templates/{templateId}": {
+      "schema": "WhatsAppTemplate",
+      "description": "Template pesan WhatsApp outlet"
     }
   }
 }

@@ -653,12 +653,13 @@ export class PrinterManager {
           const tmpl = templates.find(t => t.category === 'nota_layanan') || templates[0];
           if (tmpl && tmpl.body) {
             const dbCustomer = order.customerName || 'Pelanggan';
+            const isLunasOrDP = order.paymentStatus === 'Lunas' || order.paymentStatus === 'Bayar DP';
             const waText = tmpl.body
               .replace(/\{\{customer_name\}\}/g, dbCustomer)
               .replace(/\{\{invoice_number\}\}/g, order.invoiceNumber)
               .replace(/\{\{total_amount\}\}/g, `Rp ${(order.totalAmount || 0).toLocaleString('id-ID')}`)
               .replace(/\{\{services_list\}\}/g, (order.items || []).map((i: any) => i.serviceName).join(', '))
-              .replace(/\{\{payment_method\}\}/g, order.paymentMethod || 'Cash')
+              .replace(/\{\{payment_method\}\}/g, isLunasOrDP ? (order.paymentMethod || 'Cash') : '-')
               .replace(/\{\{payment_status\}\}/g, order.paymentStatus || 'Lunas');
 
             applyEl(el);

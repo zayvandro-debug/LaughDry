@@ -448,8 +448,12 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   const [ratesTab, setRatesTab] = useState<'kiloan' | 'satuan' | 'antar_jemput'>('kiloan');
   const [settingsInnerTab, setSettingsInnerTab] = useState<'general' | 'receipt' | 'wa' | 'data'>('general');
 
-  // Pagination states for Owner Dashboard tables
+  // Pagination and sort states for Owner Dashboard tables
   const [expensePage, setExpensePage] = useState<number>(1);
+  const [expenseSortBy, setExpenseSortBy] = useState<'date' | 'amount' | 'category'>('date');
+  const [expenseSortDir, setExpenseSortDir] = useState<'desc' | 'asc'>('desc');
+  const [opexSortBy, setOpexSortBy] = useState<'date' | 'amount' | 'category'>('date');
+  const [opexSortDir, setOpexSortDir] = useState<'desc' | 'asc'>('desc');
   const [attendancePage, setAttendancePage] = useState<number>(1);
 
   // Archiving & Cleanup states
@@ -1594,6 +1598,9 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     if (norm === 'dibatalkan' || norm === 'batal' || norm === 'cancelled') {
       return OrderStatus.DIBATALKAN;
     }
+    if (norm === 'dihapus' || norm === 'hapus' || norm === 'deleted') {
+      return OrderStatus.DIHAPUS;
+    }
     
     const values = Object.values(OrderStatus);
     const matched = values.find(v => v.toLowerCase() === norm);
@@ -2246,30 +2253,69 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
       });
   };
 
+  const handleExpenseSortChange = (field: 'date' | 'amount' | 'category') => {
+    if (expenseSortBy === field) {
+      setExpenseSortDir(prev => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setExpenseSortBy(field);
+      setExpenseSortDir(field === 'category' ? 'asc' : 'desc');
+    }
+    setExpensePage(1);
+  };
+
+  const handleOpexSortChange = (field: 'date' | 'amount' | 'category') => {
+    if (opexSortBy === field) {
+      setOpexSortDir(prev => (prev === 'desc' ? 'asc' : 'desc'));
+    } else {
+      setOpexSortBy(field);
+      setOpexSortDir(field === 'category' ? 'asc' : 'desc');
+    }
+    setOpexPage(1);
+  };
+
+  const sortExpenseItems = (list: Expense[], field: 'date' | 'amount' | 'category', dir: 'desc' | 'asc') => {
+    const sign = dir === 'asc' ? 1 : -1;
+    return [...list].sort((a, b) => {
+      if (field === 'amount') {
+        return ((Number(a.amount) || 0) - (Number(b.amount) || 0)) * sign;
+      }
+      if (field === 'category') {
+        const catCmp = (a.category || '').localeCompare(b.category || '', 'id-ID');
+        if (catCmp !== 0) return catCmp * sign;
+        return new Date(b.date).getTime() - new Date(a.date).getTime();
+      }
+      return (new Date(a.date).getTime() - new Date(b.date).getTime()) * sign;
+    });
+  };
+
   // CALCULATIONS (with branch filters)
   const filteredOrders = orders.filter(o => selectedBranch === 'all' || o.branchId === selectedBranch);
-  const filteredExpenses = expenses.filter(e => {
-    const branchMatch = selectedBranch === 'all' || e.branchId === selectedBranch;
-    if (!branchMatch) return false;
-    
-    // Check Date Range if set
-    const expenseDateOnly = e.date.split('T')[0];
-    if (expenseStartDate && expenseDateOnly < expenseStartDate) return false;
-    if (expenseEndDate && expenseDateOnly > expenseEndDate) return false;
-    
-    return true;
-  });
+  const filteredExpenses = sortExpenseItems(
+    expenses.filter(e => {
+      const branchMatch = selectedBranch === 'all' || e.branchId === selectedBranch;
+      if (!branchMatch) return false;
+      
+      // Check Date Range if set
+      const expenseDateOnly = e.date.split('T')[0];
+      if (expenseStartDate && expenseDateOnly < expenseStartDate) return false;
+      if (expenseEndDate && expenseDateOnly > expenseEndDate) return false;
+      
+      return true;
+    }),
+    expenseSortBy,
+    expenseSortDir
+  );
 
   // Core indicators
   const totalOmzet = filteredOrders
-    .filter(o => o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN)
+    .filter(o => o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS)
     .reduce((sum, o) => sum + o.totalAmount, 0);
 
   const totalPiutang = filteredOrders
-    .filter(o => o.paymentStatus !== 'Lunas' && o.status !== OrderStatus.DIBATALKAN)
+    .filter(o => o.paymentStatus !== 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS)
     .reduce((sum, o) => sum + o.totalAmount, 0);
 
-  const activeOrdersCount = filteredOrders.filter(o => o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN).length;
+  const activeOrdersCount = filteredOrders.filter(o => o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS).length;
   const completedOrdersCount = filteredOrders.filter(o => o.status === OrderStatus.SELESAI).length;
   
   const totalOPEX = expenses
@@ -2282,21 +2328,21 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   const activeTodayStr = todayDateStr;
 
   const orderHariIniCount = filteredOrders.filter(
-    o => !o.isImported && getOrderLocalDate(o.paymentDate || o.createdAt) === activeTodayStr && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN
+    o => !o.isImported && getOrderLocalDate(o.paymentDate || o.createdAt) === activeTodayStr && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS
   ).length;
   const omzetHariIni = filteredOrders
-    .filter(o => !o.isImported && getOrderLocalDate(o.paymentDate || o.createdAt) === activeTodayStr && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN)
+    .filter(o => !o.isImported && getOrderLocalDate(o.paymentDate || o.createdAt) === activeTodayStr && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS)
     .reduce((sum, o) => sum + o.totalAmount, 0);
 
   const piutangHariIni = filteredOrders
-    .filter(o => !o.isImported && getOrderLocalDate(o.createdAt) === activeTodayStr && o.paymentStatus !== 'Lunas' && o.status !== OrderStatus.DIBATALKAN)
+    .filter(o => !o.isImported && getOrderLocalDate(o.createdAt) === activeTodayStr && o.paymentStatus !== 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS)
     .reduce((sum, o) => sum + o.totalAmount, 0);
 
   // Business Intelligence Forecasting (Linear Regression trend)
   // Let's analyze omzet of 28th, 29th, 30th May 2026 to output standard forecast
   const getOmzetByDate = (dateStr: string) => {
     return filteredOrders
-      .filter(o => !o.isImported && getOrderLocalDate(o.paymentDate || o.createdAt) === dateStr && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN)
+      .filter(o => !o.isImported && getOrderLocalDate(o.paymentDate || o.createdAt) === dateStr && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS)
       .reduce((sum, o) => sum + o.totalAmount, 0);
   };
 
@@ -2359,7 +2405,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
     // 2. Aggregate from orders within the selected analysis period
     orders.forEach(o => {
-      if (o.status !== OrderStatus.DIBATALKAN) {
+      if (o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS) {
         const orderDate = new Date(o.createdAt);
         if (start && orderDate < start) return;
         if (end && orderDate > end) return;
@@ -2393,7 +2439,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     const start = monthlyReportStartDate;
     const end = monthlyReportEndDate;
     return filteredOrders.filter(o => {
-      if (o.status === OrderStatus.DIBATALKAN) return false;
+      if (o.status === OrderStatus.DIBATALKAN || o.status === OrderStatus.DIHAPUS) return false;
       const paymentTime = getOrderLocalDate(o.paymentDate || o.createdAt);
       return paymentTime >= start && paymentTime <= end;
     });
@@ -2414,7 +2460,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     let inRangeTransactionsCount = 0;
 
     filteredOrders.forEach(o => {
-      if (o.status === OrderStatus.DIBATALKAN || o.paymentStatus !== 'Lunas') return;
+      if (o.status === OrderStatus.DIBATALKAN || o.status === OrderStatus.DIHAPUS || o.paymentStatus !== 'Lunas') return;
       const oDate = new Date(o.createdAt);
       if (start && oDate < start) return;
       if (end && oDate > end) return;
@@ -2452,7 +2498,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     const end = paymentEndDate ? new Date(paymentEndDate + "T23:59:59") : null;
     
     return filteredOrders.filter(o => {
-      if (o.status === OrderStatus.DIBATALKAN || o.paymentStatus !== 'Lunas') return false;
+      if (o.status === OrderStatus.DIBATALKAN || o.status === OrderStatus.DIHAPUS || o.paymentStatus !== 'Lunas') return false;
       const oDate = new Date(o.createdAt);
       if (start && oDate < start) return false;
       if (end && oDate > end) return false;
@@ -2479,12 +2525,12 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
       const dailyRevenue = filteredOrders
         .filter(o => {
           const oDate = o.paymentDate || o.createdAt;
-          return getOrderLocalDate(oDate) === datePrefix && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN;
+          return getOrderLocalDate(oDate) === datePrefix && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS;
         })
         .reduce((sum, o) => sum + o.totalAmount, 0);
 
       const dailyTrxCount = filteredOrders
-        .filter(o => getOrderLocalDate(o.createdAt) === datePrefix && o.status !== OrderStatus.DIBATALKAN)
+        .filter(o => getOrderLocalDate(o.createdAt) === datePrefix && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS)
         .length;
 
       data.push({
@@ -2562,7 +2608,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   // Real-time Revenue Trends Data (Daily, Weekly, Monthly)
   const revenueTrendData = React.useMemo(() => {
     const successfulOrders = filteredOrders.filter(
-      o => o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN
+      o => o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS
     );
 
     const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
@@ -2769,7 +2815,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
     // 2. Cross-reference with database orders within date range for direct attribution
     orders.forEach(o => {
-      if (o.status === OrderStatus.DIBATALKAN) return;
+      if (o.status === OrderStatus.DIBATALKAN || o.status === OrderStatus.DIHAPUS) return;
       const oDate = new Date(o.createdAt);
       const isDateInRange = oDate >= start && oDate <= end;
 
@@ -2843,7 +2889,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   const handleDownloadLunasSummaryReport = (startDate: string, endDate: string) => {
     const lunasOrders = filteredOrders.filter(o => {
       const oDate = getOrderLocalDate(o.paymentDate || o.createdAt);
-      return oDate >= startDate && oDate <= endDate && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN;
+      return oDate >= startDate && oDate <= endDate && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS;
     });
 
     const totalOmzetLunas = lunasOrders.reduce((sum, o) => sum + o.totalAmount, 0);
@@ -2930,7 +2976,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   const handleDownloadLunasPDFReport = (startDate: string, endDate: string) => {
     const lunasOrders = filteredOrders.filter(o => {
       const oDate = getOrderLocalDate(o.paymentDate || o.createdAt);
-      return oDate >= startDate && oDate <= endDate && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN;
+      return oDate >= startDate && oDate <= endDate && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS;
     });
 
     const totalOmzetLunas = lunasOrders.reduce((sum, o) => sum + o.totalAmount, 0);
@@ -2952,7 +2998,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
     const unpaidOrders = filteredOrders.filter(o => {
       const oDate = getOrderLocalDate(o.createdAt);
-      return oDate >= startDate && oDate <= endDate && o.paymentStatus !== 'Lunas' && o.status !== OrderStatus.DIBATALKAN;
+      return oDate >= startDate && oDate <= endDate && o.paymentStatus !== 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS;
     });
     paymentStatusCount['BELUM LUNAS'] = unpaidOrders.length;
 
@@ -2973,7 +3019,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
   const handleDownloadTodayPDF = () => {
     const activeTodayStr = new Date().toISOString().split('T')[0];
-    const todayOrders = filteredOrders.filter(o => o.createdAt.startsWith(activeTodayStr) && o.paymentStatus === 'Lunas');
+    const todayOrders = filteredOrders.filter(o => o.createdAt.startsWith(activeTodayStr) && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS);
     
     const mappedOrders = todayOrders.map(o => ({
       invoiceNumber: o.invoiceNumber,
@@ -5270,13 +5316,38 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
           {/* List Expenses Table */}
           <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
             <div className="p-3.5 bg-slate-50 border-b border-slate-100 flex flex-wrap justify-between items-center gap-2">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="font-bold text-slate-800 text-xs uppercase">Jurnal Pengeluaran</span>
                 <span className="text-[10px] text-red-650 font-bold bg-red-50 border border-red-150 px-2 py-0.5 rounded-full">
                   Total Terfilter: Rp {filteredExpenses.reduce((s, e) => s + e.amount, 0).toLocaleString()}
                 </span>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
+                <div className="flex items-center gap-1 bg-white border border-slate-200 rounded-lg px-1.5 py-0.5 mr-1">
+                  <span className="text-[9.5px] font-bold text-slate-400 uppercase px-1">Sort by:</span>
+                  {[
+                    { key: 'date' as const, label: 'Tanggal' },
+                    { key: 'amount' as const, label: 'Jumlah' },
+                    { key: 'category' as const, label: 'Kategori' }
+                  ].map(opt => {
+                    const isActive = expenseSortBy === opt.key;
+                    return (
+                      <button
+                        key={opt.key}
+                        type="button"
+                        onClick={() => handleExpenseSortChange(opt.key)}
+                        className={`px-2 py-0.5 rounded text-[10px] font-bold transition cursor-pointer flex items-center gap-0.5 ${
+                          isActive
+                            ? 'bg-slate-800 text-white'
+                            : 'text-slate-600 hover:bg-slate-100'
+                        }`}
+                      >
+                        <span>{opt.label}</span>
+                        {isActive && <span className="text-[9px] text-sky-300">{expenseSortDir === 'desc' ? '↓' : '↑'}</span>}
+                      </button>
+                    );
+                  })}
+                </div>
                 <button
                   type="button"
                   onClick={() => {
@@ -5322,9 +5393,15 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
               <table className="w-full text-left font-sans text-xs">
                 <thead>
                   <tr className="bg-slate-100 text-slate-655 border-b border-slate-200">
-                    <th className="p-3">Tanggal</th>
-                    <th className="p-3">Kategori</th>
-                    <th className="p-3 text-right">Jumlah (OPEX)</th>
+                    <th className="p-3 cursor-pointer hover:text-slate-900 select-none" onClick={() => handleExpenseSortChange('date')}>
+                      Tanggal {expenseSortBy === 'date' ? (expenseSortDir === 'desc' ? '↓' : '↑') : ''}
+                    </th>
+                    <th className="p-3 cursor-pointer hover:text-slate-900 select-none" onClick={() => handleExpenseSortChange('category')}>
+                      Kategori {expenseSortBy === 'category' ? (expenseSortDir === 'desc' ? '↓' : '↑') : ''}
+                    </th>
+                    <th className="p-3 text-right cursor-pointer hover:text-slate-900 select-none" onClick={() => handleExpenseSortChange('amount')}>
+                      Jumlah (OPEX) {expenseSortBy === 'amount' ? (expenseSortDir === 'desc' ? '↓' : '↑') : ''}
+                    </th>
                     <th className="p-3">Metode</th>
                     <th className="p-3">Deskripsi</th>
                     <th className="p-3">Oleh</th>
@@ -5334,11 +5411,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                 </thead>
                 <tbody className="divide-y divide-slate-100 text-slate-700">
                   {(() => {
-                    const reversed = [...filteredExpenses].reverse();
                     const perPage = 10;
-                    const totalPages = Math.ceil(reversed.length / perPage) || 1;
+                    const totalPages = Math.ceil(filteredExpenses.length / perPage) || 1;
                     const safePage = Math.min(expensePage, totalPages);
-                    const paginated = reversed.slice((safePage - 1) * perPage, safePage * perPage);
+                    const paginated = filteredExpenses.slice((safePage - 1) * perPage, safePage * perPage);
 
                     return paginated.map(e => {
                     const branchMock = branches.find(b => b.id === e.branchId);
@@ -9424,7 +9500,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                 <span>Total Omzet Lunas Terhitung:</span>
                 <strong className="text-emerald-700 font-mono text-sm">
                   Rp {filteredOrders
-                    .filter(o => getOrderLocalDate(o.paymentDate || o.createdAt) === activeTodayStr && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN)
+                    .filter(o => getOrderLocalDate(o.paymentDate || o.createdAt) === activeTodayStr && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS)
                     .reduce((acc, o) => acc + o.totalAmount, 0)
                     .toLocaleString('id-ID')}
                 </strong>
@@ -9433,7 +9509,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
             <div className="p-6 overflow-y-auto flex-1">
               {(() => {
-                const todayLunasOrders = filteredOrders.filter(o => getOrderLocalDate(o.paymentDate || o.createdAt) === activeTodayStr && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN);
+                const todayLunasOrders = filteredOrders.filter(o => getOrderLocalDate(o.paymentDate || o.createdAt) === activeTodayStr && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS);
                 const itemsPerPage = 5;
                 const totalPages = Math.ceil(todayLunasOrders.length / itemsPerPage) || 1;
                 const safePage = Math.min(todayTransactionsPage, totalPages);
@@ -10427,7 +10503,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
               {(() => {
                 const filtered = filteredOrders.filter(o => {
                   const oDate = getOrderLocalDate(o.paymentDate || o.createdAt);
-                  return oDate >= accumulatedStartDate && oDate <= accumulatedEndDate && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN;
+                  return oDate >= accumulatedStartDate && oDate <= accumulatedEndDate && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS;
                 });
                 const totalFilteredOmzet = filtered.reduce((acc, o) => acc + o.totalAmount, 0);
 
@@ -10448,7 +10524,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
               {(() => {
                 const filtered = filteredOrders.filter(o => {
                   const oDate = getOrderLocalDate(o.paymentDate || o.createdAt);
-                  return oDate >= accumulatedStartDate && oDate <= accumulatedEndDate && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN;
+                  return oDate >= accumulatedStartDate && oDate <= accumulatedEndDate && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS;
                 });
 
                 const itemsPerPage = 5;
@@ -10613,7 +10689,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                   Rp {totalPiutang.toLocaleString('id-ID')}
                 </strong>
                 <span className="text-[10px] bg-rose-200/60 px-1.5 py-0.5 rounded-md font-bold text-rose-700">
-                  {filteredOrders.filter(o => o.paymentStatus !== 'Lunas' && o.status !== OrderStatus.DIBATALKAN).length} Transaksi
+                  {filteredOrders.filter(o => o.paymentStatus !== 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS).length} Transaksi
                 </span>
               </div>
             </div>
@@ -10621,7 +10697,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
             {/* List Body */}
             <div className="p-6 overflow-y-auto flex-1">
               {(() => {
-                const unfulfilled = filteredOrders.filter(o => o.paymentStatus !== 'Lunas' && o.status !== OrderStatus.DIBATALKAN);
+                const unfulfilled = filteredOrders.filter(o => o.paymentStatus !== 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS);
 
                 const itemsPerPage = 5;
                 const totalPages = Math.ceil(unfulfilled.length / itemsPerPage) || 1;
@@ -10818,9 +10894,13 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
               {(() => {
                 const startLimit = opexFilterStartDate;
                 const endLimit = opexFilterEndDate + 'T23:59:59';
-                const filtered = expenses.filter(e => {
-                  return e.date >= startLimit && e.date <= endLimit;
-                });
+                const filtered = sortExpenseItems(
+                  expenses.filter(e => {
+                    return e.date >= startLimit && e.date <= endLimit;
+                  }),
+                  opexSortBy,
+                  opexSortDir
+                );
 
                 const itemsPerPage = 5;
                 const totalPages = Math.ceil(filtered.length / itemsPerPage) || 1;
@@ -10837,15 +10917,47 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
                 return (
                   <div className="space-y-4">
+                    <div className="flex items-center justify-end gap-1.5">
+                      <span className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">Sort by:</span>
+                      {[
+                        { key: 'date' as const, label: 'Tanggal' },
+                        { key: 'amount' as const, label: 'Jumlah' },
+                        { key: 'category' as const, label: 'Kategori' }
+                      ].map(opt => {
+                        const isActive = opexSortBy === opt.key;
+                        return (
+                          <button
+                            key={opt.key}
+                            type="button"
+                            onClick={() => handleOpexSortChange(opt.key)}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-bold transition cursor-pointer border flex items-center gap-1 ${
+                              isActive
+                                ? 'bg-slate-800 text-white border-slate-800'
+                                : 'bg-slate-50 hover:bg-slate-100 text-slate-600 border-slate-200'
+                            }`}
+                          >
+                            <span>{opt.label}</span>
+                            {isActive && <span className="text-[9px] text-sky-300">{opexSortDir === 'desc' ? '↓' : '↑'}</span>}
+                          </button>
+                        );
+                      })}
+                    </div>
+
                     <div className="overflow-x-auto">
                       <table className="w-full text-left border-collapse text-xs">
                         <thead>
                           <tr className="border-b border-slate-200 text-slate-500 font-bold uppercase tracking-wider text-[10px] pb-2">
-                            <th className="pb-3 text-left">Tanggal</th>
+                            <th className="pb-3 text-left cursor-pointer hover:text-slate-900 select-none" onClick={() => handleOpexSortChange('date')}>
+                              Tanggal {opexSortBy === 'date' ? (opexSortDir === 'desc' ? '↓' : '↑') : ''}
+                            </th>
                             <th className="pb-3 text-left">Deskripsi Pengeluaran</th>
-                            <th className="pb-3 text-left">Kategori</th>
+                            <th className="pb-3 text-left cursor-pointer hover:text-slate-900 select-none" onClick={() => handleOpexSortChange('category')}>
+                              Kategori {opexSortBy === 'category' ? (opexSortDir === 'desc' ? '↓' : '↑') : ''}
+                            </th>
                             <th className="pb-3 text-left">Disimpan Oleh</th>
-                            <th className="pb-3 text-right">Jumlah Biaya</th>
+                            <th className="pb-3 text-right cursor-pointer hover:text-slate-900 select-none" onClick={() => handleOpexSortChange('amount')}>
+                              Jumlah Biaya {opexSortBy === 'amount' ? (opexSortDir === 'desc' ? '↓' : '↑') : ''}
+                            </th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-100 text-slate-700">

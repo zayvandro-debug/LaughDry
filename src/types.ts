@@ -57,6 +57,7 @@ export enum OrderStatus {
   SIAP_DIAMBIL = 'Siap Diambil',
   SELESAI = 'Selesai',
   DIBATALKAN = 'Dibatalkan',
+  DIHAPUS = 'Dihapus',
 }
 
 export interface OrderItem {
@@ -102,6 +103,10 @@ export interface Order {
   setrikaCashierName?: string;
   packingCashierName?: string;
   isImported?: boolean;
+  deleteReason?: string;
+  deletedAt?: string;
+  deletedBy?: string;
+  deletedFromStatus?: string;
 }
 
 export type ExpenseCategory =

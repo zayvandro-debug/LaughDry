@@ -207,8 +207,9 @@ export class LaughDryDatabase {
     const baseUrl = settings.vercelTrackingUrl?.trim() || '';
     if (!baseUrl) return '';
 
-    // Ambil owner UID dari Firebase Auth atau localStorage (auth sudah diimport di file ini)
-    const ownerUid = auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid') || '';
+    // Ambil owner UID dari shared database ID (jika terhubung), Firebase Auth, atau localStorage
+    const sharedDbId = localStorage.getItem('laughdry_shared_database_id')?.trim() || '';
+    const ownerUid = sharedDbId || auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid') || '';
 
     try {
       const url = new URL(baseUrl);
@@ -897,7 +898,7 @@ export class LaughDryDatabase {
     const updatedOrders = currentOrders.map(order => {
       const matchCustomer = data.find(c => c.id === order.customerId);
       if (matchCustomer) {
-        const isTransactionActive = order.status !== OrderStatus.SELESAI && order.status !== OrderStatus.DIBATALKAN;
+        const isTransactionActive = order.status !== OrderStatus.SELESAI && order.status !== OrderStatus.DIBATALKAN && order.status !== OrderStatus.DIHAPUS;
         if (isTransactionActive && order.customerPhone !== matchCustomer.phone) {
           ordersUpdated = true;
           return {
@@ -1192,7 +1193,7 @@ export class LaughDryDatabase {
     const toKeep: Order[] = [];
 
     orders.forEach(o => {
-      const isCompletedOrCancelled = o.status === OrderStatus.SELESAI || o.status === OrderStatus.DIBATALKAN;
+      const isCompletedOrCancelled = o.status === OrderStatus.SELESAI || o.status === OrderStatus.DIBATALKAN || o.status === OrderStatus.DIHAPUS;
       const orderDateStr = o.completedAt || o.updatedAt || o.createdAt;
       const orderTime = new Date(orderDateStr).getTime();
 
@@ -1602,7 +1603,8 @@ export class LaughDryDatabase {
     const ownerParam = typeof window !== 'undefined'
       ? new URLSearchParams(window.location.search).get('owner')?.trim() || null
       : null;
-    const uid = auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid') || ownerParam;
+    const sharedDbId = localStorage.getItem('laughdry_shared_database_id')?.trim() || '';
+    const uid = sharedDbId || auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid') || ownerParam;
     if (!uid) {
       console.warn("Unauthenticated. Skipping realtime listeners.");
       return;

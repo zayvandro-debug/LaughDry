@@ -68,7 +68,7 @@ export default function CustomerTracking() {
           return o.customerId === found.id || (oPhoneClean && fPhoneClean && oPhoneClean === fPhoneClean);
         });
 
-        const active = userOrders.filter(o => o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN);
+        const active = userOrders.filter(o => o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS);
         const history = userOrders.filter(o => o.status === OrderStatus.SELESAI || o.status === OrderStatus.DIBATALKAN);
 
         setActiveOrders(active);
@@ -162,7 +162,7 @@ export default function CustomerTracking() {
           return o.customerId === found.id || (oPhoneClean && fPhoneClean && oPhoneClean === fPhoneClean);
         });
 
-        const active = userOrders.filter(o => o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN);
+        const active = userOrders.filter(o => o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS);
         const history = userOrders.filter(o => o.status === OrderStatus.SELESAI || o.status === OrderStatus.DIBATALKAN);
 
         setActiveOrders(active);
@@ -211,7 +211,7 @@ export default function CustomerTracking() {
           const cPhoneClean = phoneToWatch ? phoneToWatch.replace(/\D/g, '') : '';
           return o.customerId === customer.id || (oPhoneClean && cPhoneClean && oPhoneClean === cPhoneClean);
         });
-        setActiveOrders(userOrders.filter(o => o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN));
+        setActiveOrders(userOrders.filter(o => o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS));
         setCompletedHistory(userOrders.filter(o => o.status === OrderStatus.SELESAI || o.status === OrderStatus.DIBATALKAN));
         // Refresh customer data (poin & deposit bisa berubah)
         const freshCusts = LaughDryDatabase.getCustomers();

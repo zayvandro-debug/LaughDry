@@ -1023,7 +1023,7 @@ export default function App() {
       )}
 
       {/* Main Container Viewport */}
-      <main className="flex-1 w-full max-w-7xl mx-auto px-4 md:px-8 pt-2 pb-6">
+      <main className={`flex-1 w-full max-w-7xl mx-auto px-4 md:px-8 pt-2 flex flex-col ${activeConsole === 'karyawan' && loggedInCashier ? 'pb-0' : 'pb-6'}`}>
 
         {/* Dynamic viewport renderer switch */}
         <AnimatePresence mode="wait">
@@ -1175,7 +1175,7 @@ export default function App() {
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: -15 }}
               transition={{ duration: 0.25, ease: "easeOut" }}
-              className="w-full"
+              className="w-full flex-1 flex flex-col"
             >
               {loggedInCashier ? (
                 <EmployeeConsole loggedInUser={loggedInCashier} onLogout={handleCashierLogout} />
@@ -1271,12 +1271,14 @@ export default function App() {
 
       </main>
 
-      {/* Clean Footer Bar */}
-      <footer className="py-4 text-[11px] text-slate-400 font-sans mt-8 text-center border-t border-slate-100">
-        <div className="max-w-7xl mx-auto px-4">
-          <span>LaughDry &copy; 2026</span>
-        </div>
-      </footer>
+      {/* Clean Footer Bar (hidden in active POS Kasir to maximize queue viewport without bottom gap) */}
+      {!(activeConsole === 'karyawan' && loggedInCashier) && (
+        <footer className="py-4 text-[11px] text-slate-400 font-sans mt-8 text-center border-t border-slate-100">
+          <div className="max-w-7xl mx-auto px-4">
+            <span>LaughDry &copy; 2026</span>
+          </div>
+        </footer>
+      )}
 
       {/* Sign Out Confirmation Modal */}
       {showSignOutConfirmModal && (
