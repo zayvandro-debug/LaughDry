@@ -55,6 +55,7 @@ export enum OrderStatus {
   DISETRIKA_DILIPAT = 'Disetrika/Dilipat',
   DIKEMAS = 'Dikemas',
   SIAP_DIAMBIL = 'Siap Diambil',
+  DISERAHKAN_BELUM_LUNAS = 'Diserahkan (Belum Lunas)',
   SELESAI = 'Selesai',
   DIBATALKAN = 'Dibatalkan',
   DIHAPUS = 'Dihapus',
@@ -103,10 +104,16 @@ export interface Order {
   setrikaCashierName?: string;
   packingCashierName?: string;
   isImported?: boolean;
+  handoverMethod?: 'Diambil Langsung' | 'Antar-Jemput';
+  itemHandedOver?: boolean;
+  handoverAt?: string;
+  handoverBy?: string;
   deleteReason?: string;
   deletedAt?: string;
   deletedBy?: string;
   deletedFromStatus?: string;
+  restoredAt?: string;
+  restoredBy?: string;
 }
 
 export type ExpenseCategory =

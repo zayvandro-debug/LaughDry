@@ -10755,9 +10755,24 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                                   </div>
                                 </td>
                                 <td className="py-3 text-center">
-                                  <span className="px-2 py-0.5 text-[8.5px] font-extrabold uppercase rounded bg-amber-50 text-amber-700 border border-amber-150">
-                                    {order.status}
-                                  </span>
+                                  <div className="flex flex-col items-center gap-1">
+                                    <span className={`px-2 py-0.5 text-[8.5px] font-extrabold uppercase rounded border ${
+                                      order.status === OrderStatus.DISERAHKAN_BELUM_LUNAS || order.itemHandedOver
+                                        ? 'bg-orange-100 text-orange-900 border-orange-300'
+                                        : 'bg-amber-50 text-amber-700 border-amber-150'
+                                    }`}>
+                                      {order.status}
+                                    </span>
+                                    {(order.status === OrderStatus.DISERAHKAN_BELUM_LUNAS || order.itemHandedOver) ? (
+                                      <span className="text-[8px] font-black text-orange-700 bg-orange-50 px-1.5 py-0.25 rounded border border-orange-200">
+                                        📤 Barang Keluar ({order.handoverMethod || 'Diambil'})
+                                      </span>
+                                    ) : (
+                                      <span className="text-[8px] font-bold text-slate-400">
+                                        🏠 Barang Masih di Laundry
+                                      </span>
+                                    )}
+                                  </div>
                                 </td>
                                 <td className="py-3 text-right font-black text-rose-600">Rp {order.totalAmount.toLocaleString('id-ID')}</td>
                               </tr>

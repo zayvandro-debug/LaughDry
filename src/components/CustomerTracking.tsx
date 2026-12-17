@@ -424,16 +424,22 @@ export default function CustomerTracking() {
                     OrderStatus.SIAP_DIAMBIL
                   ];
 
-                  const currentIdx = steps.indexOf(order.status);
+                  const isHandedUnpaid = order.status === OrderStatus.DISERAHKAN_BELUM_LUNAS || (!!order.itemHandedOver && order.paymentStatus !== 'Lunas');
+                  const currentIdx = isHandedUnpaid ? steps.length - 1 : steps.indexOf(order.status);
 
                   return (
-                    <div key={order.id} className="p-5 bg-slate-50 border border-slate-200 rounded-2xl space-y-4 shadow-sm">
+                    <div key={order.id} className={`p-5 rounded-2xl space-y-4 shadow-sm border ${isHandedUnpaid ? 'bg-orange-50/60 border-orange-200' : 'bg-slate-50 border-slate-200'}`}>
                       
                       {/* Invoice meta info */}
                       <div className="flex flex-col md:flex-row md:items-center justify-between gap-2 border-b border-slate-200 pb-2.5 text-xs">
                         <div>
-                          <div className="font-semibold text-slate-800 flex items-center gap-1.5">
+                          <div className="font-semibold text-slate-800 flex items-center gap-1.5 flex-wrap">
                             <span className="text-sky-400 font-extrabold bg-slate-900 border border-slate-800 rounded-xl px-2.5 py-0.5">{order.invoiceNumber}</span>
+                            {isHandedUnpaid && (
+                              <span className="bg-orange-600 text-white text-[10px] font-black px-2.5 py-0.5 rounded-xl">
+                                📦 Barang Diserahkan ({order.handoverMethod || 'Diambil Langsung'}) • Menunggu Pelunasan
+                              </span>
+                            )}
                           </div>
                           <div className="text-[11px] text-slate-400 font-mono mt-0.5">Estimasi Selesai: {new Date(order.estimatedCompletion).toLocaleString('id-ID')}</div>
                         </div>
@@ -516,7 +522,9 @@ export default function CustomerTracking() {
                       <div className="flex justify-between items-center text-slate-600 select-none">
                         <div>
                           <span className="font-mono font-bold text-slate-800">{order.invoiceNumber}</span>
-                          <span className="text-[10px] text-slate-400 font-mono block">Selesai: {new Date(order.createdAt).toLocaleDateString()}</span>
+                          <span className="text-[10px] text-slate-400 font-mono block">
+                            Selesai: {new Date(order.completedAt || order.updatedAt || order.createdAt).toLocaleString('id-ID', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                          </span>
                         </div>
                         <span className={`px-2 py-0.5 rounded font-bold text-[9px] uppercase border ${isCanceled ? 'bg-red-50 text-red-700 border-red-200' : 'bg-emerald-50 text-emerald-800 border-emerald-200'}`}>
                           {order.status}

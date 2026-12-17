@@ -40,7 +40,8 @@ import {
   Usb,
   Sliders,
   Copy,
-  Check
+  Check,
+  RotateCcw
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { LaughDryDatabase } from '../data/mockDatabase';
@@ -107,6 +108,17 @@ const safeDateStr = (dateVal: any, fallbackStr = '--') => {
   }
 };
 
+const safeDateWithYearStr = (dateVal: any, fallbackStr = '--') => {
+  if (!dateVal) return fallbackStr;
+  try {
+    const d = new Date(dateVal);
+    if (isNaN(d.getTime())) return fallbackStr;
+    return d.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
+  } catch (e) {
+    return fallbackStr;
+  }
+};
+
 const safeTimeStr = (dateVal: any, fallbackStr = '--:--') => {
   if (!dateVal) return fallbackStr;
   try {
@@ -116,6 +128,38 @@ const safeTimeStr = (dateVal: any, fallbackStr = '--:--') => {
   } catch (e) {
     return fallbackStr;
   }
+};
+
+const toLocalYyyyMmDd = (dateVal: any): string | null => {
+  if (!dateVal) return null;
+  try {
+    const d = new Date(dateVal);
+    if (isNaN(d.getTime())) return null;
+    const yyyy = d.getFullYear();
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    const dd = String(d.getDate()).padStart(2, '0');
+    return `${yyyy}-${mm}-${dd}`;
+  } catch (e) {
+    return null;
+  }
+};
+
+const getQueueDueState = (order: Order): 'overdue' | 'today' | null => {
+  if (
+    order.status === OrderStatus.SIAP_DIAMBIL ||
+    order.status === OrderStatus.DISERAHKAN_BELUM_LUNAS ||
+    order.status === OrderStatus.SELESAI ||
+    order.status === OrderStatus.DIBATALKAN ||
+    order.status === OrderStatus.DIHAPUS
+  ) {
+    return null;
+  }
+  const estYmd = toLocalYyyyMmDd(order.estimatedCompletion);
+  const todayYmd = toLocalYyyyMmDd(new Date());
+  if (!estYmd || !todayYmd) return null;
+  if (estYmd < todayYmd) return 'overdue';
+  if (estYmd === todayYmd) return 'today';
+  return null;
 };
 
 const cleanAndMapTextForThermal = (text: string): string => {
@@ -545,6 +589,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
             ? `${(invoice.paymentStatus || 'LUNAS').toUpperCase()} via ${invoice.paymentMethod}`
             : (invoice.paymentStatus || 'BELUM LUNAS').toUpperCase();
           t += showPfx ? `Status: ${stStr}\n` : `${stStr}\n`;
+          if (invoice.status === OrderStatus.SELESAI || invoice.completedAt) {
+            const doneDate = invoice.completedAt || invoice.updatedAt || invoice.createdAt;
+            const doneStr = new Date(doneDate).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' });
+            t += showPfx ? `Seles: ${doneStr}\n` : `${doneStr}\n`;
+          }
           break;
         }
 
@@ -746,7 +795,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   const [statusFilter, setStatusFilter] = useState<string>('all');
   
   // Operational Process Queue granular filters
-  const [processGroupBy, setProcessGroupBy] = useState<'queue' | 'laundry' | 'ironing' | 'packing' | 'ready'>('queue');
+  const [processGroupBy, setProcessGroupBy] = useState<'queue' | 'laundry' | 'ironing' | 'packing' | 'ready' | 'unpaid_handed'>('queue');
   
   // Modals / Dialog states
   const [activeInvoice, setActiveInvoice] = useState<Order | null>(null);
@@ -777,6 +826,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   const [paymentTransitionOrderId, setPaymentTransitionOrderId] = useState<string | null>(null);
   const [showPaymentPopUp, setShowPaymentPopUp] = useState(false);
   const [directPaymentOrderId, setDirectPaymentOrderId] = useState<string | null>(null);
+  const [handoverModalOrderId, setHandoverModalOrderId] = useState<string | null>(null);
+  const [handoverMethodChoice, setHandoverMethodChoice] = useState<'Diambil Langsung' | 'Antar-Jemput'>('Diambil Langsung');
+  const [pendingHandoverMethod, setPendingHandoverMethod] = useState<'Diambil Langsung' | 'Antar-Jemput' | null>(null);
   const [expandedOrders, setExpandedOrders] = useState<Record<string, boolean>>({});
   const toggleOrderExpanded = (orderId: string) => {
     setExpandedOrders(prev => ({
@@ -920,11 +972,13 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     }
   }, [settings?.elementSpacing, showThermalReceiptModal]);
 
-  // Delete & Transition Confirm Modals
+  // Delete, Restore & Transition Confirm Modals
   const [showDeleteConfirmOrderModal, setShowDeleteConfirmOrderModal] = useState(false);
   const [deletingOrderId, setDeletingOrderId] = useState<string | null>(null);
   const [deleteReason, setDeleteReason] = useState('');
   const [deleteReasonError, setDeleteReasonError] = useState('');
+  const [showRestoreConfirmOrderModal, setShowRestoreConfirmOrderModal] = useState(false);
+  const [restoringOrderId, setRestoringOrderId] = useState<string | null>(null);
   const [readyOrderToNotify, setReadyOrderToNotify] = useState<Order | null>(null);
 
   // 5 Menu POS Navigation State
@@ -1990,6 +2044,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       OrderStatus.DISETRIKA_DILIPAT,
       OrderStatus.DIKEMAS,
       OrderStatus.SIAP_DIAMBIL,
+      OrderStatus.DISERAHKAN_BELUM_LUNAS,
       OrderStatus.SELESAI
     ].includes(order.status);
 
@@ -1997,12 +2052,14 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       OrderStatus.DISETRIKA_DILIPAT,
       OrderStatus.DIKEMAS,
       OrderStatus.SIAP_DIAMBIL,
+      OrderStatus.DISERAHKAN_BELUM_LUNAS,
       OrderStatus.SELESAI
     ].includes(order.status);
 
     const hasReachedPacking = [
       OrderStatus.DIKEMAS,
       OrderStatus.SIAP_DIAMBIL,
+      OrderStatus.DISERAHKAN_BELUM_LUNAS,
       OrderStatus.SELESAI
     ].includes(order.status);
 
@@ -2673,12 +2730,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       return;
     }
 
+    if (currentStatus === OrderStatus.DISERAHKAN_BELUM_LUNAS) {
+      setPendingHandoverMethod(orderObj?.handoverMethod || 'Diambil Langsung');
+      setPaymentTransitionOrderId(orderId);
+      setConfirmPaymentMethodName(null);
+      setShowPaymentPopUp(true);
+      return;
+    }
+
     if (nextStatus === OrderStatus.SELESAI) {
-      if (orderObj && orderObj.paymentStatus === 'Lunas') {
-        updateOrderStatus(orderId, nextStatus, currentStatus);
-      } else {
-        setPaymentTransitionOrderId(orderId);
-        setShowPaymentPopUp(true);
+      if (orderObj) {
+        const hasDeliveryItem = orderObj.items.some(it =>
+          it.serviceName.toLowerCase().includes('antar') || it.serviceName.toLowerCase().includes('jemput')
+        );
+        setHandoverMethodChoice(orderObj.handoverMethod || (hasDeliveryItem ? 'Antar-Jemput' : 'Diambil Langsung'));
+        setHandoverModalOrderId(orderId);
       }
       return;
     }
@@ -2789,12 +2855,13 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   };
 
   const updateOrderStatus = (orderId: string, nextStatus: OrderStatus, currentStatus: OrderStatus) => {
+    const nowIso = new Date().toISOString();
     const currentOrders = orders.map(o => {
       if (o.id === orderId) {
         const updatedFields: Partial<Order> = {
           status: nextStatus,
-          updatedAt: new Date().toISOString(),
-          completedAt: nextStatus === OrderStatus.SELESAI ? new Date().toISOString() : o.completedAt
+          updatedAt: nowIso,
+          completedAt: nextStatus === OrderStatus.SELESAI ? nowIso : o.completedAt
         };
         if (nextStatus === OrderStatus.DICUCI) {
           updatedFields.cuciCashierName = currentUser.name;
@@ -2818,6 +2885,91 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     LaughDryDatabase.logActivity(currentUser.id, currentUser.name, currentUser.role, 'STATUS_TRANSITION', `Mengubah status order ord-${orderId.substring(4)} dari [${currentStatus}] ke [${nextStatus}]`);
     loadDB();
     showToast(`Status Order berhasil diubah ke [${nextStatus}]`);
+  };
+
+  const executeHandoverPaid = (orderId: string, chosenHandoverMethod: 'Diambil Langsung' | 'Antar-Jemput') => {
+    const targetOrder = orders.find(o => o.id === orderId);
+    if (!targetOrder) return;
+    const nowIso = new Date().toISOString();
+    const updatedOrders = orders.map(o => {
+      if (o.id === orderId) {
+        return {
+          ...o,
+          status: OrderStatus.SELESAI,
+          handoverMethod: chosenHandoverMethod,
+          itemHandedOver: true,
+          handoverAt: nowIso,
+          handoverBy: currentUser.name,
+          updatedAt: nowIso,
+          completedAt: nowIso,
+        };
+      }
+      return o;
+    });
+
+    LaughDryDatabase.saveOrders(updatedOrders);
+    setOrders(updatedOrders);
+    LaughDryDatabase.logActivity(
+      currentUser.id,
+      currentUser.name,
+      currentUser.role,
+      'HANDOVER_SELESAI',
+      `Menyerahkan order ${targetOrder.invoiceNumber} (${chosenHandoverMethod}) - Pembayaran Lunas. Status Selesai.`
+    );
+    loadDB();
+    setHandoverModalOrderId(null);
+    setPendingHandoverMethod(null);
+    showToast(`✅ Laundry ${targetOrder.invoiceNumber} diserahkan (${chosenHandoverMethod}) & Selesai!`);
+  };
+
+  const executeHandoverUnpaid = (orderId: string, chosenHandoverMethod: 'Diambil Langsung' | 'Antar-Jemput') => {
+    const targetOrder = orders.find(o => o.id === orderId);
+    if (!targetOrder) return;
+    const nowIso = new Date().toISOString();
+    const updatedOrders = orders.map(o => {
+      if (o.id === orderId) {
+        return {
+          ...o,
+          status: OrderStatus.DISERAHKAN_BELUM_LUNAS,
+          handoverMethod: chosenHandoverMethod,
+          itemHandedOver: true,
+          handoverAt: nowIso,
+          handoverBy: currentUser.name,
+          updatedAt: nowIso,
+        };
+      }
+      return o;
+    });
+
+    LaughDryDatabase.saveOrders(updatedOrders);
+    setOrders(updatedOrders);
+    const unpaidAmount = targetOrder.paymentStatus === 'Bayar DP'
+      ? (targetOrder.remainingAmount ?? (targetOrder.totalAmount - (targetOrder.paidAmount || 0)))
+      : targetOrder.totalAmount;
+
+    try {
+      LaundryService.triggerPushNotification({
+        title: `Barang Keluar (Belum Lunas): ${targetOrder.invoiceNumber}`,
+        body: `Laundry ${targetOrder.invoiceNumber} (${targetOrder.customerName}) telah diserahkan via ${chosenHandoverMethod} oleh Kasir ${currentUser.name} namun belum lunas (Sisa: Rp ${unpaidAmount.toLocaleString('id-ID')}).`,
+        invoiceNumber: targetOrder.invoiceNumber,
+        amount: unpaidAmount,
+        cashierName: currentUser.name
+      });
+    } catch (e) {
+      console.error("FCM Push trigger failed:", e);
+    }
+
+    LaughDryDatabase.logActivity(
+      currentUser.id,
+      currentUser.name,
+      currentUser.role,
+      'HANDOVER_UNPAID',
+      `Menyerahkan barang order ${targetOrder.invoiceNumber} via ${chosenHandoverMethod} dengan status Belum Lunas (Piutang keluar laundry: Rp ${unpaidAmount.toLocaleString('id-ID')}).`
+    );
+    loadDB();
+    setHandoverModalOrderId(null);
+    setPendingHandoverMethod(null);
+    showToast(`📤 Barang ${targetOrder.invoiceNumber} diserahkan (${chosenHandoverMethod}) — Tercatat sebagai Keluar (Belum Lunas).`);
   };
 
   const executeReadyToSelesai = (orderId: string, chosenMethod: 'Cash' | 'QRIS' | 'Transfer' | 'Deposit') => {
@@ -2847,9 +2999,14 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       }
     }
 
+    const nowIso = new Date().toISOString();
     const currentOrders = orders.map(o => {
       if (o.id === orderId) {
-        const nextStatus = o.status === OrderStatus.SIAP_DIAMBIL ? OrderStatus.SELESAI : o.status;
+        const shouldCompleteFromReady = o.status === OrderStatus.SIAP_DIAMBIL && !!pendingHandoverMethod;
+        const isAlreadyHandedUnpaid = o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS;
+        const nextStatus = (shouldCompleteFromReady || isAlreadyHandedUnpaid) ? OrderStatus.SELESAI : o.status;
+        const resolvedHandoverMethod = pendingHandoverMethod || o.handoverMethod;
+        const resolvedHandedOver = (shouldCompleteFromReady || isAlreadyHandedUnpaid) ? true : o.itemHandedOver;
         return {
           ...o,
           status: nextStatus,
@@ -2857,9 +3014,12 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           paymentMethod: chosenMethod,
           paidAmount: o.totalAmount,
           remainingAmount: 0,
-          updatedAt: new Date().toISOString(),
-          paymentDate: new Date().toISOString(),
-          completedAt: nextStatus === OrderStatus.SELESAI ? new Date().toISOString() : o.completedAt
+          updatedAt: nowIso,
+          paymentDate: nowIso,
+          completedAt: nextStatus === OrderStatus.SELESAI ? nowIso : o.completedAt,
+          ...(resolvedHandoverMethod ? { handoverMethod: resolvedHandoverMethod } : {}),
+          ...(resolvedHandedOver !== undefined ? { itemHandedOver: resolvedHandedOver } : {}),
+          ...(shouldCompleteFromReady ? { handoverAt: nowIso, handoverBy: currentUser.name } : {})
         };
       }
       return o;
@@ -2891,6 +3051,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     setPaymentTransitionOrderId(null);
     setShowPaymentPopUp(false);
     setConfirmPaymentMethodName(null);
+    setPendingHandoverMethod(null);
     return true;
   };
 
@@ -3121,6 +3282,91 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     setDeleteReason('');
     setDeleteReasonError('');
     setShowDeleteConfirmOrderModal(false);
+  };
+
+  const resolveRestoreTargetStatus = (order: Order): OrderStatus => {
+    const validRestoreStatuses = [
+      OrderStatus.ANTRI,
+      OrderStatus.DICUCI,
+      OrderStatus.DISETRIKA_DILIPAT,
+      OrderStatus.DIKEMAS,
+      OrderStatus.SIAP_DIAMBIL,
+      OrderStatus.DISERAHKAN_BELUM_LUNAS,
+      OrderStatus.SELESAI
+    ];
+    if (order.deletedFromStatus && validRestoreStatuses.includes(order.deletedFromStatus as OrderStatus)) {
+      return order.deletedFromStatus as OrderStatus;
+    }
+    return OrderStatus.ANTRI;
+  };
+
+  const handleRestoreOrder = (orderId: string) => {
+    setRestoringOrderId(orderId);
+    setShowRestoreConfirmOrderModal(true);
+  };
+
+  const executeRestoreOrder = (orderId: string) => {
+    const orderToRestore = orders.find(o => o.id === orderId);
+    if (!orderToRestore) {
+      setRestoringOrderId(null);
+      setShowRestoreConfirmOrderModal(false);
+      return;
+    }
+
+    const targetStatus = resolveRestoreTargetStatus(orderToRestore);
+    const nowIso = new Date().toISOString();
+
+    const updatedOrders = orders.map(o => {
+      if (o.id === orderId) {
+        const {
+          deleteReason: _dr,
+          deletedAt: _da,
+          deletedBy: _db,
+          deletedFromStatus: _dfs,
+          ...cleanOrder
+        } = o;
+        return {
+          ...cleanOrder,
+          status: targetStatus,
+          updatedAt: nowIso,
+          restoredAt: nowIso,
+          restoredBy: currentUser.name,
+          ...(targetStatus === OrderStatus.SELESAI && !cleanOrder.completedAt ? { completedAt: nowIso } : {})
+        };
+      }
+      return o;
+    });
+
+    LaughDryDatabase.saveOrders(updatedOrders);
+    setOrders(updatedOrders);
+
+    const pRestore = orderToRestore.pointsEarned !== undefined ? orderToRestore.pointsEarned : 0;
+    if (pRestore > 0) {
+      const allCustomers = LaughDryDatabase.getCustomers();
+      const updatedCustomers = allCustomers.map(c => {
+        if (c.id === orderToRestore.customerId) {
+          return {
+            ...c,
+            loyaltyPoints: (c.loyaltyPoints || 0) + pRestore
+          };
+        }
+        return c;
+      });
+      LaughDryDatabase.saveCustomers(updatedCustomers);
+      setCustomers(updatedCustomers);
+    }
+
+    LaughDryDatabase.logActivity(
+      currentUser.id,
+      currentUser.name,
+      currentUser.role,
+      'ORDER_RESTORE',
+      `Merestore transaksi ${orderToRestore.invoiceNumber} [${orderId}] kembali ke posisi terakhir (${targetStatus})`
+    );
+    loadDB();
+    showToast(`♻️ Transaksi ${orderToRestore.invoiceNumber} berhasil direstore ke posisi "${targetStatus}".`);
+    setRestoringOrderId(null);
+    setShowRestoreConfirmOrderModal(false);
   };
 
   const handleClearAllActiveQueue = () => {
@@ -4269,18 +4515,61 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   });
                 };
                 const queueBranchOrders = getOrdersForQueue();
+                const isUnpaidHandedOut = (o: Order) =>
+                  o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS ||
+                  (o.itemHandedOver === true &&
+                    o.paymentStatus !== 'Lunas' &&
+                    o.status !== OrderStatus.SELESAI &&
+                    o.status !== OrderStatus.DIBATALKAN &&
+                    o.status !== OrderStatus.DIHAPUS);
+
+                const stageTabs = [
+                  {
+                    key: 'queue',
+                    label: '🕒 Antrean',
+                    list: queueBranchOrders.filter(o => o.status === OrderStatus.ANTRI),
+                    isAlertTab: false
+                  },
+                  {
+                    key: 'laundry',
+                    label: '💦 Laundry',
+                    list: queueBranchOrders.filter(o => o.status === OrderStatus.DICUCI),
+                    isAlertTab: false
+                  },
+                  {
+                    key: 'ironing',
+                    label: '👔 Setrika',
+                    list: queueBranchOrders.filter(o => o.status === OrderStatus.DISETRIKA_DILIPAT),
+                    isAlertTab: false
+                  },
+                  {
+                    key: 'packing',
+                    label: '📦 Packing',
+                    list: queueBranchOrders.filter(o => o.status === OrderStatus.DIKEMAS),
+                    isAlertTab: false
+                  },
+                  {
+                    key: 'ready',
+                    label: '✅ Ready',
+                    list: queueBranchOrders.filter(o => o.status === OrderStatus.SIAP_DIAMBIL),
+                    isAlertTab: false
+                  },
+                  {
+                    key: 'unpaid_handed',
+                    label: '📤 Blm Lunas',
+                    list: queueBranchOrders.filter(isUnpaidHandedOut),
+                    isAlertTab: true
+                  }
+                ];
 
                 return (
                   <>
-                    <div className="grid grid-cols-5 gap-1 pt-0.5 pb-1.5 select-none border-b border-slate-150 sm:border-b-0 px-0">
-                      {[
-                        { key: 'queue', label: '🕒 Antrean', count: queueBranchOrders.filter(o => o.status === OrderStatus.ANTRI).length },
-                        { key: 'laundry', label: '💦 Laundry', count: queueBranchOrders.filter(o => o.status === OrderStatus.DICUCI).length },
-                        { key: 'ironing', label: '👔 Setrika', count: queueBranchOrders.filter(o => o.status === OrderStatus.DISETRIKA_DILIPAT).length },
-                        { key: 'packing', label: '📦 Packing', count: queueBranchOrders.filter(o => o.status === OrderStatus.DIKEMAS).length },
-                        { key: 'ready', label: '✅ Ready', count: queueBranchOrders.filter(o => o.status === OrderStatus.SIAP_DIAMBIL).length },
-                      ].map(tab => {
+                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-1 pt-0.5 pb-1.5 select-none border-b border-slate-150 sm:border-b-0 px-0">
+                      {stageTabs.map(tab => {
                         const isSelected = processGroupBy === tab.key;
+                        const count = tab.list.length;
+                        const urgentDueCount = tab.list.filter(o => getQueueDueState(o) !== null).length;
+                        const hasOverdue = tab.list.some(o => getQueueDueState(o) === 'overdue');
                         return (
                           <button
                             key={tab.key}
@@ -4289,27 +4578,55 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             className={`relative text-center flex flex-col items-center justify-center gap-0.5 py-1 sm:py-2 px-0.5 sm:px-1 rounded-lg sm:rounded-xl text-[8.5px] sm:text-[10px] font-extrabold transition-all duration-250 outline-none min-w-0 w-full cursor-pointer border ${
                               isSelected
                                 ? 'border-transparent text-white font-black'
-                                : 'bg-white hover:bg-slate-50 border-slate-205 text-slate-500'
+                                : tab.isAlertTab && count > 0
+                                  ? 'bg-orange-50 hover:bg-orange-100/80 border-orange-300 text-orange-800'
+                                  : urgentDueCount > 0
+                                    ? hasOverdue
+                                      ? 'bg-rose-50/70 hover:bg-rose-50 border-rose-300 text-rose-800'
+                                      : 'bg-amber-50/70 hover:bg-amber-50 border-amber-300 text-amber-900'
+                                    : 'bg-white hover:bg-slate-50 border-slate-205 text-slate-500'
                             }`}
                           >
                             {/* Active indicator background slide/fade animation */}
                             {isSelected && (
                               <motion.div
                                 layoutId="activeAlurPill"
-                                className="absolute inset-0 bg-slate-900 rounded-lg sm:rounded-xl"
+                                className={`absolute inset-0 rounded-lg sm:rounded-xl ${tab.isAlertTab ? 'bg-orange-700' : 'bg-slate-900'}`}
                                 transition={{ type: 'spring', stiffness: 380, damping: 28 }}
                               />
                             )}
                             
                             {/* Text & label wrapper raised index for relative positioning over layoutId div */}
                             <span className="relative z-10 truncate max-w-full px-0.5 leading-tight">{tab.label}</span>
-                            <span className={`relative z-10 px-1 py-0.2 sm:px-1.5 sm:py-0.5 text-[7.5px] sm:text-[8px] rounded font-black leading-tight ${
-                              isSelected ? 'bg-sky-400 text-slate-950 shadow-xs' : 'bg-slate-150 text-slate-500'
-                            }`}>{tab.count}</span>
+                            <div className="relative z-10 flex items-center justify-center gap-1">
+                              <span className={`px-1 py-0.2 sm:px-1.5 sm:py-0.5 text-[7.5px] sm:text-[8px] rounded font-black leading-tight ${
+                                isSelected
+                                  ? tab.isAlertTab ? 'bg-orange-300 text-orange-950 shadow-xs' : 'bg-sky-400 text-slate-950 shadow-xs'
+                                  : tab.isAlertTab && count > 0
+                                    ? 'bg-orange-500 text-white'
+                                    : 'bg-slate-150 text-slate-500'
+                              }`}>{count}</span>
+                              {urgentDueCount > 0 && (
+                                <span
+                                  className={`px-1 py-0.2 text-[7px] rounded font-black leading-tight ${
+                                    hasOverdue ? 'bg-rose-500 text-white' : 'bg-amber-400 text-amber-950'
+                                  }`}
+                                  title={`${urgentDueCount} antrean jatuh tempo / lewat estimasi selesai`}
+                                >
+                                  ⚠️{urgentDueCount}
+                                </span>
+                              )}
+                            </div>
                           </button>
                         );
                       })}
                     </div>
+
+                    {processGroupBy === 'unpaid_handed' && (
+                      <div className="mt-1 mb-1 px-3 py-2 bg-orange-50 border border-orange-200 rounded-xl flex items-center justify-between gap-2 text-[10px] font-bold text-orange-900">
+                        <span>📤 Daftar barang laundry yang sudah diambil / diantar keluar namun belum lunas pembayarannya.</span>
+                      </div>
+                    )}
 
                     {/* Tableless In-progress lists - Expanded down to bottom tab menu */}
                     <div className="flex-1 min-h-0 pt-1">
@@ -4330,6 +4647,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                               if (processGroupBy === 'ironing') return s === OrderStatus.DISETRIKA_DILIPAT;
                               if (processGroupBy === 'packing') return s === OrderStatus.DIKEMAS;
                               if (processGroupBy === 'ready') return s === OrderStatus.SIAP_DIAMBIL;
+                              if (processGroupBy === 'unpaid_handed') return isUnpaidHandedOut(o);
                               return false;
                             });
 
@@ -4346,7 +4664,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             if (searchedQueueOrders.length === 0) {
                               return (
                                 <div className="p-8 text-center text-xs text-slate-400 font-bold bg-white border border-slate-150 rounded-xl">
-                                  {queueSearchQuery ? 'Tidak ada antrean yang cocok dengan kata kunci pencarian.' : 'Tidak ada antrean dalam filter ini.'}
+                                  {queueSearchQuery
+                                    ? 'Tidak ada antrean yang cocok dengan kata kunci pencarian.'
+                                    : processGroupBy === 'unpaid_handed'
+                                      ? 'Tidak ada barang yang sudah diserahkan dengan pembayaran belum lunas.'
+                                      : 'Tidak ada antrean dalam filter ini.'}
                                 </div>
                               );
                             }
@@ -4364,8 +4686,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     else if (o.status === OrderStatus.DISETRIKA_DILIPAT) nextStepLabel = 'Kemas 📦';
                     else if (o.status === OrderStatus.DIKEMAS) nextStepLabel = 'Siap Ambil ✅';
                     else if (o.status === OrderStatus.SIAP_DIAMBIL) nextStepLabel = 'Serahkan 🎉';
+                    else if (o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS) nextStepLabel = 'Lunasi & Selesai 💳';
 
                     const isExpanded = !!expandedOrders[o.id];
+                    const dueState = getQueueDueState(o);
+                    const isUnpaidHandedCard = o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS || (!!o.itemHandedOver && o.paymentStatus !== 'Lunas');
+
+                    const cardSurfaceClass = dueState === 'overdue'
+                      ? 'bg-rose-50/95 border-rose-400 hover:border-rose-500 ring-1 ring-rose-300/70'
+                      : dueState === 'today'
+                        ? 'bg-amber-50/95 border-amber-400 hover:border-amber-500 ring-1 ring-amber-300/70'
+                        : isUnpaidHandedCard
+                          ? 'bg-orange-50/85 border-orange-350 hover:border-orange-500'
+                          : isExpanded
+                            ? 'bg-white border-sky-400 hover:border-sky-300'
+                            : 'bg-white border-slate-150 hover:border-sky-300';
 
                     return (
                       <div className="relative overflow-hidden rounded-xl bg-rose-500 w-full" key={o.id}>
@@ -4386,12 +4721,12 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                               handleDeleteOrder(o.id);
                             }
                           }}
-                          className={`bg-white border rounded-xl shadow-2xs relative z-10 w-full touch-pan-y cursor-grab active:cursor-grabbing hover:border-sky-300 transition-all text-slate-755 ${isExpanded ? 'border-sky-400' : 'border-slate-150'}`}
+                          className={`border rounded-xl shadow-2xs relative z-10 w-full touch-pan-y cursor-grab active:cursor-grabbing transition-all text-slate-755 ${cardSurfaceClass}`}
                         >
                           {/* Desktop Layout (Standard display) */}
                           <div className="hidden sm:flex p-3 justify-between items-center gap-2.5">
                             {/* Col 1: Invoice & Status */}
-                            <div className="flex items-start gap-2 min-w-[140px] pointer-events-none select-none">
+                            <div className="flex items-start gap-2 min-w-[145px] pointer-events-none select-none">
                               <div className="space-y-0.5">
                                 <span className="font-mono font-black text-slate-900 text-[11px] bg-slate-100 border border-slate-150 px-1.5 py-0.5 rounded-md block w-fit">
                                   {o.invoiceNumber}
@@ -4401,14 +4736,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                   o.status === OrderStatus.DICUCI ? 'bg-sky-500' :
                                   o.status === OrderStatus.DISETRIKA_DILIPAT ? 'bg-violet-550' :
                                   o.status === OrderStatus.DIKEMAS ? 'bg-fuchsia-500' :
-                                  o.status === OrderStatus.SIAP_DIAMBIL ? 'bg-teal-600' : 'bg-emerald-600'
+                                  o.status === OrderStatus.SIAP_DIAMBIL ? 'bg-teal-600' :
+                                  o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS ? 'bg-orange-600' : 'bg-emerald-600'
                                 }`}>
                                   {o.status === OrderStatus.ANTRI ? '🕒 Antri' :
                                    o.status === OrderStatus.DICUCI ? '💦 Cuci' :
                                    o.status === OrderStatus.DISETRIKA_DILIPAT ? '👔 Setrika/Lipat' :
                                    o.status === OrderStatus.DIKEMAS ? '📦 Kemas' :
-                                   o.status === OrderStatus.SIAP_DIAMBIL ? '✅ Siap Ambil' : '🏆 Selesai'}
+                                   o.status === OrderStatus.SIAP_DIAMBIL ? '✅ Siap Ambil' :
+                                   o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS ? '📤 Keluar • Blm Lunas' : '🏆 Selesai'}
                                 </span>
+                                {isUnpaidHandedCard && (
+                                  <span className="inline-block px-1.5 py-0.25 rounded text-[7.5px] font-black bg-orange-100 text-orange-900 border border-orange-300 uppercase tracking-tight">
+                                    {o.handoverMethod === 'Antar-Jemput' ? '🛵 Antar-Jemput' : '🚶 Diambil Langsung'}
+                                  </span>
+                                )}
                               </div>
                               <div className="min-w-0">
                                 <p className="font-bold text-slate-800 text-[11px] truncate">{o.customerName}</p>
@@ -4418,6 +4760,25 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
                             {/* Col 2: Services & Pricing */}
                             <div className="flex-1 min-w-0 pr-2 pointer-events-none select-none">
+                              {dueState && (
+                                <div className={`mb-1 px-2 py-0.5 rounded-md text-[9px] font-black uppercase tracking-wide inline-flex items-center gap-1 border ${
+                                  dueState === 'overdue'
+                                    ? 'bg-rose-600 text-white border-rose-700'
+                                    : 'bg-amber-400 text-amber-950 border-amber-500'
+                                }`}>
+                                  <span>{dueState === 'overdue' ? '🚨 Lewat Estimasi Selesai — Segera Proses!' : '⚠️ Estimasi Selesai Hari Ini — Segera Proses!'}</span>
+                                </div>
+                              )}
+                              {isUnpaidHandedCard && (
+                                <div className="mb-1 px-2 py-0.5 rounded-md text-[9px] font-black bg-orange-600 text-white inline-flex items-center gap-1.5">
+                                  <span>📦 Barang Sudah Keluar Laundry • Belum Lunas</span>
+                                  {o.handoverAt && (
+                                    <span className="font-mono font-bold text-orange-100">
+                                      ({safeDateStr(o.handoverAt)} {safeTimeStr(o.handoverAt)})
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                               <p className="text-[10.5px] text-slate-500 font-bold truncate">
                                 {o.items.map(it => it.serviceName).join(', ')}
                               </p>
@@ -4441,14 +4802,22 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                   </span>
                                 )}
                               </div>
-                              <div className="text-[9px] text-slate-500 mt-1 space-y-0.5 bg-slate-50 p-1.5 rounded-lg border border-slate-100 font-sans">
+                              <div className={`text-[9px] text-slate-500 mt-1 space-y-0.5 p-1.5 rounded-lg border font-sans ${
+                                dueState === 'overdue'
+                                  ? 'bg-rose-100/60 border-rose-200'
+                                  : dueState === 'today'
+                                    ? 'bg-amber-100/60 border-amber-200'
+                                    : 'bg-slate-50 border-slate-100'
+                              }`}>
                                 <div className="flex items-center justify-between">
                                   <span className="text-slate-400">📥 Masuk:</span>
                                   <span className="font-semibold text-slate-700">{new Date(o.createdAt).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' })}</span>
                                 </div>
                                 <div className="flex items-center justify-between">
-                                  <span className="text-slate-400">⏳ Estimasi:</span>
-                                  <span className="font-semibold text-slate-700">{new Date(o.estimatedCompletion).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' })}</span>
+                                  <span className={dueState === 'overdue' ? 'text-rose-700 font-bold' : dueState === 'today' ? 'text-amber-800 font-bold' : 'text-slate-400'}>⏳ Estimasi:</span>
+                                  <span className={dueState === 'overdue' ? 'font-black text-rose-800' : dueState === 'today' ? 'font-black text-amber-900' : 'font-semibold text-slate-700'}>
+                                    {new Date(o.estimatedCompletion).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' })}
+                                  </span>
                                 </div>
                               </div>
                             </div>
@@ -4525,11 +4894,13 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                   type="button"
                                   onClick={() => handleTransitionStatus(o.id, o.status)}
                                   className={`px-3 py-1 font-bold rounded-lg text-[9.5px] transition flex flex-col items-center justify-center gap-0.5 shadow-xs border cursor-pointer min-w-[125px] ${
-                                    o.paymentStatus === 'Lunas'
-                                      ? 'bg-emerald-50 hover:bg-emerald-100/80 border-emerald-300 text-emerald-800'
-                                      : o.paymentStatus === 'Bayar DP'
-                                      ? 'bg-amber-50 hover:bg-amber-100/80 border-amber-300 text-amber-900'
-                                      : 'bg-rose-50 hover:bg-rose-100/80 border-rose-300 text-rose-800'
+                                    o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS
+                                      ? 'bg-orange-100 hover:bg-orange-200 border-orange-400 text-orange-950'
+                                      : o.paymentStatus === 'Lunas'
+                                        ? 'bg-emerald-50 hover:bg-emerald-100/80 border-emerald-300 text-emerald-800'
+                                        : o.paymentStatus === 'Bayar DP'
+                                        ? 'bg-amber-50 hover:bg-amber-100/80 border-amber-300 text-amber-900'
+                                        : 'bg-rose-50 hover:bg-rose-100/80 border-rose-300 text-rose-800'
                                   }`}
                                 >
                                   <span className="font-extrabold text-[10px]">👉 {nextStepLabel}</span>
@@ -4563,8 +4934,33 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
                           {/* Mobile Layout (Interactive Expandable display) */}
                           <div className="block sm:hidden p-3 space-y-2">
+                            {dueState && (
+                              <div className={`px-2.5 py-1 rounded-lg text-[9.5px] font-black uppercase tracking-wide flex items-center justify-between border ${
+                                dueState === 'overdue'
+                                  ? 'bg-rose-600 text-white border-rose-700'
+                                  : 'bg-amber-400 text-amber-950 border-amber-500'
+                              }`}>
+                                <span>{dueState === 'overdue' ? '🚨 Lewat Estimasi — Segera Proses!' : '⚠️ Estimasi Hari Ini — Segera Proses!'}</span>
+                              </div>
+                            )}
+                            {isUnpaidHandedCard && (
+                              <div className="px-2.5 py-1 rounded-lg text-[9.5px] font-black bg-orange-600 text-white flex flex-wrap items-center justify-between gap-1">
+                                <span>📦 Keluar Laundry • Belum Lunas</span>
+                                <span className="text-[8.5px] bg-orange-800/70 px-1.5 py-0.5 rounded">
+                                  {o.handoverMethod === 'Antar-Jemput' ? '🛵 Antar-Jemput' : '🚶 Diambil Langsung'}
+                                </span>
+                              </div>
+                            )}
                             {/* Card Header & Information */}
-                            <div className="bg-slate-50/40 p-2.5 rounded-xl border border-slate-100 space-y-1.5">
+                            <div className={`p-2.5 rounded-xl border space-y-1.5 ${
+                              dueState === 'overdue'
+                                ? 'bg-rose-100/50 border-rose-200'
+                                : dueState === 'today'
+                                  ? 'bg-amber-100/50 border-amber-200'
+                                  : isUnpaidHandedCard
+                                    ? 'bg-orange-100/40 border-orange-200'
+                                    : 'bg-slate-50/40 border-slate-100'
+                            }`}>
                               <div className="flex items-center justify-between gap-1">
                                 <span className="font-mono font-black text-slate-800 text-[9.5px] bg-slate-100 border border-slate-200 px-1.5 py-0.5 rounded-md flex-shrink-0">
                                   {o.invoiceNumber}
@@ -4618,13 +5014,15 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                   o.status === OrderStatus.DICUCI ? 'bg-sky-500' :
                                   o.status === OrderStatus.DISETRIKA_DILIPAT ? 'bg-violet-600' :
                                   o.status === OrderStatus.DIKEMAS ? 'bg-fuchsia-500' :
-                                  o.status === OrderStatus.SIAP_DIAMBIL ? 'bg-teal-600' : 'bg-emerald-600'
+                                  o.status === OrderStatus.SIAP_DIAMBIL ? 'bg-teal-600' :
+                                  o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS ? 'bg-orange-600' : 'bg-emerald-600'
                                 }`}>
                                   {o.status === OrderStatus.ANTRI ? '🕒 Antri' :
                                    o.status === OrderStatus.DICUCI ? '💦 Cuci' :
                                    o.status === OrderStatus.DISETRIKA_DILIPAT ? '👔 Setrika' :
                                    o.status === OrderStatus.DIKEMAS ? '📦 Kemas' :
-                                   o.status === OrderStatus.SIAP_DIAMBIL ? '✅ Ready' : '🏆 Selesai'}
+                                   o.status === OrderStatus.SIAP_DIAMBIL ? '✅ Ready' :
+                                   o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS ? '📤 Blm Lunas' : '🏆 Selesai'}
                                 </span>
                               </div>
 
@@ -4636,10 +5034,18 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                 <div className="text-[9.5px] text-slate-500 font-bold leading-tight">
                                   🍱 Jasa: <span className="text-slate-700 font-extrabold">{o.items.map(it => it.serviceName).join(', ')}</span>
                                 </div>
-                                <div className="text-[9.5px] text-slate-500 font-semibold flex items-center gap-1">
+                                <div className={`text-[9.5px] font-semibold flex items-center gap-1 ${
+                                  dueState === 'overdue' ? 'text-rose-700' : dueState === 'today' ? 'text-amber-800' : 'text-slate-500'
+                                }`}>
                                   <span>📅 Est Selesai:</span>
-                                  <span className="text-slate-700 font-bold">{new Date(o.estimatedCompletion).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' })}</span>
+                                  <span className="font-black">{new Date(o.estimatedCompletion).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' })}</span>
                                 </div>
+                                {isUnpaidHandedCard && o.handoverAt && (
+                                  <div className="text-[9.5px] text-orange-800 font-bold flex items-center gap-1">
+                                    <span>📤 Diserahkan:</span>
+                                    <span>{new Date(o.handoverAt).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' })}</span>
+                                  </div>
+                                )}
                                 <div className="pt-1 border-t border-slate-150 flex items-center justify-between text-[10px] font-extrabold flex-wrap gap-1">
                                   <div className="flex items-center gap-1">
                                     <span className="text-slate-400 font-bold">Total:</span>
@@ -4706,12 +5112,16 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                     handleTransitionStatus(o.id, o.status);
                                   }}
                                   className={`flex-1 py-1.5 text-white font-black rounded-lg text-[9.5px] transition flex flex-row items-center justify-center gap-1.5 shadow-xs border cursor-pointer active:scale-[0.98] ${
-                                    o.paymentStatus === 'Lunas'
-                                      ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-505'
-                                      : 'bg-rose-600 hover:bg-rose-700 border-rose-505'
+                                    o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS
+                                      ? 'bg-orange-600 hover:bg-orange-700 border-orange-500'
+                                      : o.paymentStatus === 'Lunas'
+                                        ? 'bg-emerald-600 hover:bg-emerald-700 border-emerald-505'
+                                        : 'bg-rose-600 hover:bg-rose-700 border-rose-505'
                                   }`}
                                 >
-                                  <span className="font-extrabold uppercase tracking-wide">👉 Proses: {nextStepLabel}</span>
+                                  <span className="font-extrabold uppercase tracking-wide">
+                                    {o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS ? `💳 ${nextStepLabel}` : `👉 Proses: ${nextStepLabel}`}
+                                  </span>
                                   {o.clothesCount !== undefined && o.clothesCount > 0 && (
                                     <span className="text-[7px] bg-black/35 text-white font-black px-1 rounded truncate">
                                       👕 {o.clothesCount} Pcs
@@ -4803,7 +5213,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                         <span className="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
                         Riwayat Transaksi Dihapus ({deletedOrdersForBranch.length})
                       </h3>
-                      <p className="text-[10px] text-slate-400 font-semibold mt-0.5">Arsip transaksi berjalan yang dihapus beserta alasan penghapusan</p>
+                      <p className="text-[10px] text-slate-400 font-semibold mt-0.5">Arsip transaksi yang dihapus beserta alasan dan tombol restore ke posisi terakhir</p>
                     </>
                   ) : (
                     <>
@@ -5004,6 +5414,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       <div className="max-h-[550px] overflow-y-auto p-3 space-y-2.5">
                         {filteredDeleted.map(o => {
                           const deletedDateStr = o.deletedAt || o.updatedAt || o.createdAt;
+                          const restoreTargetStatus = resolveRestoreTargetStatus(o);
                           return (
                             <div
                               key={o.id}
@@ -5021,7 +5432,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                     </span>
                                     {o.deletedFromStatus && (
                                       <span className="text-[8px] font-bold bg-slate-100 text-slate-600 border border-slate-200 px-1.5 py-0.5 rounded-md">
-                                        Dari: {o.deletedFromStatus}
+                                        Posisi Terakhir: {o.deletedFromStatus}
                                       </span>
                                     )}
                                     {o.clothesCount !== undefined && o.clothesCount > 0 && (
@@ -5036,14 +5447,26 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                   </div>
                                 </div>
 
-                                <button
-                                  type="button"
-                                  onClick={() => setShowOrderDetailModal(o)}
-                                  className="p-1 sm:p-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-lg text-xs transition flex items-center justify-center cursor-pointer shadow-3xs shrink-0"
-                                  title="Detail Rincian"
-                                >
-                                  ℹ️
-                                </button>
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    id={`btn-restore-order-${o.id}`}
+                                    onClick={() => handleRestoreOrder(o.id)}
+                                    className="px-2 py-1 sm:px-2.5 sm:py-1.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 rounded-lg text-[10px] font-black transition flex items-center gap-1 cursor-pointer shadow-3xs active:scale-95"
+                                    title={`Restore kembali ke posisi: ${restoreTargetStatus}`}
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>Restore</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowOrderDetailModal(o)}
+                                    className="p-1 sm:p-1.5 bg-amber-50 hover:bg-amber-100 border border-amber-200 text-amber-800 rounded-lg text-xs transition flex items-center justify-center cursor-pointer shadow-3xs"
+                                    title="Detail Rincian"
+                                  >
+                                    ℹ️
+                                  </button>
+                                </div>
                               </div>
 
                               {/* Middle Row */}
@@ -5077,13 +5500,13 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                 <div className="flex items-center gap-1 truncate">
                                   <span>📥</span>
                                   <span>
-                                    Masuk: <strong className="text-slate-600">{safeDateStr(o.createdAt)} {safeTimeStr(o.createdAt)}</strong>
+                                    Masuk: <strong className="text-slate-600">{safeDateWithYearStr(o.createdAt)} {safeTimeStr(o.createdAt)}</strong>
                                   </span>
                                 </div>
                                 <div className="flex items-center gap-1 truncate text-rose-600 font-bold">
                                   <span>🗑️</span>
                                   <span>
-                                    Dihapus: {safeDateStr(deletedDateStr)} {safeTimeStr(deletedDateStr)}
+                                    Dihapus: {safeDateWithYearStr(deletedDateStr)} {safeTimeStr(deletedDateStr)}
                                     {o.deletedBy ? ` • Oleh: ${o.deletedBy}` : ''}
                                   </span>
                                 </div>
@@ -5213,7 +5636,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     let currentOffset = 0;
                     const itemOffsets = flatList.map(item => {
                       const top = currentOffset;
-                      const height = item.type === 'header' ? 44 : 148;
+                      const height = item.type === 'header' ? 44 : 156;
                       currentOffset += height;
                       return { top, height };
                     });
@@ -5268,7 +5691,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                   (() => {
                                     const o = item.order;
                                     return (
-                                      <div className="bg-white border border-slate-150 rounded-xl shadow-2xs hover:border-emerald-300 transition-all text-slate-755 hover:shadow-xs h-[140px] overflow-hidden flex flex-col justify-between p-2.5 sm:p-3">
+                                      <div className="bg-white border border-slate-150 rounded-xl shadow-2xs hover:border-emerald-300 transition-all text-slate-755 hover:shadow-xs h-[148px] overflow-hidden flex flex-col justify-between p-2.5 sm:p-3">
                                         {/* Top Row: Invoice, Customer Profile and Action Buttons */}
                                         <div className="flex justify-between items-start gap-1.5 w-full min-w-0">
                                           <div className="min-w-0 flex-1">
@@ -5332,19 +5755,24 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                           </div>
                                         </div>
 
-                                        {/* Bottom Row: Elegant Compact Date Bar */}
-                                        <div className="flex items-center gap-1.5 text-[8.5px] sm:text-[9.2px] text-slate-400 bg-slate-50 border border-slate-100/80 px-2 py-1 rounded-lg justify-between select-none">
-                                          <div className="flex items-center gap-1 truncate">
+                                        {/* Bottom Row: Elegant Compact Date & Time Bar */}
+                                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[8.5px] sm:text-[9.2px] text-slate-400 bg-slate-50 border border-slate-100/80 px-2 py-1 rounded-lg justify-between select-none">
+                                          <div className="flex items-center gap-1 min-w-0">
                                             <span className="text-slate-400">📥</span>
                                             <span className="font-medium truncate">
-                                              Masuk: <span className="font-bold text-slate-600">{safeDateStr(o.createdAt)} {safeTimeStr(o.createdAt)}</span>
+                                              Masuk: <span className="font-bold text-slate-600">{safeDateWithYearStr(o.createdAt)}, {safeTimeStr(o.createdAt)}</span>
                                             </span>
                                           </div>
-                                          <span className="text-slate-300 font-bold shrink-0">➔</span>
-                                          <div className="flex items-center gap-1 truncate text-right">
-                                            <span className="text-slate-400">🏆</span>
+                                          <span className="text-slate-300 font-bold shrink-0 hidden xs:inline">➔</span>
+                                          <div className="flex items-center gap-1.5 min-w-0 text-right flex-wrap justify-end">
+                                            {o.handoverMethod && (
+                                              <span className="px-1.5 py-0.25 rounded bg-sky-50 text-sky-800 border border-sky-200 font-bold text-[8px] shrink-0">
+                                                {o.handoverMethod === 'Antar-Jemput' ? '🛵 Antar-Jemput' : '🚶 Diambil'}
+                                              </span>
+                                            )}
+                                            <span className="text-emerald-600">🏆</span>
                                             <span className="font-bold text-emerald-700 truncate">
-                                              Selesai: <span>{safeDateStr(o.completedAt || o.updatedAt || o.createdAt)} {safeTimeStr(o.completedAt || o.updatedAt || o.createdAt)}</span>
+                                              Selesai: <span>{safeDateWithYearStr(o.completedAt || o.updatedAt || o.createdAt)}, {safeTimeStr(o.completedAt || o.updatedAt || o.createdAt)}</span>
                                             </span>
                                           </div>
                                         </div>
@@ -6875,6 +7303,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                         const statusText = isLunasOrDP && activeInvoice.paymentMethod
                           ? `${activeInvoice.paymentStatus.toUpperCase()} via ${activeInvoice.paymentMethod}`
                           : activeInvoice.paymentStatus.toUpperCase();
+                        const completedTs = (activeInvoice.status === OrderStatus.SELESAI || activeInvoice.completedAt)
+                          ? new Date(activeInvoice.completedAt || activeInvoice.updatedAt || activeInvoice.createdAt).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' })
+                          : null;
                         return (
                           <div 
                             key={elementConfig.id}
@@ -6883,7 +7314,10 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             contentEditable={true}
                             suppressContentEditableWarning={true}
                           >
-                            {s.showPrefix ? `Status: ${statusText}` : statusText}
+                            <div>{s.showPrefix ? `Status: ${statusText}` : statusText}</div>
+                            {completedTs && (
+                              <div>{s.showPrefix ? `Selesai: ${completedTs}` : completedTs}</div>
+                            )}
                           </div>
                         );
                       }
@@ -7886,6 +8320,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       showOrderDetailModal.status === OrderStatus.DISETRIKA_DILIPAT ? 'bg-violet-600' :
                       showOrderDetailModal.status === OrderStatus.DIKEMAS ? 'bg-fuchsia-500' :
                       showOrderDetailModal.status === OrderStatus.SIAP_DIAMBIL ? 'bg-teal-600' :
+                      showOrderDetailModal.status === OrderStatus.DISERAHKAN_BELUM_LUNAS ? 'bg-orange-600' :
                       showOrderDetailModal.status === OrderStatus.SELESAI ? 'bg-emerald-600' : 'bg-rose-600'
                     }`}>
                       {showOrderDetailModal.status === OrderStatus.ANTRI ? '🕒 Antri' :
@@ -7893,6 +8328,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                        showOrderDetailModal.status === OrderStatus.DISETRIKA_DILIPAT ? '👔 Setrika' :
                        showOrderDetailModal.status === OrderStatus.DIKEMAS ? '📦 Kemas' :
                        showOrderDetailModal.status === OrderStatus.SIAP_DIAMBIL ? '✅ Ready' :
+                       showOrderDetailModal.status === OrderStatus.DISERAHKAN_BELUM_LUNAS ? '📤 Keluar (Belum Lunas)' :
                        showOrderDetailModal.status === OrderStatus.SELESAI ? '🏆 Selesai' :
                        showOrderDetailModal.status === OrderStatus.DIHAPUS ? '🗑️ Dihapus' : '❌ Batal'}
                     </span>
@@ -7935,6 +8371,60 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       </span>
                     </span>
                   </div>
+
+                  {(showOrderDetailModal.handoverMethod || showOrderDetailModal.itemHandedOver) && (
+                    <div className={`col-span-2 mt-0.5 flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border ${
+                      showOrderDetailModal.paymentStatus !== 'Lunas'
+                        ? 'bg-orange-50/90 border-orange-300'
+                        : 'bg-sky-50/80 border-sky-200'
+                    }`}>
+                      <div>
+                        <span className={`font-black block text-[8.5px] uppercase tracking-wider ${
+                          showOrderDetailModal.paymentStatus !== 'Lunas' ? 'text-orange-800' : 'text-sky-700'
+                        }`}>
+                          {showOrderDetailModal.paymentStatus !== 'Lunas'
+                            ? '📦 Barang Sudah Keluar Laundry (Belum Lunas)'
+                            : '📤 Metode Penyerahan Laundry'}
+                        </span>
+                        <span className={`font-black text-[11px] mt-0.5 block ${
+                          showOrderDetailModal.paymentStatus !== 'Lunas' ? 'text-orange-950' : 'text-sky-900'
+                        }`}>
+                          {showOrderDetailModal.handoverMethod === 'Antar-Jemput' ? '🛵 Di Antar-Jemput' : '🚶 Diambil Langsung'}
+                          {showOrderDetailModal.handoverBy ? ` • oleh ${showOrderDetailModal.handoverBy}` : ''}
+                        </span>
+                      </div>
+                      {showOrderDetailModal.handoverAt && (
+                        <div className="text-right">
+                          <span className="text-[8px] font-bold uppercase tracking-wider text-slate-500 block">Diserahkan</span>
+                          <span className="font-mono font-black text-slate-800 text-[10.5px]">
+                            {safeDateStr(showOrderDetailModal.handoverAt)} {safeTimeStr(showOrderDetailModal.handoverAt)}
+                          </span>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {(showOrderDetailModal.status === OrderStatus.SELESAI || showOrderDetailModal.completedAt) && (() => {
+                    const doneTimestamp = showOrderDetailModal.completedAt || showOrderDetailModal.updatedAt || showOrderDetailModal.createdAt;
+                    return (
+                      <div className="col-span-2 mt-0.5 flex items-center justify-between gap-2 bg-emerald-50/80 px-2.5 py-2 rounded-lg border border-emerald-200/80">
+                        <div>
+                          <span className="text-emerald-700 font-black block text-[8.5px] uppercase tracking-wider flex items-center gap-1">
+                            🏆 Tanggal &amp; Waktu Penyelesaian
+                          </span>
+                          <span className="font-black text-emerald-900 text-[11px] mt-0.5 block">
+                            {new Date(doneTimestamp).toLocaleDateString('id-ID', { weekday: 'short', day: '2-digit', month: 'short', year: 'numeric' })}
+                          </span>
+                        </div>
+                        <div className="text-right">
+                          <span className="text-[8px] font-bold uppercase tracking-wider text-emerald-600 block">Jam Selesai</span>
+                          <span className="font-mono font-black text-emerald-800 text-xs">
+                            Pukul {new Date(doneTimestamp).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })()}
                 </div>
               </div>
 
@@ -8114,6 +8604,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
               >
                 📲 Kirim Struk WhatsApp
               </button>
+
+              {showOrderDetailModal.status === OrderStatus.DIHAPUS && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetId = showOrderDetailModal.id;
+                    setShowOrderDetailModal(null);
+                    handleRestoreOrder(targetId);
+                  }}
+                  className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl text-xs flex items-center justify-center gap-1.5 transition cursor-pointer shadow-sm"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Restore ke Posisi Terakhir ({resolveRestoreTargetStatus(showOrderDetailModal)})</span>
+                </button>
+              )}
 
               {showOrderDetailModal.status !== OrderStatus.SELESAI && showOrderDetailModal.status !== OrderStatus.DIBATALKAN && showOrderDetailModal.status !== OrderStatus.DIHAPUS && (
                 <>
@@ -8914,6 +9419,233 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       })()}
 
       {/* ========================================================= */}
+      {/* 5B. POPUP KONFIRMASI RESTORE TRANSAKSI DIHAPUS           */}
+      {/* ========================================================= */}
+      {showRestoreConfirmOrderModal && restoringOrderId && (() => {
+        const targetRestoreOrder = orders.find(o => o.id === restoringOrderId);
+        if (!targetRestoreOrder) return null;
+        const targetStatus = resolveRestoreTargetStatus(targetRestoreOrder);
+        return (
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 z-50" id="modal-restore-order-confirm">
+            <div className="bg-white rounded-3xl p-5 sm:p-6 max-w-sm w-full border border-slate-100 shadow-2xl space-y-4 animate-scaleIn animate-fadeIn">
+              <div className="space-y-1.5 text-center select-none">
+                <div className="w-12 h-12 rounded-2xl bg-emerald-50 border border-emerald-200 text-emerald-600 flex items-center justify-center mx-auto">
+                  <RotateCcw className="w-6 h-6" />
+                </div>
+                <h4 className="font-extrabold text-slate-900 text-xs uppercase tracking-wider pt-1">Konfirmasi Restore Transaksi</h4>
+                <div className="bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2 text-[11px] text-slate-700 font-semibold">
+                  <div className="font-mono font-black text-slate-900">{targetRestoreOrder.invoiceNumber}</div>
+                  <div className="truncate">{targetRestoreOrder.customerName} • Rp {targetRestoreOrder.totalAmount.toLocaleString('id-ID')}</div>
+                </div>
+                <p className="text-slate-500 font-semibold text-[11px] leading-relaxed pt-1">
+                  Transaksi ini akan dipulihkan kembali sesuai posisi terakhir sebelum dihapus:
+                </p>
+              </div>
+
+              <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-center space-y-1">
+                <span className="text-[9.5px] font-black uppercase tracking-wider text-emerald-700 block">
+                  Posisi Tujuan Restore
+                </span>
+                <span className="inline-block px-3 py-1 rounded-full bg-emerald-600 text-white font-black text-xs">
+                  {targetStatus}
+                </span>
+                {targetRestoreOrder.deleteReason && (
+                  <p className="text-[10px] text-slate-600 pt-1.5 leading-snug">
+                    <span className="font-bold text-slate-700">Alasan dihapus sebelumnya:</span> {targetRestoreOrder.deleteReason}
+                  </p>
+                )}
+              </div>
+
+              <div className="flex gap-2 text-xs pt-1 select-none">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowRestoreConfirmOrderModal(false);
+                    setRestoringOrderId(null);
+                  }}
+                  className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  id="btn-confirm-restore-order"
+                  onClick={() => executeRestoreOrder(restoringOrderId)}
+                  className="flex-1 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl transition shadow-md cursor-pointer active:scale-95 flex items-center justify-center gap-1.5"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Ya, Restore</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ========================================================= */}
+      {/* 6B. POPUP KONFIRMASI METODE PENYERAHAN & PEMBAYARAN       */}
+      {/* ========================================================= */}
+      {handoverModalOrderId && (() => {
+        const handoverOrder = orders.find(o => o.id === handoverModalOrderId);
+        if (!handoverOrder) return null;
+        const isPaid = handoverOrder.paymentStatus === 'Lunas';
+        const isDP = handoverOrder.paymentStatus === 'Bayar DP';
+        const unpaidAmount = isDP
+          ? (handoverOrder.remainingAmount ?? (handoverOrder.totalAmount - (handoverOrder.paidAmount || 0)))
+          : handoverOrder.totalAmount;
+
+        return (
+          <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4 z-50" id="modal-handover-confirmation">
+            <div className="bg-white rounded-3xl p-5 sm:p-6 max-w-md w-full border border-slate-100 shadow-2xl space-y-4 text-left select-none animate-fadeIn">
+              <div className="flex items-start justify-between gap-2 border-b border-slate-100 pb-3">
+                <div>
+                  <span className="text-[9.5px] font-black uppercase tracking-wider text-teal-700 bg-teal-50 border border-teal-200 px-2 py-0.5 rounded-full">
+                    Konfirmasi Penyerahan Laundry
+                  </span>
+                  <h4 className="font-extrabold text-slate-900 text-sm mt-1.5">
+                    Serahkan Nota {handoverOrder.invoiceNumber}
+                  </h4>
+                  <p className="text-[11px] text-slate-500 font-semibold">
+                    {handoverOrder.customerName} • {handoverOrder.customerPhone}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHandoverModalOrderId(null);
+                    setPendingHandoverMethod(null);
+                  }}
+                  className="text-slate-400 hover:text-slate-700 font-black text-sm p-1 cursor-pointer"
+                >
+                  ✕
+                </button>
+              </div>
+
+              {/* 1. Metode Penyerahan Laundry */}
+              <div className="space-y-2">
+                <label className="text-[10px] font-black uppercase tracking-wider text-slate-600 block">
+                  1. Pilih Metode Penyerahan Laundry
+                </label>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {[
+                    {
+                      value: 'Diambil Langsung' as const,
+                      icon: '🚶',
+                      title: 'Diambil Langsung',
+                      desc: 'Pelanggan ambil di kasir outlet'
+                    },
+                    {
+                      value: 'Antar-Jemput' as const,
+                      icon: '🛵',
+                      title: 'Di Antar-Jemput',
+                      desc: 'Diantar kurir ke alamat pelanggan'
+                    }
+                  ].map(opt => {
+                    const active = handoverMethodChoice === opt.value;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() => setHandoverMethodChoice(opt.value)}
+                        className={`p-3 rounded-2xl border-2 text-left transition cursor-pointer flex flex-col gap-1 ${
+                          active
+                            ? 'bg-sky-50 border-sky-500 text-sky-950 shadow-xs'
+                            : 'bg-white border-slate-200 hover:border-slate-300 text-slate-700'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between">
+                          <span className="text-lg leading-none">{opt.icon}</span>
+                          {active && <span className="text-[9px] font-black bg-sky-600 text-white px-1.5 py-0.5 rounded">Dipilih</span>}
+                        </div>
+                        <span className="font-black text-xs mt-0.5">{opt.title}</span>
+                        <span className="text-[9.5px] text-slate-500 font-medium leading-tight">{opt.desc}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 2. Status Pembayaran */}
+              <div className={`p-3.5 rounded-2xl border space-y-1 ${
+                isPaid
+                  ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                  : 'bg-rose-50 border-rose-200 text-rose-900'
+              }`}>
+                <div className="flex items-center justify-between text-xs font-black">
+                  <span>2. Status Pembayaran</span>
+                  <span>
+                    {isPaid ? `🟢 Lunas (${handoverOrder.paymentMethod})` : isDP ? '🟠 Bayar DP' : '🔴 Belum Lunas'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] font-bold pt-0.5">
+                  <span>{isPaid ? 'Total Dibayar:' : 'Sisa Tagihan:'}</span>
+                  <span className="font-mono text-sm font-black">
+                    Rp {(isPaid ? handoverOrder.totalAmount : unpaidAmount).toLocaleString('id-ID')}
+                  </span>
+                </div>
+              </div>
+
+              {/* Action buttons */}
+              {isPaid ? (
+                <div className="flex gap-2 pt-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHandoverModalOrderId(null);
+                      setPendingHandoverMethod(null);
+                    }}
+                    className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => executeHandoverPaid(handoverOrder.id, handoverMethodChoice)}
+                    className="flex-[2] py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl transition shadow-md cursor-pointer active:scale-95"
+                  >
+                    ✅ Konfirmasi Serahkan &amp; Selesai
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2 pt-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingHandoverMethod(handoverMethodChoice);
+                      setHandoverModalOrderId(null);
+                      setPaymentTransitionOrderId(handoverOrder.id);
+                      setConfirmPaymentMethodName(null);
+                      setShowPaymentPopUp(true);
+                    }}
+                    className="w-full py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-black rounded-xl transition shadow-md cursor-pointer active:scale-95"
+                  >
+                    💳 Bayar / Lunasi Sekarang &amp; Selesaikan
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => executeHandoverUnpaid(handoverOrder.id, handoverMethodChoice)}
+                    className="w-full py-2.5 bg-orange-500 hover:bg-orange-600 text-white font-black rounded-xl transition shadow-sm cursor-pointer active:scale-95"
+                  >
+                    📤 Serahkan Barang Saja (Belum Lunas)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setHandoverModalOrderId(null);
+                      setPendingHandoverMethod(null);
+                    }}
+                    className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold rounded-xl transition cursor-pointer"
+                  >
+                    Batal
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ========================================================= */}
       {/* 7. POPUP PILIHAN METODE PEMBAYARAN SAAT SERAHKAN */}
       {/* ========================================================= */}
       {showPaymentPopUp && paymentTransitionOrderId && (
@@ -8934,6 +9666,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       <p className="text-slate-500 font-semibold text-xs leading-relaxed">
                         Pilih metode pelunasan untuk nota <span className="font-mono text-sky-850 font-bold bg-slate-100 px-1 py-0.5 rounded">{transitionOrder.invoiceNumber}</span>:
                       </p>
+                      {(pendingHandoverMethod || transitionOrder.handoverMethod) && (
+                        <span className="inline-block text-[10px] font-bold bg-sky-50 text-sky-800 border border-sky-200 px-2.5 py-0.5 rounded-full">
+                          Metode Penyerahan: {pendingHandoverMethod || transitionOrder.handoverMethod}
+                        </span>
+                      )}
                     </div>
 
                     <div className="p-3 bg-emerald-50 rounded-2xl border border-emerald-150 text-center">
@@ -8992,6 +9729,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                           setShowPaymentPopUp(false);
                           setPaymentTransitionOrderId(null);
                           setConfirmPaymentMethodName(null);
+                          setPendingHandoverMethod(null);
                         }}
                         className="w-full py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl font-bold text-xs transition cursor-pointer text-center"
                       >
@@ -9378,6 +10116,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     onClick={() => {
                       const orderToPaid = orders.find(o => o.id === directPaymentOrderId);
                       if (orderToPaid) {
+                        setPendingHandoverMethod(null);
                         if (opt.key === 'Cash') {
                           setPaymentTransitionOrderId(directPaymentOrderId);
                           setShowPaymentPopUp(true);

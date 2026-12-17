@@ -53,10 +53,12 @@ export class LaundryService {
     const parent = getUserIdPath();
     const path = `${parent}/orders/${orderId}`;
     try {
+      const nowIso = new Date().toISOString();
       const orderRef = doc(db, parent, 'orders', orderId);
       await updateDoc(orderRef, {
         status,
-        updatedAt: new Date().toISOString()
+        updatedAt: nowIso,
+        ...(status === OrderStatus.SELESAI ? { completedAt: nowIso } : {})
       });
     } catch (error) {
       handleFirestoreError(error, OperationType.UPDATE, path);

@@ -140,11 +140,18 @@
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" },
         "estimatedCompletion": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" },
         "pointsEarned": { "type": "number" },
+        "handoverMethod": { "type": "string", "enum": ["Diambil Langsung", "Antar-Jemput"] },
+        "itemHandedOver": { "type": "boolean" },
+        "handoverAt": { "type": "string", "format": "date-time" },
+        "handoverBy": { "type": "string", "maxLength": 150 },
         "deleteReason": { "type": "string", "maxLength": 500 },
         "deletedAt": { "type": "string", "format": "date-time" },
         "deletedBy": { "type": "string", "maxLength": 150 },
-        "deletedFromStatus": { "type": "string", "maxLength": 60 }
+        "deletedFromStatus": { "type": "string", "maxLength": 60 },
+        "restoredAt": { "type": "string", "format": "date-time" },
+        "restoredBy": { "type": "string", "maxLength": 150 }
       },
       "required": [
         "id",

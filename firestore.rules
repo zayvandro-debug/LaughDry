@@ -159,10 +159,17 @@ service cloud.firestore {
         && data.status is string && data.status.size() <= 60
         && data.createdAt is string && data.createdAt.size() <= 64
         && data.updatedAt is string && data.updatedAt.size() <= 64
+        && (!('completedAt' in data) || data.completedAt == null || (data.completedAt is string && data.completedAt.size() <= 64))
+        && (!('handoverMethod' in data) || data.handoverMethod == null || (data.handoverMethod == 'Diambil Langsung' || data.handoverMethod == 'Antar-Jemput'))
+        && (!('itemHandedOver' in data) || data.itemHandedOver == null || data.itemHandedOver is bool)
+        && (!('handoverAt' in data) || data.handoverAt == null || (data.handoverAt is string && data.handoverAt.size() <= 64))
+        && (!('handoverBy' in data) || data.handoverBy == null || (data.handoverBy is string && data.handoverBy.size() <= 150))
         && (!('deleteReason' in data) || data.deleteReason == null || (data.deleteReason is string && data.deleteReason.size() <= 500))
         && (!('deletedAt' in data) || data.deletedAt == null || (data.deletedAt is string && data.deletedAt.size() <= 64))
         && (!('deletedBy' in data) || data.deletedBy == null || (data.deletedBy is string && data.deletedBy.size() <= 150))
-        && (!('deletedFromStatus' in data) || data.deletedFromStatus == null || (data.deletedFromStatus is string && data.deletedFromStatus.size() <= 60));
+        && (!('deletedFromStatus' in data) || data.deletedFromStatus == null || (data.deletedFromStatus is string && data.deletedFromStatus.size() <= 60))
+        && (!('restoredAt' in data) || data.restoredAt == null || (data.restoredAt is string && data.restoredAt.size() <= 64))
+        && (!('restoredBy' in data) || data.restoredBy == null || (data.restoredBy is string && data.restoredBy.size() <= 150));
     }
 
     function isValidAttendanceDoc(data) {
