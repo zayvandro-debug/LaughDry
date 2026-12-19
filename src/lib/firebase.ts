@@ -24,8 +24,18 @@ setLogLevel('silent');
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId); /* CRITICAL: The app will break without this line */
 export const auth = getAuth();
 
-// Disable network immediately if quota was already exceeded in a previous session
+export const isOfflineSentinelUid = (uid?: string | null): boolean =>
+  Boolean(uid && uid.startsWith('offline_'));
+
+// In production builds, immediately strip any legacy offline/bypass flags
 if (typeof localStorage !== 'undefined') {
+  if (!import.meta.env.DEV) {
+    localStorage.removeItem('laughdry_firebase_disabled');
+    localStorage.removeItem('laughdry_owner_logged_in');
+    if (isOfflineSentinelUid(localStorage.getItem('laughdry_firebase_uid'))) {
+      localStorage.removeItem('laughdry_firebase_uid');
+    }
+  }
   const quotaTS = localStorage.getItem('laughdry_firebase_quota_exceeded_timestamp');
   if (quotaTS) {
     const elapsed = Date.now() - parseInt(quotaTS, 10);
@@ -169,21 +179,13 @@ export function isFirebaseQuotaExceeded(): boolean {
 
 export function isOfflineOrQuota(): boolean {
   if (typeof window === 'undefined') return true;
-  if (localStorage.getItem('laughdry_firebase_disabled') === 'true') return true;
+  if (import.meta.env.DEV && localStorage.getItem('laughdry_firebase_disabled') === 'true') return true;
   if (isFirebaseQuotaExceeded()) return true;
 
-  // [FIX] Izinkan akses Firestore jika ada ?owner= di URL (mode tracking pelanggan).
-  // Pelanggan tidak login, jadi auth.currentUser === null dan localStorage juga kosong,
-  // tapi mereka tetap perlu baca data order dari Firestore menggunakan owner UID dari URL.
-  if (typeof window !== 'undefined') {
-    const ownerParam = new URLSearchParams(window.location.search).get('owner');
-    if (ownerParam && ownerParam.trim() !== '') return false;
-  }
+  // Izinkan akses publik terbatas untuk portal tracking berbasis token (?t=TOKEN)
+  const tokenParam = new URLSearchParams(window.location.search).get('t');
+  if (tokenParam && tokenParam.trim() !== '') return false;
 
-  // [FIX RACE CONDITION] Cek auth.currentUser ATAU laughdry_firebase_uid di localStorage.
-  // Firebase Auth me-restore session secara async — saat module load, auth.currentUser
-  // bisa masih null meskipun user sudah login. localStorage adalah fallback valid.
-  // Jika ada uid di localStorage (sisa session sebelumnya), izinkan write.
   const uid = auth?.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid');
   if (uid && uid !== 'default') return false;
 
@@ -432,7 +434,16 @@ export function persistAuthUid(uid: string | null): void {
 // and save uid to localStorage AFTER login completes (not before)
 export { onAuthStateChanged } from 'firebase/auth';
 
-// [FIX] Export Google auth helpers for Gmail login support
-// getRedirectResult diperlukan untuk menangkap hasil login Google setelah redirect
-// (fallback dari signInWithPopup di browser yang memblokir popup atau sessionStorage-partitioned)
-export { GoogleAuthProvider, signInWithPopup, signInWithRedirect, getRedirectResult, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut } from 'firebase/auth';
+export {
+  GoogleAuthProvider,
+  EmailAuthProvider,
+  reauthenticateWithCredential,
+  reauthenticateWithPopup,
+  updatePassword,
+  signInWithPopup,
+  signInWithRedirect,
+  getRedirectResult,
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signOut
+} from 'firebase/auth';

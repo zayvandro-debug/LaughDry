@@ -22,16 +22,23 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Capacitor } from '@capacitor/core';
-import { onAuthStateChanged, signOut, User } from 'firebase/auth';
+import { onAuthStateChanged, signOut, User as FirebaseUser } from 'firebase/auth';
 import { auth, db, isFirebaseQuotaExceeded, setFirebaseQuotaExceeded, doc, setDoc } from './lib/firebase';
 import FirebaseGate from './components/FirebaseGate';
 import OwnerDashboard from './components/OwnerDashboard';
 import EmployeeConsole from './components/EmployeeConsole';
 import CustomerTracking from './components/CustomerTracking';
 import PRDDocument from './components/PRDDocument';
+import CloudImage from './components/CloudImage';
 import RoleSelectionScreen, { OwnerRoleIllustration, CashierRoleIllustration } from './components/RoleSelectionScreen';
 import logoImg from './assets/images/logo_laughdry_1781839107009.jpg';
 import { LaughDryDatabase } from './data/mockDatabase';
+import { fetchSessionAuthorization, SessionAuthorizationResult } from './services/staffAuthService';
+import { migrateLegacyAccountsToFirebaseAuth } from './services/authMigration';
+import { uploadBrandMedia } from './services/storageService';
+import { ensureOwnEmailMapping } from './services/tenantAccessService';
+import { AppRole, sanitizeUserForStorage } from './utils/rbac';
+import type { User as AppUser } from './types';
 
 export default function App() {
   const [isAndroidApp] = useState<boolean>(() => {
@@ -40,35 +47,17 @@ export default function App() {
   const [isCustomerOnly, setIsCustomerOnly] = useState<boolean>(() => {
     const queryParams = new URLSearchParams(window.location.search);
 
-    // [FIX] Jika ada ?owner= di URL, simpan ke localStorage agar LaundryService bisa
-    // membaca database owner yang benar tanpa perlu login.
-    const ownerParam = queryParams.get('owner');
-    if (ownerParam && ownerParam.trim() !== '') {
-      localStorage.setItem('laughdry_firebase_uid', ownerParam.trim());
-    }
-
-    // Mode tracking pelanggan: ada ?phone= atau ?invoice= di URL
-    if (queryParams.has('phone') || queryParams.has('invoice')) {
-      return true;
-    }
-
-    // [FIX] Jika ada ?owner= di URL (link tracking dari WhatsApp), selalu customer-only mode.
-    if (ownerParam && ownerParam.trim() !== '') {
+    if (queryParams.has('t') || queryParams.has('phone') || queryParams.has('invoice')) {
       return true;
     }
 
     if (typeof window !== 'undefined') {
       const hostname = window.location.hostname;
-
-      // [FIX] Gunakan domain SPESIFIK bukan hostname.includes('vercel.app') yang terlalu luas.
-      // Domain 'laughdry.vercel.app' (lama/salah) dan subdomain Vercel preview lain
-      // tidak akan lagi salah terdeteksi sebagai portal tracking pelanggan.
       const TRACKING_HOSTNAME = 'laughdry-steel.vercel.app';
       if (hostname === TRACKING_HOSTNAME) {
         return true;
       }
 
-      // Cek juga custom domain tracking yang dikonfigurasi owner di settings
       const s = LaughDryDatabase.getSettings();
       if (s.vercelTrackingUrl) {
         try {
@@ -105,18 +94,11 @@ export default function App() {
   }, []);
   const [activeConsole, setActiveConsole] = useState<'owner' | 'karyawan' | 'pelanggan'>(() => {
     const queryParams = new URLSearchParams(window.location.search);
-    if (queryParams.has('phone') || queryParams.has('invoice')) {
-      return 'pelanggan';
-    }
-    // [FIX] Jika ada ?owner= di URL, ini adalah link tracking — selalu tampilkan portal pelanggan
-    const ownerParam2 = queryParams.get('owner');
-    if (ownerParam2 && ownerParam2.trim() !== '') {
+    if (queryParams.has('t') || queryParams.has('phone') || queryParams.has('invoice')) {
       return 'pelanggan';
     }
     if (typeof window !== 'undefined') {
       const hostname = window.location.hostname;
-
-      // [FIX] Gunakan domain SPESIFIK, bukan includes('vercel.app') yang terlalu luas
       const TRACKING_HOSTNAME = 'laughdry-steel.vercel.app';
       let isTrackingDomain = hostname === TRACKING_HOSTNAME;
 
@@ -141,10 +123,10 @@ export default function App() {
     return isApp ? 'karyawan' : 'owner';
   });
 
-  // User Role Selection State: after successful email login, directs to user options (Owner vs Kasir)
+  // User Role Selection State: strictly constrained by Firebase Auth + Firestore authorization
   const [selectedRole, setSelectedRole] = useState<'owner' | 'karyawan' | null>(() => {
     const queryParams = new URLSearchParams(window.location.search);
-    if (queryParams.has('phone') || queryParams.has('invoice') || queryParams.get('owner')) {
+    if (queryParams.has('t') || queryParams.has('phone') || queryParams.has('invoice')) {
       return null;
     }
     if (typeof window !== 'undefined') {
@@ -155,6 +137,7 @@ export default function App() {
     }
     return null;
   });
+  const [sessionAuth, setSessionAuth] = useState<SessionAuthorizationResult | null>(null);
   const [currentTime, setCurrentTime] = useState<string>('');
   const [isSyncing, setIsSyncing] = useState<boolean>(true);
   const [pendingSyncCount, setPendingSyncCount] = useState<number>(0);
@@ -178,53 +161,62 @@ export default function App() {
     logoInputRef.current?.click();
   };
 
-  const handleLogoChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLogoChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 2 * 1024 * 1024) {
-      alert("Ukuran gambar logo tidak boleh melebihi 2MB!");
+    if (file.size > 4 * 1024 * 1024) {
+      alert("Ukuran gambar logo tidak boleh melebihi 4MB!");
       return;
     }
 
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      const base64 = event.target?.result as string;
-      if (base64) {
-        const currentSettings = LaughDryDatabase.getSettings();
-        const updatedSettings = {
-          ...currentSettings,
-          customReceiptHeaderLogoImg: base64,
-          showHeaderLogoInReceipt: true
-        };
-        LaughDryDatabase.saveSettings(updatedSettings);
-        setSettings(updatedSettings);
-        alert("🎉 Logo Header berhasil diperbarui secara real-time!");
-      }
-    };
-    reader.readAsDataURL(file);
+    try {
+      const ownerUid = sessionAuth?.tenantOwnerUid || firebaseUser?.uid;
+      const { mediaUri } = await uploadBrandMedia('receipt_header', file, ownerUid);
+      const currentSettings = LaughDryDatabase.getSettings();
+      const updatedSettings = {
+        ...currentSettings,
+        customReceiptHeaderLogoImg: mediaUri,
+        logoUrl: currentSettings.logoUrl || mediaUri,
+        showHeaderLogoInReceipt: true
+      };
+      LaughDryDatabase.saveSettings(updatedSettings);
+      setSettings(updatedSettings);
+      alert("🎉 Logo Header berhasil dikompres dan disimpan ke Cloud!");
+    } catch (err: any) {
+      alert(err?.message || "Gagal mengunggah logo ke Cloud.");
+    } finally {
+      e.target.value = '';
+    }
   };
 
   // Firebase Authentication State
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
   const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
   const [showSignOutConfirmModal, setShowSignOutConfirmModal] = useState<boolean>(false);
 
   useEffect(() => {
-    if (localStorage.getItem('laughdry_firebase_disabled') === 'true') {
+    // Offline local mode is ONLY allowed in local Vite development builds
+    if (import.meta.env.DEV && localStorage.getItem('laughdry_firebase_disabled') === 'true') {
       const mockUser = {
         uid: 'offline_local_owner',
         email: 'local@laughdry.app',
         emailVerified: true,
-        displayName: 'Local Owner'
-      } as any;
+        displayName: 'Local Owner (DEV)'
+      } as FirebaseUser;
       setFirebaseUser(mockUser);
+      setSessionAuth({
+        role: 'owner',
+        tenantOwnerUid: 'offline_local_owner',
+        staffUser: null,
+        permissions: ['all'],
+      });
       setSettings(LaughDryDatabase.getSettings());
       setIsAuthLoading(false);
       return;
     }
 
-    // Safety timeout to prevent getting stuck on "MEMBUAT JALUR TERENKRIPSI CLOUD..." on Android/slow connections
+    // Safety timeout to prevent getting stuck on slow Android connections
     const timeoutDuration = isAndroidApp ? 2500 : 4000;
     const safetyTimeout = setTimeout(() => {
       setIsAuthLoading((current) => {
@@ -241,61 +233,63 @@ export default function App() {
       unsubscribe = onAuthStateChanged(auth, async (user) => {
         clearTimeout(safetyTimeout);
         setFirebaseUser(user);
-        
-        const queryParams = new URLSearchParams(window.location.search);
-        const ownerParam = queryParams.get('owner');
-        
-        if (user || ownerParam) {
-          if (ownerParam) {
-            localStorage.setItem('laughdry_firebase_uid', ownerParam);
-          } else if (user) {
-            localStorage.setItem('laughdry_firebase_uid', user.uid);
-          }
-          
-          // Run auth setup and background sync asynchronously to keep UI fast and interactive
+
+        if (user) {
+          localStorage.setItem('laughdry_firebase_uid', user.uid);
+
           (async () => {
             try {
-              // Automatically save email mappings so other devices are linked easily via owner's Gmail
-              if (user && user.email && !isFirebaseQuotaExceeded()) {
-                try {
-                  const emailClean = user.email.toLowerCase().trim();
-                  await setDoc(doc(db, 'email_mappings', emailClean), { uid: user.uid }, { merge: true });
-                } catch (e: any) {
-                  console.warn("Failed mapping write on state change (non-fatal info):", e);
-                  const errMsg = (e?.message || '').toLowerCase();
-                  if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
-                    setFirebaseQuotaExceeded();
-                  }
-                }
+              const authRes = await fetchSessionAuthorization(user, false);
+              setSessionAuth(authRes);
+
+              // Cashiers are strictly locked to POS Kasir regardless of any tampered sessionStorage/localStorage
+              if (authRes.role === 'karyawan') {
+                localStorage.setItem('laughdry_shared_database_id', authRes.tenantOwnerUid);
+                sessionStorage.setItem('laughdry_active_role', 'karyawan');
+                setSelectedRole('karyawan');
+                setActiveConsole((prev) => (prev === 'pelanggan' && isCustomerOnly ? 'pelanggan' : 'karyawan'));
+              } else {
+                await ensureOwnEmailMapping(user);
               }
-              // If login registers a brand new owner name, inject it as owner's display name
+
               const customName = localStorage.getItem('laughdry_owner_name_registered');
-              if (customName) {
+              if (customName && authRes.role === 'owner') {
                 const users = LaughDryDatabase.getUsers();
                 const ownerObj = users.find(u => u.role === 'owner');
                 if (ownerObj) {
                   ownerObj.name = customName;
+                  ownerObj.email = user.email || ownerObj.email;
                   LaughDryDatabase.saveUsers(users);
                 }
                 localStorage.removeItem('laughdry_owner_name_registered');
               }
-              
+
               setIsSyncing(true);
               await LaughDryDatabase.syncFromFirestore();
+
+              if (authRes.role === 'owner') {
+                await migrateLegacyAccountsToFirebaseAuth(authRes.tenantOwnerUid);
+              }
+
               LaughDryDatabase.startRealtimeListeners();
               setSettings(LaughDryDatabase.getSettings());
             } catch (err) {
-              console.error("Gagal sinkronasi latar belakang:", err);
+              console.error("Gagal sinkronasi latar belakang / otorisasi:", err);
             } finally {
               setIsSyncing(false);
+              setIsAuthLoading(false);
             }
           })();
         } else {
+          setSessionAuth(null);
           localStorage.removeItem('laughdry_firebase_uid');
+          localStorage.removeItem('laughdry_owner_logged_in');
+          localStorage.removeItem('laughdry_logged_in_cashier');
+          sessionStorage.removeItem('laughdry_active_role');
           LaughDryDatabase.stopRealtimeListeners();
           setIsSyncing(false);
+          setIsAuthLoading(false);
         }
-        setIsAuthLoading(false);
       });
     } catch (authErr) {
       console.error("Firebase Auth initialization error:", authErr);
@@ -389,130 +383,71 @@ export default function App() {
     localStorage.setItem('laughdry_theme', theme);
   }, [theme]);
 
-  // Login management
-  const [isOwnerLoggedIn, setIsOwnerLoggedIn] = useState(() => {
-    return localStorage.getItem('laughdry_owner_logged_in') === 'true';
-  });
-  
-  const [loggedInCashier, setLoggedInCashier] = useState<any | null>(() => {
-    const stored = localStorage.getItem('laughdry_logged_in_cashier');
-    if (stored) {
-      try {
-        return JSON.parse(stored);
-      } catch (e) {
-        return null;
+  // Authoritative RBAC enforcement + live user list sync for active session permissions
+  const [liveUsers, setLiveUsers] = useState<AppUser[]>(() => LaughDryDatabase.getUsers());
+
+  useEffect(() => {
+    const syncUsers = () => setLiveUsers(LaughDryDatabase.getUsers());
+    window.addEventListener('laughdry_data_changed', syncUsers);
+    window.addEventListener('laughdry_db_synced', syncUsers);
+    return () => {
+      window.removeEventListener('laughdry_data_changed', syncUsers);
+      window.removeEventListener('laughdry_db_synced', syncUsers);
+    };
+  }, []);
+
+  const authoritativeRole: AppRole | null = sessionAuth?.role ?? null;
+  const isCashierSession = authoritativeRole === 'karyawan';
+
+  // Ensure cashiers cannot hijack Owner role/console even via sessionStorage/localStorage tampering
+  useEffect(() => {
+    if (isCashierSession) {
+      if (selectedRole !== 'karyawan') {
+        setSelectedRole('karyawan');
+        sessionStorage.setItem('laughdry_active_role', 'karyawan');
       }
+      if (!isCustomerOnly && activeConsole === 'owner') {
+        setActiveConsole('karyawan');
+      }
+    }
+  }, [isCashierSession, selectedRole, activeConsole, isCustomerOnly]);
+
+  const activeOwnerProfile: AppUser = React.useMemo(() => {
+    const foundOwner = liveUsers.find((u) => u.role === 'owner');
+    return sanitizeUserForStorage({
+      id: foundOwner?.id || 'usr-1',
+      name: foundOwner?.name || firebaseUser?.displayName || 'Owner',
+      role: 'owner',
+      email: firebaseUser?.email || foundOwner?.email || '',
+      username: foundOwner?.username || 'owner',
+      branchId: foundOwner?.branchId || 'br-1',
+      permissions: ['all'],
+      authUid: firebaseUser?.uid,
+    });
+  }, [liveUsers, firebaseUser?.displayName, firebaseUser?.email, firebaseUser?.uid]);
+
+  const activeCashierProfile: AppUser | null = React.useMemo(() => {
+    if (authoritativeRole === 'owner') {
+      return activeOwnerProfile;
+    }
+    if (authoritativeRole === 'karyawan') {
+      const baseStaff = sessionAuth?.staffUser;
+      const syncedStaff = liveUsers.find(
+        (u) =>
+          (firebaseUser?.uid && u.authUid === firebaseUser.uid) ||
+          (baseStaff?.id && u.id === baseStaff.id) ||
+          (baseStaff?.username && u.username.toLowerCase() === baseStaff.username.toLowerCase())
+      );
+      if (syncedStaff) {
+        return sanitizeUserForStorage({
+          ...syncedStaff,
+          role: 'karyawan',
+        });
+      }
+      return baseStaff ? sanitizeUserForStorage(baseStaff) : null;
     }
     return null;
-  });
-
-  const [ownerPasswordInput, setOwnerPasswordInput] = useState('');
-  const [cashierUsernameInput, setCashierUsernameInput] = useState('');
-  const [cashierPasswordInput, setCashierPasswordInput] = useState('');
-  const [loginError, setLoginError] = useState<string | null>(null);
-
-  // Owner Setup Wizard states & side effect
-  const [needsOwnerSetup, setNeedsOwnerSetup] = useState<boolean>(false);
-  const [setupOwnerName, setSetupOwnerName] = useState('');
-  const [setupOwnerUsername, setSetupOwnerUsername] = useState('owner');
-  const [setupOwnerPassword, setSetupOwnerPassword] = useState('');
-
-  useEffect(() => {
-    if (firebaseUser) {
-      const users = LaughDryDatabase.getUsers();
-      const ownerObj = users.find(u => u.role === 'owner');
-      // If owner is still default "Andi Owner" or does not exist, trigger Setup Wizard
-      const isNew = !ownerObj || (ownerObj.name === 'Andi Owner' && ownerObj.username === 'owner' && ownerObj.password === 'owner');
-      setNeedsOwnerSetup(isNew);
-      if (isNew) {
-        setSetupOwnerName(firebaseUser.displayName || '');
-      }
-    } else {
-      setNeedsOwnerSetup(false);
-    }
-  }, [firebaseUser]);
-
-  const handleSaveNewOwner = (e: FormEvent) => {
-    e.preventDefault();
-    if (!firebaseUser) return;
-    
-    const currentUsers = [...LaughDryDatabase.getUsers()];
-    const ownerIndex = currentUsers.findIndex(u => u.role === 'owner');
-    
-    const updatedOwner = {
-      id: ownerIndex > -1 ? currentUsers[ownerIndex].id : 'usr-1',
-      name: setupOwnerName.trim(),
-      role: 'owner' as const,
-      email: firebaseUser.email || '',
-      username: setupOwnerUsername.trim().toLowerCase().replace(/\s/g, ''),
-      password: setupOwnerPassword,
-      branchId: 'br-1'
-    };
-
-    if (ownerIndex > -1) {
-      currentUsers[ownerIndex] = updatedOwner;
-    } else {
-      currentUsers.push(updatedOwner);
-    }
-
-    LaughDryDatabase.saveUsers(currentUsers);
-    
-    // Automatically flag owner as logged in
-    setIsOwnerLoggedIn(true);
-    localStorage.setItem('laughdry_owner_logged_in', 'true');
-    setNeedsOwnerSetup(false);
-    alert('Profil Owner berhasil didaftarkan dan tersimpan aman di Cloud Database Firebase!');
-  };
-
-  const handleOwnerLogin = (e: FormEvent) => {
-    e.preventDefault();
-    const users = LaughDryDatabase.getUsers();
-    const ownerObj = users.find(u => u.role === 'owner');
-    const customOwnerPassword = ownerObj ? ownerObj.password : 'owner';
-
-    if (ownerPasswordInput === customOwnerPassword || ownerPasswordInput === 'owner') {
-      setIsOwnerLoggedIn(true);
-      localStorage.setItem('laughdry_owner_logged_in', 'true');
-      setLoginError(null);
-      setOwnerPasswordInput('');
-    } else {
-      setLoginError('Password Owner salah! Pastikan Anda memasukkan password owner dengan benar sesuai profil Anda.');
-    }
-  };
-
-  const handleCashierLogin = (e: FormEvent) => {
-    e.preventDefault();
-    const users = LaughDryDatabase.getUsers();
-    const found = users.find(u => 
-      u.role === 'karyawan' && 
-      u.username.toLowerCase() === cashierUsernameInput.trim().toLowerCase()
-    );
-
-    if (found && found.password === cashierPasswordInput) {
-      setLoggedInCashier(found);
-      localStorage.setItem('laughdry_logged_in_cashier', JSON.stringify(found));
-      setLoginError(null);
-      setCashierUsernameInput('');
-      setCashierPasswordInput('');
-    } else {
-      setLoginError('Username atau Password kasir salah! (Petunjuk: gunakan "rian" / "rian123")');
-    }
-  };
-
-  const handleOwnerLogout = () => {
-    setIsOwnerLoggedIn(false);
-    localStorage.removeItem('laughdry_owner_logged_in');
-  };
-
-  const handleCashierLogout = () => {
-    setLoggedInCashier(null);
-    localStorage.removeItem('laughdry_logged_in_cashier');
-  };
-
-  useEffect(() => {
-    // Clear login error when changing tabs
-    setLoginError(null);
-  }, [activeConsole]);
+  }, [authoritativeRole, activeOwnerProfile, sessionAuth?.staffUser, liveUsers, firebaseUser?.uid]);
 
   useEffect(() => {
     // Force customer console mode if customer-only mode is active
@@ -563,25 +498,14 @@ export default function App() {
         <header className="bg-[#0F172A] text-white border-b border-slate-800 sticky top-0 z-40 px-4 md:px-8 py-2 md:py-4 shadow-sm select-none">
           <div className="max-w-7xl mx-auto flex flex-row items-center justify-between gap-1.5 md:gap-4">
             <div className="flex items-center gap-1.5 md:gap-3">
-              {settings.customReceiptHeaderLogoImg && !settings.customReceiptHeaderLogoImg.includes('unsplash.com') ? (
-                <div className="w-[50px] h-[50px] md:w-[60px] md:h-[60px] rounded-lg md:rounded-xl overflow-hidden shadow-lg bg-slate-900 border border-slate-800 shrink-0 p-0.5 animate-scaleIn">
-                  <img 
-                    src={settings.customReceiptHeaderLogoImg} 
-                    alt="Logo" 
-                    className="w-full h-full object-contain"
-                    referrerPolicy="no-referrer"
-                  />
-                </div>
-              ) : (
-                <div className="w-[50px] h-[50px] md:w-[60px] md:h-[60px] rounded-lg md:rounded-xl overflow-hidden shadow-lg bg-slate-900 border border-slate-800 shrink-0 p-0.5 animate-scaleIn">
-                  <img 
-                    src={logoImg} 
-                    alt="LaughDry App Mascot" 
-                    className="w-full h-full object-contain rounded-lg"
-                    referrerPolicy="no-referrer"
-                  />
-                </div>
-              )}
+              <div className="w-[50px] h-[50px] md:w-[60px] md:h-[60px] rounded-lg md:rounded-xl overflow-hidden shadow-lg bg-slate-900 border border-slate-800 shrink-0 p-0.5 animate-scaleIn">
+                <CloudImage
+                  src={settings.customReceiptHeaderLogoImg && !settings.customReceiptHeaderLogoImg.includes('unsplash.com') ? settings.customReceiptHeaderLogoImg : logoImg}
+                  fallbackSrc={logoImg}
+                  alt="Logo Outlet"
+                  className="w-full h-full object-contain rounded-lg"
+                />
+              </div>
               <div className="flex flex-col">
                 <div className="flex items-center gap-1.5">
                   <span className="font-sans font-black text-xs md:text-sm tracking-tight text-white uppercase select-none">
@@ -629,18 +553,28 @@ export default function App() {
 
   if (!firebaseUser && activeConsole !== 'pelanggan') {
     return (
-      <FirebaseGate 
+      <FirebaseGate
         onSignedIn={(user) => {
           setFirebaseUser(user);
           setSelectedRole(null);
           sessionStorage.removeItem('laughdry_active_role');
-        }} 
+        }}
       />
     );
   }
 
-  // Setelah berhasil login menggunakan email, tampilan mengarahkan ke opsi user (Owner vs Kasir)
-  if (firebaseUser && !selectedRole && activeConsole !== 'pelanggan') {
+  // Wait for authoritative role resolution from Firestore before rendering console
+  if (firebaseUser && !sessionAuth && activeConsole !== 'pelanggan') {
+    return (
+      <div className="min-h-screen bg-slate-950 flex flex-col justify-center items-center">
+        <div className="w-10 h-10 border-4 border-slate-700/50 border-t-sky-400 rounded-full animate-spin"></div>
+        <p className="text-slate-400 text-xs mt-4 font-semibold tracking-wider animate-pulse">MEMVERIFIKASI HAK AKSES PENGGUNA...</p>
+      </div>
+    );
+  }
+
+  // Only authenticated Owners can choose between Dasbor Owner and POS Kasir; Cashiers are locked to POS Kasir
+  if (firebaseUser && authoritativeRole === 'owner' && !selectedRole && activeConsole !== 'pelanggan') {
     return (
       <RoleSelectionScreen
         userEmail={firebaseUser.email || 'Pengguna Terverifikasi'}
@@ -774,25 +708,14 @@ export default function App() {
         <header className="bg-[#0F172A] text-white border-b border-slate-800 sticky top-0 z-40 px-4 md:px-8 py-2 md:py-4 shadow-sm select-none">
           <div className="max-w-7xl mx-auto flex flex-row items-center justify-between gap-1.5 md:gap-4">
             <div className="flex items-center gap-1.5 md:gap-3">
-              {settings.customReceiptHeaderLogoImg && !settings.customReceiptHeaderLogoImg.includes('unsplash.com') ? (
-                <div className="w-[50px] h-[50px] md:w-[60px] md:h-[60px] rounded-lg md:rounded-xl overflow-hidden shadow-lg bg-slate-900 border border-slate-800 shrink-0 p-0.5">
-                  <img 
-                    src={settings.customReceiptHeaderLogoImg} 
-                    alt="Logo" 
-                    className="w-full h-full object-contain"
-                    referrerPolicy="no-referrer"
-                  />
-                </div>
-              ) : (
-                <div className="w-[50px] h-[50px] md:w-[60px] md:h-[60px] rounded-lg md:rounded-xl overflow-hidden shadow-lg bg-slate-900 border border-slate-800 shrink-0 p-0.5">
-                  <img 
-                    src={logoImg} 
-                    alt="LaughDry App Mascot" 
-                    className="w-full h-full object-contain rounded-lg"
-                    referrerPolicy="no-referrer"
-                  />
-                </div>
-              )}
+              <div className="w-[50px] h-[50px] md:w-[60px] md:h-[60px] rounded-lg md:rounded-xl overflow-hidden shadow-lg bg-slate-900 border border-slate-800 shrink-0 p-0.5">
+                <CloudImage
+                  src={settings.customReceiptHeaderLogoImg && !settings.customReceiptHeaderLogoImg.includes('unsplash.com') ? settings.customReceiptHeaderLogoImg : logoImg}
+                  fallbackSrc={logoImg}
+                  alt="Logo Outlet"
+                  className="w-full h-full object-contain rounded-lg"
+                />
+              </div>
               <div>
                 <span className="font-extrabold text-[13px] md:text-lg tracking-tight bg-gradient-to-r from-white via-slate-100 to-slate-200 bg-clip-text text-transparent block">
                   LaughDry Customer Portal
@@ -831,35 +754,23 @@ export default function App() {
                 accept="image/*" 
                 className="hidden" 
               />
-              {settings.customReceiptHeaderLogoImg && !settings.customReceiptHeaderLogoImg.includes('unsplash.com') ? (
-                <div 
-                  onClick={handleLogoClick}
-                  className="w-[60px] h-[60px] rounded-lg md:rounded-xl overflow-hidden cursor-pointer shadow-lg hover:ring-1 hover:ring-sky-400 active:scale-95 transition-all flex items-center justify-center bg-slate-900 border border-slate-800 shrink-0 p-0.5"
-                  title="Klik untuk mengedit atau mengubah gambar logo ini"
-                >
-                  <img 
-                    src={settings.customReceiptHeaderLogoImg} 
-                    alt="Logo" 
-                    className="w-full h-full object-contain transition-transform duration-200"
-                    style={{ transform: `scale(${logoScale})` }}
-                    referrerPolicy="no-referrer"
-                  />
-                </div>
-              ) : (
-                <div 
-                  onClick={handleLogoClick}
-                  className="w-[60px] h-[60px] rounded-lg md:rounded-xl overflow-hidden cursor-pointer shadow-lg hover:ring-1 hover:ring-sky-450 active:scale-95 transition-all flex items-center justify-center bg-slate-900 border border-slate-800 shrink-0 p-0.5"
-                  title="Klik untuk mengupload logo kustom"
-                >
-                  <img 
-                    src={logoImg} 
-                    alt="LaughDry App Mascot" 
-                    className="w-full h-full object-contain rounded-lg transition-transform duration-250"
-                    style={{ transform: `scale(${logoScale})` }}
-                    referrerPolicy="no-referrer"
-                  />
-                </div>
-              )}
+              <div
+                onClick={authoritativeRole === 'owner' ? handleLogoClick : undefined}
+                className={`w-[60px] h-[60px] rounded-lg md:rounded-xl overflow-hidden shadow-lg flex items-center justify-center bg-slate-900 border border-slate-800 shrink-0 p-0.5 ${
+                  authoritativeRole === 'owner'
+                    ? 'cursor-pointer hover:ring-1 hover:ring-sky-400 active:scale-95 transition-all'
+                    : ''
+                }`}
+                title={authoritativeRole === 'owner' ? 'Klik untuk mengubah logo header & struk' : 'Logo Outlet'}
+              >
+                <CloudImage
+                  src={settings.customReceiptHeaderLogoImg && !settings.customReceiptHeaderLogoImg.includes('unsplash.com') ? settings.customReceiptHeaderLogoImg : logoImg}
+                  fallbackSrc={logoImg}
+                  alt="Logo"
+                  className="w-full h-full object-contain rounded-lg transition-transform duration-200"
+                  style={{ transform: `scale(${logoScale})` }}
+                />
+              </div>
               <div>
                 <div className="flex items-center gap-1 md:gap-1.5">
                   <span className="font-extrabold text-[11px] md:text-lg tracking-tight bg-gradient-to-r from-white via-slate-100 to-slate-200 bg-clip-text text-transparent">
@@ -890,8 +801,8 @@ export default function App() {
                 <span className="font-mono text-[9px] md:text-[10.5px] font-bold text-white tracking-normal md:tracking-widest">{currentTime}</span>
               </div>
 
-              {/* Switch Role Option Button */}
-              {firebaseUser && (
+              {/* Switch Role Option Button (Owners only) */}
+              {firebaseUser && authoritativeRole === 'owner' && (
                 <button
                   onClick={() => {
                     setSelectedRole(null);
@@ -938,9 +849,13 @@ export default function App() {
         <div className="bg-white border-b border-slate-200 py-1.5 md:py-3.5 px-3 md:px-8 shadow-sm">
           <div className="max-w-7xl mx-auto flex flex-row items-center justify-between gap-2 md:gap-4">
             <div className="space-y-0.5">
-              <strong className="text-slate-800 text-[10px] md:text-xs font-black uppercase tracking-wider block">Pilih Portal:</strong>
+              <strong className="text-slate-800 text-[10px] md:text-xs font-black uppercase tracking-wider block">
+                {authoritativeRole === 'karyawan' ? 'Portal Kasir Aktif:' : 'Pilih Portal:'}
+              </strong>
               <p className="text-[11px] text-slate-400 select-none hidden sm:block">
-                {isAndroidApp 
+                {authoritativeRole === 'karyawan'
+                  ? `Login sebagai staf kasir (${activeCashierProfile?.name || activeCashierProfile?.username || 'Kasir'}).`
+                  : isAndroidApp
                   ? 'Portal Android aktif.'
                   : 'Pilih menu layanan di bawah.'}
               </p>
@@ -949,38 +864,41 @@ export default function App() {
 
           {/* Action Selector Grid Tab */}
           <div className="flex items-center gap-1.5 md:gap-2 shrink-0">
-            {/* Opsi User / Ganti Peran Button */}
-            <button
-              onClick={() => {
-                setSelectedRole(null);
-                sessionStorage.removeItem('laughdry_active_role');
-              }}
-              className="flex items-center justify-center gap-1.5 py-1.5 px-2 md:py-2 md:px-3 rounded-xl text-[10.5px] md:text-xs font-bold transition-all bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200"
-              title="Kembali ke Layar Pilihan Opsi User (Owner / Kasir)"
-              id="role-switch-choose-options"
-            >
-              <ArrowLeftRight className="w-3.5 h-3.5 text-sky-600" />
-              <span className="hidden sm:inline">Opsi User</span>
-            </button>
+            {/* Opsi User & Owner Console strictly restricted to authenticated Owner */}
+            {authoritativeRole === 'owner' && (
+              <>
+                <button
+                  onClick={() => {
+                    setSelectedRole(null);
+                    sessionStorage.removeItem('laughdry_active_role');
+                  }}
+                  className="flex items-center justify-center gap-1.5 py-1.5 px-2 md:py-2 md:px-3 rounded-xl text-[10.5px] md:text-xs font-bold transition-all bg-sky-50 hover:bg-sky-100 text-sky-700 border border-sky-200"
+                  title="Kembali ke Layar Pilihan Opsi User (Owner / Kasir)"
+                  id="role-switch-choose-options"
+                >
+                  <ArrowLeftRight className="w-3.5 h-3.5 text-sky-600" />
+                  <span className="hidden sm:inline">Opsi User</span>
+                </button>
 
-            {/* Owner Button */}
-            <button
-              onClick={() => {
-                setActiveConsole('owner');
-                setSelectedRole('owner');
-                sessionStorage.setItem('laughdry_active_role', 'owner');
-              }}
-              className={`flex items-center justify-center gap-1.5 md:gap-2 p-1.5 md:py-1.5 md:px-3.5 rounded-xl text-[10.5px] md:text-xs font-bold transition-all ${
-                activeConsole === 'owner'
-                  ? 'bg-[#1E293B] text-[#38BDF8] shadow-md shadow-[#38BDF8]/10 scale-[1.02]'
-                  : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
-              }`}
-              id="role-switch-owner"
-              title="Opsi Owner: Orang dengan buku catatan dan alat tulis"
-            >
-              <OwnerRoleIllustration className="w-5 h-5 shrink-0 rounded-full" />
-              <span className="hidden md:inline">Dasbor Owner</span>
-            </button>
+                <button
+                  onClick={() => {
+                    setActiveConsole('owner');
+                    setSelectedRole('owner');
+                    sessionStorage.setItem('laughdry_active_role', 'owner');
+                  }}
+                  className={`flex items-center justify-center gap-1.5 md:gap-2 p-1.5 md:py-1.5 md:px-3.5 rounded-xl text-[10.5px] md:text-xs font-bold transition-all ${
+                    activeConsole === 'owner'
+                      ? 'bg-[#1E293B] text-[#38BDF8] shadow-md shadow-[#38BDF8]/10 scale-[1.02]'
+                      : 'bg-slate-50 text-slate-600 border border-slate-200 hover:bg-slate-100'
+                  }`}
+                  id="role-switch-owner"
+                  title="Opsi Owner: Orang dengan buku catatan dan alat tulis"
+                >
+                  <OwnerRoleIllustration className="w-5 h-5 shrink-0 rounded-full" />
+                  <span className="hidden md:inline">Dasbor Owner</span>
+                </button>
+              </>
+            )}
 
             {/* Employee/Kasir Button */}
             <button
@@ -1023,7 +941,7 @@ export default function App() {
       )}
 
       {/* Main Container Viewport */}
-      <main className={`flex-1 w-full max-w-7xl mx-auto px-4 md:px-8 pt-2 flex flex-col ${activeConsole === 'karyawan' && loggedInCashier ? 'pb-0' : 'pb-6'}`}>
+      <main className={`flex-1 w-full max-w-7xl mx-auto px-4 md:px-8 pt-2 flex flex-col ${activeConsole === 'karyawan' && activeCashierProfile ? 'pb-0' : 'pb-6'}`}>
 
         {/* Dynamic viewport renderer switch */}
         <AnimatePresence mode="wait">
@@ -1036,133 +954,29 @@ export default function App() {
               transition={{ duration: 0.25, ease: "easeOut" }}
               className="w-full"
             >
-              {needsOwnerSetup ? (
-                <div className="max-w-md mx-auto my-8 bg-white p-8 rounded-3xl border border-slate-200/85 shadow-xl space-y-6 animate-scaleIn font-sans">
-                  <div className="text-center space-y-2">
-                    <div className="w-12 h-12 mx-auto bg-emerald-50 rounded-2xl flex items-center justify-center">
-                      <Sparkles className="w-6 h-6 text-emerald-600 animate-pulse" />
-                    </div>
-                    <h3 className="font-extrabold text-[#0D1B2A] text-xl">Registrasi Profil Owner</h3>
-                    <span className="text-xs text-emerald-600 bg-emerald-50 px-2.5 py-0.5 rounded border border-emerald-100 block max-w-max mx-auto font-bold uppercase tracking-wider">Inisialisasi Sistem</span>
-                    <p className="text-xs text-slate-500">Silakan lengkapi data profil owner untuk akun terdaftar Anda.</p>
-                  </div>
-
-                  <form onSubmit={handleSaveNewOwner} className="space-y-4 text-xs font-sans">
-                    <div className="space-y-1">
-                      <label className="text-slate-500 font-bold block">Nama Lengkap Owner:</label>
-                      <input
-                        type="text"
-                        required
-                        value={setupOwnerName}
-                        onChange={(e) => setSetupOwnerName(e.target.value)}
-                        placeholder="Contoh: Budi Gunawan"
-                        className="w-full bg-slate-50 border border-slate-200 focus:border-slate-800 focus:bg-white rounded-xl p-3 focus:outline-none font-bold text-slate-800"
-                        id="wizard-owner-name"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <label className="text-slate-500 font-bold block">Username Login Owner:</label>
-                      <input
-                        type="text"
-                        required
-                        value={setupOwnerUsername}
-                        onChange={(e) => setSetupOwnerUsername(e.target.value.toLowerCase().replace(/\s/g, ''))}
-                        placeholder="Contoh: budiowner"
-                        className="w-full bg-slate-50 border border-slate-200 focus:border-slate-800 focus:bg-white rounded-xl p-3 focus:outline-none font-bold text-slate-800"
-                        id="wizard-owner-username"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <label className="text-slate-500 font-bold block">Password Keamanan Portal:</label>
-                      <input
-                        type="password"
-                        required
-                        value={setupOwnerPassword}
-                        onChange={(e) => setSetupOwnerPassword(e.target.value)}
-                        placeholder="Buat password masuk portal owner..."
-                        className="w-full bg-slate-50 border border-slate-200 focus:border-slate-800 focus:bg-white rounded-xl p-3 focus:outline-none font-bold text-slate-800"
-                        id="wizard-owner-password"
-                      />
-                    </div>
-
-                    <div className="space-y-1 opacity-80">
-                      <label className="text-slate-400 font-bold block text-[10px]">Email Bisnis Cloud (Tersinkronisasi):</label>
-                      <input
-                        type="text"
-                        disabled
-                        value={firebaseUser?.email || ''}
-                        className="w-full bg-slate-100 border border-slate-200 rounded-xl p-3 text-slate-400 font-bold cursor-not-allowed select-none"
-                      />
-                    </div>
-
-                    <button
-                      type="submit"
-                      className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-extrabold transition shadow-lg active:scale-[0.98] cursor-pointer"
-                      id="wizard-save-btn"
-                    >
-                      Daftarkan Profil Bisnis Owner ➔
-                    </button>
-                  </form>
-                </div>
-              ) : isOwnerLoggedIn ? (
-                <OwnerDashboard 
-                  onLogout={handleOwnerLogout} 
-                  onSwitchConsole={(consoleType) => setActiveConsole(consoleType)} 
+              {authoritativeRole === 'owner' ? (
+                <OwnerDashboard
+                  sessionRole={authoritativeRole}
+                  onLogout={() => {
+                    setSelectedRole(null);
+                    sessionStorage.removeItem('laughdry_active_role');
+                  }}
+                  onSwitchConsole={(consoleType) => setActiveConsole(consoleType)}
                 />
               ) : (
-                <div className="max-w-md mx-auto my-8 bg-white p-8 rounded-3xl border border-slate-200/85 shadow-xl space-y-6 animate-scaleIn font-sans">
-                  <div className="text-center space-y-2">
-                    <div className="w-12 h-12 mx-auto bg-slate-100 rounded-2xl flex items-center justify-center">
-                      <LayoutDashboard className="w-6 h-6 text-slate-800" />
-                    </div>
-                    <h3 className="font-extrabold text-[#0D1B2A] text-xl">Login Owner</h3>
-                    <span className="text-xs text-rose-500 bg-rose-50 px-2.5 py-0.5 rounded border border-rose-100 block max-w-max mx-auto font-bold uppercase tracking-wider">Akses Terlarang</span>
-                    <p className="text-xs text-slate-500">Silakan masukkan password akun owner untuk masuk ke dasbor analitik bisnis LaughDry.</p>
-                  </div>
-
-                  {loginError && (
-                    <div className="p-3 bg-red-50 border border-red-200 text-red-650 rounded-xl text-xs font-semibold leading-relaxed animate-shake">
-                      ⚠️ {loginError}
-                    </div>
-                  )}
-
-                  <form onSubmit={handleOwnerLogin} className="space-y-4">
-                    <div className="space-y-1.5 text-xs">
-                      <label className="text-slate-500 font-bold block">Password Owner:</label>
-                      <input
-                        type="password"
-                        required
-                        value={ownerPasswordInput}
-                        onChange={(e) => setOwnerPasswordInput(e.target.value)}
-                        placeholder="Masukkan password Anda..."
-                        className="w-full bg-slate-50 border border-slate-200 focus:border-slate-800 focus:bg-white rounded-xl p-3 focus:outline-none font-bold text-slate-800 tracking-widest text-center"
-                        autoFocus
-                      />
-                    </div>
-
-                    <button
-                      type="submit"
-                      className="w-full py-3 bg-slate-900 text-white rounded-xl text-xs font-extrabold hover:bg-slate-800 transition shadow-lg active:scale-[0.98] cursor-pointer"
-                    >
-                      Log In Sebagai Owner ➔
-                    </button>
-
-                    <div className="pt-2 text-center">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedRole(null);
-                          sessionStorage.removeItem('laughdry_active_role');
-                        }}
-                        className="text-[11px] text-slate-500 hover:text-slate-800 font-bold transition inline-flex items-center gap-1 cursor-pointer"
-                      >
-                        <ArrowLeftRight className="w-3 h-3 text-sky-600" />
-                        <span>Ganti Opsi Pengguna (Pilih Kasir)</span>
-                      </button>
-                    </div>
-                  </form>
+                <div className="max-w-md mx-auto my-8 bg-white p-8 rounded-3xl border border-rose-200 shadow-xl text-center space-y-4 font-sans">
+                  <div className="text-3xl">🔒</div>
+                  <h3 className="font-black text-slate-900 text-lg">Akses Dasbor Owner Ditolak</h3>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Akun Anda login dengan hak akses <strong>Kasir (Karyawan)</strong>. Dasbor Owner hanya dapat dibuka oleh akun Owner yang terautentikasi.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveConsole('karyawan')}
+                    className="px-5 py-2.5 bg-slate-900 text-white rounded-xl text-xs font-extrabold cursor-pointer"
+                  >
+                    Kembali ke POS Kasir
+                  </button>
                 </div>
               )}
             </motion.div>
@@ -1177,77 +991,22 @@ export default function App() {
               transition={{ duration: 0.25, ease: "easeOut" }}
               className="w-full flex-1 flex flex-col"
             >
-              {loggedInCashier ? (
-                <EmployeeConsole loggedInUser={loggedInCashier} onLogout={handleCashierLogout} />
+              {activeCashierProfile ? (
+                <EmployeeConsole
+                  loggedInUser={activeCashierProfile}
+                  onLogout={() => {
+                    if (authoritativeRole === 'owner') {
+                      setSelectedRole(null);
+                      sessionStorage.removeItem('laughdry_active_role');
+                    } else {
+                      setShowSignOutConfirmModal(true);
+                    }
+                  }}
+                />
               ) : (
-                <div className="max-w-[340px] md:max-w-md mx-auto my-3 md:my-6 bg-white p-5 md:p-7 rounded-2xl md:rounded-3xl border border-slate-200/85 shadow-lg space-y-4 animate-scaleIn font-sans">
-                  <div className="text-center space-y-1">
-                    <div className="w-9 h-9 mx-auto bg-sky-50 rounded-xl flex items-center justify-center">
-                      <Smartphone className="w-5 h-5 text-sky-600" />
-                    </div>
-                    <h3 className="font-extrabold text-[#0D1B2A] text-base md:text-lg">Login Operator Kasir</h3>
-                    <p className="text-[10px] md:text-xs text-slate-500 leading-snug">Masukkan akun kasir aktif untuk membuka konsol transaksi.</p>
-                  </div>
-
-                  {loginError && (
-                    <div className="p-2.5 bg-red-50 border border-red-150 text-red-650 rounded-lg text-[10px] leading-snug font-bold">
-                      ⚠️ {loginError}
-                    </div>
-                  )}
-
-                  <form onSubmit={handleCashierLogin} className="space-y-4 text-xs font-sans">
-                    {/* Unified Login Input Fields Group */}
-                    <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50/50 focus-within:border-sky-500 focus-within:ring-1 focus-within:ring-sky-100 transition-all">
-                      {/* Top Input: Username */}
-                      <div className="p-2 md:p-3 pb-1 md:pb-1.5 border-b border-slate-100 flex flex-col">
-                        <span className="text-[8.5px] uppercase font-black text-slate-400 tracking-wider">Username Kasir</span>
-                        <input
-                          type="text"
-                          required
-                          value={cashierUsernameInput}
-                          onChange={(e) => setCashierUsernameInput(e.target.value.toLowerCase().replace(/\s/g, ''))}
-                          placeholder="Masukkan username (contoh: rian)"
-                          className="w-full bg-transparent border-none text-[11px] md:text-xs font-bold text-slate-800 focus:outline-none placeholder-slate-400 mt-0.5 py-0.5"
-                          autoFocus
-                        />
-                      </div>
-                      
-                      {/* Bottom Input: Password */}
-                      <div className="p-2 md:p-3 pt-1.5 flex flex-col">
-                        <span className="text-[8.5px] uppercase font-black text-slate-400 tracking-wider">Password Shift</span>
-                        <input
-                          type="password"
-                          required
-                          value={cashierPasswordInput}
-                          onChange={(e) => setCashierPasswordInput(e.target.value)}
-                          placeholder="Masukkan password shift..."
-                          className="w-full bg-transparent border-none text-[11px] md:text-xs font-bold text-slate-800 focus:outline-none placeholder-slate-400 mt-0.5 py-0.5"
-                        />
-                      </div>
-                    </div>
-
-                    <button
-                      type="submit"
-                      className="w-full py-2.5 md:py-3 bg-sky-650 hover:bg-sky-750 text-white rounded-xl text-[10px] md:text-xs font-black uppercase tracking-wider transition-colors shadow-md active:scale-[0.98] cursor-pointer"
-                    >
-                      Mulai Tugas Shift Kasir ➔
-                    </button>
-                    
-                    <div className="flex flex-col items-center gap-1.5 pt-1">
-                      <span className="inline-block text-[9px] text-sky-600 bg-sky-50/70 border border-sky-100/50 px-2 py-0.5 rounded font-black uppercase tracking-wider">rian / rian123</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedRole(null);
-                          sessionStorage.removeItem('laughdry_active_role');
-                        }}
-                        className="text-[11px] text-slate-500 hover:text-slate-800 font-bold transition inline-flex items-center gap-1 cursor-pointer pt-1"
-                      >
-                        <ArrowLeftRight className="w-3 h-3 text-sky-600" />
-                        <span>Ganti Opsi Pengguna (Pilih Owner)</span>
-                      </button>
-                    </div>
-                  </form>
+                <div className="max-w-md mx-auto my-8 bg-white p-8 rounded-3xl border border-slate-200 shadow-xl text-center space-y-3 font-sans">
+                  <div className="w-8 h-8 mx-auto border-2 border-slate-300 border-t-sky-500 rounded-full animate-spin" />
+                  <p className="text-xs text-slate-500 font-bold">Memuat profil staf kasir...</p>
                 </div>
               )}
             </motion.div>
@@ -1272,7 +1031,7 @@ export default function App() {
       </main>
 
       {/* Clean Footer Bar (hidden in active POS Kasir to maximize queue viewport without bottom gap) */}
-      {!(activeConsole === 'karyawan' && loggedInCashier) && (
+      {!(activeConsole === 'karyawan' && activeCashierProfile) && (
         <footer className="py-4 text-[11px] text-slate-400 font-sans mt-8 text-center border-t border-slate-100">
           <div className="max-w-7xl mx-auto px-4">
             <span>LaughDry &copy; 2026</span>

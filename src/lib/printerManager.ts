@@ -13,6 +13,7 @@
 
 import { GlobalBluetoothManager, ConnectionType, PaperSize } from '../lib/bluetoothManager';
 import { LaughDryDatabase } from '../data/mockDatabase';
+import { resolveMediaSource } from '../services/storageService';
 
 export interface PrinterDevice {
   name: string;
@@ -428,14 +429,17 @@ export class PrinterManager {
     if (settings.showHeaderLogoInReceipt && settings.customReceiptHeaderLogoImg) {
       this.addLog('🖼️ Memproses logo...');
       try {
-        const logoW   = gen.getPaperSize() === 80 ? 300 : 200;
-        const logoBytes = await base64ImageToEscPosRaster(settings.customReceiptHeaderLogoImg, logoW);
-        if (logoBytes.length > 0) {
-          add(gen.align('center'));
-          add(logoBytes);
-          add(new Uint8Array([LF]));
-          add(gen.align('left'));
-          this.addLog(`🖼️ Logo OK: ${logoBytes.length} bytes`);
+        const resolvedLogo = await resolveMediaSource(settings.customReceiptHeaderLogoImg);
+        if (resolvedLogo) {
+          const logoW   = gen.getPaperSize() === 80 ? 300 : 200;
+          const logoBytes = await base64ImageToEscPosRaster(resolvedLogo, logoW);
+          if (logoBytes.length > 0) {
+            add(gen.align('center'));
+            add(logoBytes);
+            add(new Uint8Array([LF]));
+            add(gen.align('left'));
+            this.addLog(`🖼️ Logo OK: ${logoBytes.length} bytes`);
+          }
         }
       } catch { this.addLog('⚠️ Logo gagal, dilanjutkan.'); }
     }
@@ -685,21 +689,24 @@ export class PrinterManager {
     if (qrisType === 'static' && settings.qrisStaticQrUrl) {
       this.addLog('📱 Memproses QRIS statis...');
       try {
-        const qrisW = gen.getPaperSize() === 80 ? 250 : 180;
-        const qrisBytes = await base64ImageToEscPosRaster(settings.qrisStaticQrUrl, qrisW);
-        if (qrisBytes.length > 0) {
-          add(gen.align('center'));
-          add(gen.bold(true));
-          add(gen.stringToBytes('SCAN QRIS UNTUK PEMBAYARAN\n'));
-          add(gen.bold(false));
-          add(qrisBytes);
-          add(new Uint8Array([LF]));
-          if (settings.qrisMerchantId?.trim()) {
-            add(gen.stringToBytes(`ID: ${settings.qrisMerchantId.trim()}\n`));
+        const resolvedQris = await resolveMediaSource(settings.qrisStaticQrUrl);
+        if (resolvedQris) {
+          const qrisW = gen.getPaperSize() === 80 ? 250 : 180;
+          const qrisBytes = await base64ImageToEscPosRaster(resolvedQris, qrisW);
+          if (qrisBytes.length > 0) {
+            add(gen.align('center'));
+            add(gen.bold(true));
+            add(gen.stringToBytes('SCAN QRIS UNTUK PEMBAYARAN\n'));
+            add(gen.bold(false));
+            add(qrisBytes);
+            add(new Uint8Array([LF]));
+            if (settings.qrisMerchantId?.trim()) {
+              add(gen.stringToBytes(`ID: ${settings.qrisMerchantId.trim()}\n`));
+            }
+            add(gen.align('left'));
+            add(gen.line());
+            this.addLog(`📱 QRIS statis OK: ${qrisBytes.length} bytes`);
           }
-          add(gen.align('left'));
-          add(gen.line());
-          this.addLog(`📱 QRIS statis OK: ${qrisBytes.length} bytes`);
         }
       } catch { this.addLog('⚠️ QRIS gagal diproses.'); }
 

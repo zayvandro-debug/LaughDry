@@ -17,7 +17,10 @@ import {
   orderBy,
   onSnapshot
 } from '../lib/firebase';
-import { Order, OrderStatus, Customer, Service, Expense, Branch, SystemSettings, AttendanceRecord, User, PushNotification, WhatsAppTemplate } from '../types';
+import { deleteField } from 'firebase/firestore';
+import { Order, OrderStatus, Customer, Service, Expense, Branch, SystemSettings, AttendanceRecord, User, PushNotification, WhatsAppTemplate, AuditLog } from '../types';
+import { sanitizeUserForStorage } from '../utils/rbac';
+import { sanitizeMediaFieldForFirestore, sanitizeSettingsForFirestore } from './storageService';
 
 function getUserIdPath(): string {
   const sharedDbId = localStorage.getItem('laughdry_shared_database_id');
@@ -309,13 +312,14 @@ export class LaundryService {
   }
 
   /**
-   * Save settings to Firestore
+   * Save settings to Firestore (strictly stripping inline base64 data URLs)
    */
   static async saveSettings(settings: SystemSettings): Promise<void> {
     const parent = getUserIdPath();
     const path = `${parent}/settings/system`;
     try {
-      await setDoc(doc(db, parent, 'settings', 'system'), sanitizeFirestoreData(settings));
+      const cleanSettings = sanitizeSettingsForFirestore(settings);
+      await setDoc(doc(db, parent, 'settings', 'system'), cleanSettings);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -330,8 +334,8 @@ export class LaundryService {
     try {
       const snapshot = await getDocs(collection(db, parent, 'users'));
       const users: User[] = [];
-      snapshot.forEach((doc) => {
-        users.push(doc.data() as User);
+      snapshot.forEach((docSnap) => {
+        users.push(sanitizeUserForStorage(docSnap.data() as User));
       });
       return users;
     } catch (error) {
@@ -341,13 +345,21 @@ export class LaundryService {
   }
 
   /**
-   * Save a user to Firestore
+   * Save a user to Firestore (strictly stripped of any plaintext password field)
    */
   static async saveFirestoreUser(user: User): Promise<void> {
     const parent = getUserIdPath();
     const path = `${parent}/users/${user.id}`;
     try {
-      await setDoc(doc(db, parent, 'users', user.id), sanitizeFirestoreData(user));
+      const cleanUser = sanitizeUserForStorage(user);
+      await setDoc(
+        doc(db, parent, 'users', user.id),
+        {
+          ...sanitizeFirestoreData(cleanUser),
+          password: deleteField(),
+        },
+        { merge: true }
+      );
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -388,13 +400,17 @@ export class LaundryService {
   }
 
   /**
-   * Save an attendance record to Firestore
+   * Save an attendance record to Firestore (never persisting inline base64 images)
    */
   static async saveAttendanceRecord(record: AttendanceRecord): Promise<void> {
     const parent = getUserIdPath();
     const path = `${parent}/attendance/${record.id}`;
     try {
-      await setDoc(doc(db, parent, 'attendance', record.id), sanitizeFirestoreData(record));
+      const cleanRecord = sanitizeFirestoreData({
+        ...record,
+        ...(record.photoUrl !== undefined ? { photoUrl: sanitizeMediaFieldForFirestore(record.photoUrl) } : {}),
+      });
+      await setDoc(doc(db, parent, 'attendance', record.id), cleanRecord);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -657,84 +673,6 @@ export class LaundryService {
   }
 
   /**
-   * Fetch a single order by invoice number and optional phone number
-   */
-  static async getOrderByInvoiceAndPhone(invoiceNumber: string, phone: string): Promise<Order | null> {
-    const parent = getUserIdPath();
-    const path = `${parent}/orders`;
-    try {
-      const q = query(collection(db, parent, 'orders'), where('invoiceNumber', '==', invoiceNumber));
-      const snapshot = await getDocs(q);
-      if (snapshot.empty) return null;
-      
-      let foundOrder: Order | null = null;
-      snapshot.forEach((doc) => {
-        const order = doc.data() as Order;
-        foundOrder = order;
-      });
-      return foundOrder;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, path);
-      return null;
-    }
-  }
-
-  /**
-   * Fetch orders filtered by customer phone number
-   */
-  static async getOrdersByPhone(phone: string): Promise<Order[]> {
-    try {
-      const orders = await this.getOrders();
-      const targetClean = phone.replace(/\D/g, '');
-      if (!targetClean) return [];
-      return orders.filter(o => {
-        const oPhoneClean = o.customerPhone ? o.customerPhone.replace(/\D/g, '') : '';
-        return oPhoneClean === targetClean;
-      });
-    } catch (error) {
-      console.error('getOrdersByPhone failed:', error);
-      return [];
-    }
-  }
-
-  /**
-   * Fetch a single customer by ID
-   */
-  static async getCustomerById(customerId: string): Promise<Customer | null> {
-    const parent = getUserIdPath();
-    const path = `${parent}/customers/${customerId}`;
-    try {
-      const docRef = doc(db, parent, 'customers', customerId);
-      const snapshot = await getDoc(docRef);
-      if (snapshot.exists()) {
-        return snapshot.data() as Customer;
-      }
-      return null;
-    } catch (error) {
-      handleFirestoreError(error, OperationType.GET, path);
-      return null;
-    }
-  }
-
-  /**
-   * Fetch a single customer by Phone
-   */
-  static async getCustomerByPhone(phone: string): Promise<Customer | null> {
-    try {
-      const customers = await this.getCustomers();
-      const targetClean = phone.replace(/\D/g, '');
-      if (!targetClean) return null;
-      return customers.find(c => {
-        const cPhoneClean = c.phone ? c.phone.replace(/\D/g, '') : '';
-        return cPhoneClean === targetClean;
-      }) || null;
-    } catch (error) {
-      console.error('getCustomerByPhone failed:', error);
-      return null;
-    }
-  }
-
-  /**
    * Fetch templates from Firestore
    */
   static async getTemplates(): Promise<WhatsAppTemplate[]> {
@@ -743,8 +681,8 @@ export class LaundryService {
     try {
       const snapshot = await getDocs(collection(db, parent, 'templates'));
       const list: WhatsAppTemplate[] = [];
-      snapshot.forEach((doc) => {
-        list.push(doc.data() as WhatsAppTemplate);
+      snapshot.forEach((docSnap) => {
+        list.push(docSnap.data() as WhatsAppTemplate);
       });
       return list;
     } catch (error) {
@@ -764,6 +702,39 @@ export class LaundryService {
       }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `${parent}/templates`);
+    }
+  }
+
+  /**
+   * Write an immutable (create-only) audit log record to Firestore
+   */
+  static async saveAuditLog(entry: AuditLog): Promise<void> {
+    const parent = getUserIdPath();
+    const path = `${parent}/audit_logs/${entry.id}`;
+    try {
+      await setDoc(doc(db, parent, 'audit_logs', entry.id), sanitizeFirestoreData(entry));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, path);
+    }
+  }
+
+  /**
+   * Fetch immutable audit logs (owner-only read)
+   */
+  static async getAuditLogs(): Promise<AuditLog[]> {
+    const parent = getUserIdPath();
+    const path = `${parent}/audit_logs`;
+    try {
+      const snapshot = await getDocs(collection(db, parent, 'audit_logs'));
+      const logs: AuditLog[] = [];
+      snapshot.forEach((docSnap) => {
+        logs.push(docSnap.data() as AuditLog);
+      });
+      logs.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+      return logs;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, path);
+      return [];
     }
   }
 }

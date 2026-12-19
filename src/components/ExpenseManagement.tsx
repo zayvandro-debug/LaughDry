@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Expense, User, ExpenseCategory } from '../types';
 import { LaughDryDatabase } from '../data/mockDatabase';
+import { hasPermission } from '../utils/rbac';
 
 interface ExpenseManagementProps {
   expenses: Expense[];
@@ -8,6 +9,7 @@ interface ExpenseManagementProps {
   currentUser: User;
   onShowToast: (msg: string) => void;
   loadDB: () => void;
+  canManageExpenses?: boolean;
 }
 
 export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
@@ -16,7 +18,12 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
   currentUser,
   onShowToast,
   loadDB,
+  canManageExpenses,
 }) => {
+  const isAuthorized =
+    canManageExpenses !== undefined
+      ? canManageExpenses
+      : hasPermission(currentUser, 'manage_expenses', currentUser?.role === 'owner' ? 'owner' : 'karyawan');
   const [expenseForm, setExpenseForm] = useState({
     description: '',
     category: 'Lainnya' as ExpenseCategory,
@@ -29,6 +36,10 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
 
   const handleExpenseSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthorized) {
+      onShowToast('⛔ Akses ditolak: izin Tulis Pengeluaran tidak aktif.');
+      return;
+    }
     if (!expenseForm.description || !expenseForm.amount) {
       alert("Lengkapi deskripsi dan jumlah nominal pengeluaran!");
       return;
@@ -117,6 +128,10 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
   };
 
   const startEditExpense = (exp: Expense) => {
+    if (!isAuthorized) {
+      onShowToast('⛔ Akses ditolak: izin Tulis Pengeluaran tidak aktif.');
+      return;
+    }
     setEditingExpense(exp);
     setExpenseForm({
       description: exp.description,
@@ -139,6 +154,10 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
   };
 
   const executeDeleteExpense = (expenseId: string) => {
+    if (!isAuthorized) {
+      onShowToast('⛔ Akses ditolak: izin Tulis Pengeluaran tidak aktif.');
+      return;
+    }
     const exp = expenses.find(e => e.id === expenseId);
     if (!exp) return;
     const updated = expenses.filter(e => e.id !== expenseId);
@@ -199,6 +218,18 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
   const safePage = Math.min(currentPage, totalPages);
   const paginatedExpenses = sortedBranchExps.slice((safePage - 1) * itemsPerPage, safePage * itemsPerPage);
   const weeklyExpenseTotal = sortedBranchExps.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+
+  if (!isAuthorized) {
+    return (
+      <div className="p-8 text-center bg-rose-50/60 border border-rose-200 rounded-2xl space-y-2">
+        <div className="text-2xl">🔒</div>
+        <h3 className="text-xs font-black text-rose-800 uppercase tracking-wider">Akses Pengeluaran Dibatasi</h3>
+        <p className="text-xs text-rose-700">
+          Akun kasir Anda belum memiliki izin <strong>Tulis Pengeluaran</strong>. Hubungi Owner untuk mengaktifkannya.
+        </p>
+      </div>
+    );
+  }
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 animate-fadeIn" id="menu-content-expense">

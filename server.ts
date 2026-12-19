@@ -41,7 +41,12 @@ async function startServer() {
   app.get("/api/env-check", (req, res) => {
     const hostname = req.hostname || "";
     const isVercel = hostname.includes("vercel.app");
-    const isCustomerOnly = isVercel || req.query.mode === "customer" || req.query.phone !== undefined || req.query.invoice !== undefined;
+    const isCustomerOnly =
+      isVercel ||
+      req.query.mode === "customer" ||
+      req.query.t !== undefined ||
+      req.query.phone !== undefined ||
+      req.query.invoice !== undefined;
     res.json({
       isCustomerOnly,
       hostname,

@@ -2,7 +2,7 @@
   "entities": {
     "EmailMapping": {
       "title": "EmailMapping",
-      "description": "Pemetaan email akun ke Firebase UID pemilik database untuk sinkronisasi multi-perangkat",
+      "description": "Pemetaan email terverifikasi pemiliknya ke Firebase UID untuk sinkronisasi perangkat sendiri",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128 }
@@ -11,10 +11,11 @@
     },
     "AuthorizedAccess": {
       "title": "AuthorizedAccess",
-      "description": "Daftar UID atau email perangkat/cabang yang diizinkan mengakses database owner",
+      "description": "Daftar UID atau email terverifikasi yang diizinkan Owner mengakses database toko",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 200 },
+        "label": { "type": "string", "maxLength": 120 },
         "grantedAt": { "type": "string", "format": "date-time" },
         "grantedBy": { "type": "string", "maxLength": 128 }
       },
@@ -22,19 +23,71 @@
     },
     "User": {
       "title": "User",
-      "description": "Data akun operator/owner/karyawan POS laundry",
+      "description": "Data akun operator/owner/karyawan POS laundry (tanpa penyimpanan password plaintext)",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 150 },
-        "role": { "type": "string", "enum": ["owner", "karyawan", "kasir", "admin"] },
+        "role": { "type": "string", "enum": ["owner", "karyawan"] },
         "email": { "type": "string", "maxLength": 200 },
         "username": { "type": "string", "maxLength": 80 },
         "branchId": { "type": "string", "maxLength": 128 },
-        "password": { "type": "string", "maxLength": 150 },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "authEmail": { "type": "string", "maxLength": 200 },
+        "migratedToAuth": { "type": "boolean" },
+        "needsPasswordActivation": { "type": "boolean" },
+        "permissions": { "type": "array" },
         "icon": { "type": "string", "maxLength": 50 }
       },
       "required": ["id", "name", "role", "email", "username", "branchId"]
+    },
+    "StaffDirectory": {
+      "title": "StaffDirectory",
+      "description": "Direktori otorisasi UID Firebase Auth kasir ke tenant Owner",
+      "type": "object",
+      "properties": {
+        "authUid": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 80 },
+        "authEmail": { "type": "string", "maxLength": 200 },
+        "role": { "type": "string", "enum": ["karyawan"] },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "permissions": { "type": "array" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authUid", "ownerUid", "userId", "username", "authEmail", "role", "branchId", "active"]
+    },
+    "TenantMember": {
+      "title": "TenantMember",
+      "description": "Rekor keanggotaan dan izin RBAC kasir di dalam tenant owner",
+      "type": "object",
+      "properties": {
+        "authUid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 80 },
+        "role": { "type": "string", "enum": ["karyawan"] },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "permissions": { "type": "array" },
+        "active": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authUid", "userId", "username", "role", "branchId", "permissions", "active"]
+    },
+    "StaffUsernameMapping": {
+      "title": "StaffUsernameMapping",
+      "description": "Pemetaan username kasir ke email autentikasi Firebase di tenant",
+      "type": "object",
+      "properties": {
+        "username": { "type": "string", "maxLength": 80 },
+        "authEmail": { "type": "string", "maxLength": 200 },
+        "authUid": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["username", "authEmail", "authUid", "userId", "ownerUid"]
     },
     "Branch": {
       "title": "Branch",
@@ -44,7 +97,9 @@
         "id": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "maxLength": 150 },
         "address": { "type": "string", "maxLength": 500 },
-        "phone": { "type": "string", "maxLength": 40 }
+        "phone": { "type": "string", "maxLength": 40 },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" }
       },
       "required": ["id", "name", "address", "phone"]
     },
@@ -80,13 +135,25 @@
     },
     "SystemSettings": {
       "title": "SystemSettings",
-      "description": "Pengaturan sistem outlet, struk termal, QRIS, dan poin loyalitas",
+      "description": "Pengaturan sistem outlet, struk termal, QRIS, dan referensi media fsmedia:// tanpa base64 inline",
       "type": "object",
       "properties": {
-        "logoUrl": { "type": "string" },
+        "logoUrl": { "type": "string", "maxLength": 1000 },
         "pointsMultiplier": { "type": "number" },
         "pointsValue": { "type": "number" },
-        "bluetoothPrinterAddress": { "type": "string", "maxLength": 250 }
+        "bluetoothPrinterAddress": { "type": "string", "maxLength": 250 },
+        "branchPhone": { "type": "string", "maxLength": 40 },
+        "customReceiptHeader": { "type": "string", "maxLength": 500 },
+        "customReceiptHeaderName": { "type": "string", "maxLength": 200 },
+        "customReceiptFooter": { "type": "string", "maxLength": 2000 },
+        "customReceiptPromo": { "type": "string", "maxLength": 500 },
+        "customReceiptLogoImg": { "type": "string", "maxLength": 1000 },
+        "customReceiptHeaderLogoImg": { "type": "string", "maxLength": 1000 },
+        "qrisStaticQrUrl": { "type": "string", "maxLength": 1000 },
+        "qrisType": { "type": "string", "enum": ["none", "static", "dynamic"] },
+        "qrisMerchantId": { "type": "string", "maxLength": 120 },
+        "vercelTrackingUrl": { "type": "string", "maxLength": 500 },
+        "accentColor": { "type": "string", "maxLength": 30 }
       },
       "required": ["logoUrl", "pointsMultiplier", "pointsValue", "bluetoothPrinterAddress"]
     },
@@ -142,6 +209,9 @@
         "estimatedCompletion": { "type": "string", "format": "date-time" },
         "completedAt": { "type": "string", "format": "date-time" },
         "pointsEarned": { "type": "number" },
+        "rating": { "type": "number" },
+        "feedback": { "type": "string", "maxLength": 300 },
+        "trackingToken": { "type": "string", "maxLength": 64 },
         "handoverMethod": { "type": "string", "enum": ["Diambil Langsung", "Antar-Jemput"] },
         "itemHandedOver": { "type": "boolean" },
         "handoverAt": { "type": "string", "format": "date-time" },
@@ -159,6 +229,7 @@
         "customerId",
         "customerName",
         "customerPhone",
+        "items",
         "totalAmount",
         "paymentMethod",
         "paymentStatus",
@@ -169,7 +240,7 @@
     },
     "AttendanceRecord": {
       "title": "AttendanceRecord",
-      "description": "Catatan absensi masuk/pulang dan rekonsiliasi laci kasir",
+      "description": "Catatan absensi masuk/pulang dan rekonsiliasi laci kasir (foto via referensi media_assets)",
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
@@ -178,7 +249,8 @@
         "branchId": { "type": "string", "maxLength": 128 },
         "checkIn": { "type": "string", "format": "date-time" },
         "checkOut": { "type": "string", "format": "date-time" },
-        "status": { "type": "string", "enum": ["Hadir", "Selesai", "Ditolak"] }
+        "status": { "type": "string", "enum": ["Hadir", "Selesai", "Ditolak"] },
+        "photoUrl": { "type": "string", "maxLength": 1000 }
       },
       "required": ["id", "userId", "userName", "branchId", "checkIn", "status"]
     },
@@ -206,24 +278,141 @@
         "body": { "type": "string", "maxLength": 5000 }
       },
       "required": ["id", "name", "category", "body"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Jejak audit aktivitas operasional (create-only, tidak dapat diubah atau dihapus)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "userName": { "type": "string", "maxLength": 150 },
+        "role": { "type": "string", "maxLength": 40 },
+        "action": { "type": "string", "maxLength": 100 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "timestamp": { "type": "string", "format": "date-time" },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "targetId": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["id", "userId", "userName", "role", "action", "details", "timestamp"]
+    },
+    "MediaAsset": {
+      "title": "MediaAsset",
+      "description": "Penyimpanan gambar terkompresi Free-Tier Firestore Media Vault (pengganti Firebase Storage berbayar)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 160 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["logo", "receipt_header", "receipt_logo", "qris_static", "attendance_selfie"] },
+        "mimeType": { "type": "string", "enum": ["image/png", "image/jpeg", "image/webp", "image/gif"] },
+        "dataUrl": { "type": "string", "maxLength": 700000 },
+        "byteLength": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "ownerUid", "kind", "mimeType", "dataUrl", "byteLength", "updatedAt"]
+    },
+    "PublicTrackingSnapshot": {
+      "title": "PublicTrackingSnapshot",
+      "description": "Snapshot tracking pelanggan bertoken acak (>=128-bit) tanpa PII nomor HP, alamat, atau saldo deposit",
+      "type": "object",
+      "properties": {
+        "token": { "type": "string", "maxLength": 64 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "invoiceNumber": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "maxLength": 60 },
+        "paymentStatus": { "type": "string", "enum": ["Lunas", "Belum Lunas", "Bayar DP"] },
+        "paymentMethod": { "type": "string", "maxLength": 40 },
+        "totalAmount": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "remainingAmount": { "type": "number" },
+        "itemsSummary": { "type": "array" },
+        "perfume": { "type": "string", "maxLength": 80 },
+        "handoverMethod": { "type": "string", "enum": ["Diambil Langsung", "Antar-Jemput"] },
+        "itemHandedOver": { "type": "boolean" },
+        "customerFirstName": { "type": "string", "maxLength": 60 },
+        "outletName": { "type": "string", "maxLength": 120 },
+        "branchName": { "type": "string", "maxLength": 120 },
+        "branchAddress": { "type": "string", "maxLength": 250 },
+        "outletPhone": { "type": "string", "maxLength": 40 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "estimatedCompletion": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "rating": { "type": "number" },
+        "feedback": { "type": "string", "maxLength": 300 }
+      },
+      "required": [
+        "token",
+        "orderId",
+        "ownerUid",
+        "invoiceNumber",
+        "status",
+        "paymentStatus",
+        "paymentMethod",
+        "totalAmount",
+        "itemsSummary",
+        "customerFirstName",
+        "outletName",
+        "branchName",
+        "estimatedCompletion",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicTrackingRating": {
+      "title": "PublicTrackingRating",
+      "description": "Penilaian pelanggan sekali tulis via token tracking (1-5 bintang, maksimal 300 karakter)",
+      "type": "object",
+      "properties": {
+        "rating": { "type": "integer" },
+        "feedback": { "type": "string", "maxLength": 300 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["rating", "feedback", "createdAt"]
     }
   },
   "firestore": {
     "/email_mappings/{email}": {
       "schema": "EmailMapping",
-      "description": "Pemetaan email ke UID owner untuk sinkronisasi cloud multi-perangkat"
+      "description": "Pemetaan email terverifikasi pemiliknya sendiri"
+    },
+    "/tracking/{token}": {
+      "schema": "PublicTrackingSnapshot",
+      "description": "Snapshot publik pelacakan cucian per token (>=128-bit) tanpa PII"
+    },
+    "/tracking/{token}/rating/{ratingId}": {
+      "schema": "PublicTrackingRating",
+      "description": "Penilaian pelanggan sekali tulis per token tracking"
+    },
+    "/public_branding/{assetId}": {
+      "schema": "MediaAsset",
+      "description": "Aset media branding publik terkompresi (logo outlet, QRIS statis) pada Free Tier"
+    },
+    "/staff_directory/{authUid}": {
+      "schema": "StaffDirectory",
+      "description": "Direktori global UID Firebase kasir untuk resolusi peran dan tenant owner"
+    },
+    "/users_db/{ownerUid}/members/{authUid}": {
+      "schema": "TenantMember",
+      "description": "Daftar izin RBAC per staf kasir yang dikelola Owner"
+    },
+    "/users_db/{ownerUid}/staff_usernames/{username}": {
+      "schema": "StaffUsernameMapping",
+      "description": "Pemetaan username kasir dalam toko owner"
     },
     "/users_db/{ownerUid}/authorized_uids/{uid}": {
       "schema": "AuthorizedAccess",
-      "description": "Daftar UID perangkat/staff yang diizinkan mengakses database owner"
+      "description": "Daftar UID perangkat yang diizinkan Owner mengakses database toko"
     },
     "/users_db/{ownerUid}/authorized_emails/{email}": {
       "schema": "AuthorizedAccess",
-      "description": "Daftar email terverifikasi yang diizinkan mengakses database owner"
+      "description": "Daftar email terverifikasi yang diizinkan Owner mengakses database toko"
     },
     "/users_db/{ownerUid}/users/{userId}": {
       "schema": "User",
-      "description": "Akun pengguna/kasir milik outlet"
+      "description": "Akun pengguna/kasir milik outlet tanpa field password"
     },
     "/users_db/{ownerUid}/branches/{branchId}": {
       "schema": "Branch",
@@ -256,6 +445,14 @@
     "/users_db/{ownerUid}/attendance/{attendanceId}": {
       "schema": "AttendanceRecord",
       "description": "Data absensi karyawan"
+    },
+    "/users_db/{ownerUid}/media_assets/{assetId}": {
+      "schema": "MediaAsset",
+      "description": "Foto selfie absensi privat terkompresi milik tenant"
+    },
+    "/users_db/{ownerUid}/audit_logs/{logId}": {
+      "schema": "AuditLog",
+      "description": "Log audit aktivitas operasional create-only"
     },
     "/users_db/{ownerUid}/push_notifications/{notificationId}": {
       "schema": "PushNotification",

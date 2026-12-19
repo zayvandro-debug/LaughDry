@@ -10,6 +10,13 @@ import { motion, AnimatePresence } from 'motion/react';
 import { downloadFinancialReportPDF, downloadDailyTransactionsPDF, downloadExpensesReportPDF } from '../utils/pdfGenerator';
 import { DoubleVerificationModal } from './DoubleVerificationModal';
 import {
+  provisionStaffFirebaseAuth,
+  publishStaffAccessRecords,
+  revokeStaffAccessRecords,
+} from '../services/staffAuthService';
+import { migrateLegacyAccountsToFirebaseAuth, MigrationSummary } from '../services/authMigration';
+import { sanitizeUserForStorage, staffEmailForUsername } from '../utils/rbac';
+import {
   TrendingUp,
   TrendingDown,
   DollarSign,
@@ -48,11 +55,25 @@ import {
   UserCheck,
   Star
 } from 'lucide-react';
-import { auth, db, doc, getDoc } from '../lib/firebase';
+import { auth, db, doc, getDoc, isOfflineSentinelUid } from '../lib/firebase';
 import { Network, Link2, Unlink, Copy } from 'lucide-react';
 import { LaughDryDatabase } from '../data/mockDatabase';
 import { LaundryService } from '../services/laundryService';
-import { Service, Expense, Branch, Order, OrderStatus, AuditLog, WhatsAppTemplate, Customer, SettingsVersion, User } from '../types';
+import { Service, Expense, Branch, Order, OrderStatus, AuditLog, WhatsAppTemplate, Customer, SettingsVersion, User, SystemSettings } from '../types';
+import { CloudImage } from './CloudImage';
+import { BrandMediaKind, uploadBrandMedia } from '../services/storageService';
+import {
+  addAuthorizedEmail,
+  addAuthorizedUid,
+  AuthorizedAccessEntry,
+  listAuthorizedEmails,
+  listAuthorizedUids,
+  listTenantMembers,
+  revokeAuthorizedEmail,
+  revokeAuthorizedUid,
+  TenantMemberEntry,
+  updateTenantMemberAccess,
+} from '../services/tenantAccessService';
 import {
   BarChart,
   Bar,
@@ -333,11 +354,21 @@ const resizeLogoForThermalPrinter = (dataUrl: string, maxWidth: number = 160): P
 };
 
 interface OwnerDashboardProps {
+  sessionRole?: 'owner' | 'karyawan';
   onLogout?: () => void;
   onSwitchConsole?: (consoleType: any) => void;
 }
 
-export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashboardProps = {}) {
+export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole }: OwnerDashboardProps = {}) {
+  const isStaffEmail = !import.meta.env.DEV && Boolean(auth.currentUser?.email?.toLowerCase().endsWith('@staff.laughdry.app'));
+  const isAuthorizedOwner = sessionRole !== 'karyawan' && !isStaffEmail;
+  const getTenantOwnerUid = () =>
+    (typeof localStorage !== 'undefined' ? localStorage.getItem('laughdry_shared_database_id')?.trim() : '') ||
+    auth.currentUser?.uid ||
+    (typeof localStorage !== 'undefined' ? localStorage.getItem('laughdry_firebase_uid')?.trim() : '') ||
+    '';
+  const [isMigratingAuth, setIsMigratingAuth] = useState(false);
+  const [migrationSummary, setMigrationSummary] = useState<MigrationSummary | null>(null);
   const dragContainerRef = useRef<HTMLDivElement>(null);
   const [selectedBranch, setSelectedBranch] = useState<string>('all');
   const [services, setServices] = useState<Service[]>([]);
@@ -396,6 +427,15 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   const [dashboardMappingError, setDashboardMappingError] = useState<string | null>(null);
   const [dashboardMappingSuccess, setDashboardMappingSuccess] = useState<string | null>(null);
   const [dashboardMappingLoading, setDashboardMappingLoading] = useState<boolean>(false);
+  const [authorizedUids, setAuthorizedUids] = useState<AuthorizedAccessEntry[]>([]);
+  const [authorizedEmails, setAuthorizedEmails] = useState<AuthorizedAccessEntry[]>([]);
+  const [tenantMembers, setTenantMembers] = useState<TenantMemberEntry[]>([]);
+  const [inviteUidInput, setInviteUidInput] = useState<string>('');
+  const [inviteUidLabel, setInviteUidLabel] = useState<string>('');
+  const [inviteEmailInput, setInviteEmailInput] = useState<string>('');
+  const [inviteEmailLabel, setInviteEmailLabel] = useState<string>('');
+  const [isManagingAccess, setIsManagingAccess] = useState<boolean>(false);
+  const [mediaUploadingField, setMediaUploadingField] = useState<string | null>(null);
   const [deleteConfirmCashier, setDeleteConfirmCashier] = useState<any | null>(null);
   const [deleteConfirmExpense, setDeleteConfirmExpense] = useState<Expense | null>(null);
 
@@ -590,28 +630,26 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   React.useEffect(() => {
     setOpexPage(1);
   }, [showOPEXModal, opexFilterStartDate, opexFilterEndDate]);
-  const [users, setUsers] = useState<any[]>([]);
+  const [users, setUsers] = useState<User[]>([]);
   const [attendanceRecords, setAttendanceRecords] = useState<any[]>([]);
   const [attendanceStaffFilter, setAttendanceStaffFilter] = useState<string>('all');
   const [attendanceStatusFilter, setAttendanceStatusFilter] = useState<string>('all');
 
-  // Owner form states
+  // Owner form states (no plaintext password stored)
   const [showEditOwner, setShowEditOwner] = useState(false);
   const [ownerForm, setOwnerForm] = useState({
-    name: 'Andi Owner',
+    name: 'Owner',
     username: 'owner',
-    password: 'owner',
-    email: 'owner@laughdry.co.id'
+    email: ''
   });
 
   useEffect(() => {
     const owner = users.find(u => u.role === 'owner');
     if (owner) {
       setOwnerForm({
-        name: owner.name || 'Andi Owner',
+        name: owner.name || 'Owner',
         username: owner.username || 'owner',
-        password: owner.password || 'owner',
-        email: owner.email || 'owner@laughdry.co.id'
+        email: owner.email || auth.currentUser?.email || ''
       });
     }
   }, [users]);
@@ -693,6 +731,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     actionButtonVariant?: 'danger' | 'warning' | 'primary';
     onSuccess: () => void | Promise<void>;
   }) => {
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Akses ditolak: aksi ini hanya tersedia untuk Owner.');
+      return;
+    }
     setDoubleVerificationState({
       isOpen: true,
       ...params
@@ -777,14 +819,13 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     setStorageStats(LaughDryDatabase.getStorageMetrics());
     setArchivedOrdersList(LaughDryDatabase.getArchivedOrders());
 
-    // Find owner in the database and set form values
+    // Find owner in the database and set form values without any plaintext password
     const owner = dbUsers.find(u => u.role === 'owner');
     if (owner) {
       setOwnerForm({
         name: owner.name,
         username: owner.username,
-        password: owner.password || 'owner',
-        email: owner.email || 'owner@laughdry.co.id'
+        email: owner.email || auth.currentUser?.email || ''
       });
     }
 
@@ -794,6 +835,52 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     setSettings(LaughDryDatabase.getSettings());
     setSettingsHistory(LaughDryDatabase.getSettingsHistory());
     setAttendanceRecords(LaughDryDatabase.getAttendance());
+    loadTenantAccessControls();
+  };
+
+  const loadTenantAccessControls = async () => {
+    const ownerUid = getTenantOwnerUid();
+    if (!ownerUid || isOfflineSentinelUid(ownerUid)) {
+      setAuthorizedUids([]);
+      setAuthorizedEmails([]);
+      setTenantMembers([]);
+      return;
+    }
+    try {
+      const [uids, emails, members] = await Promise.all([
+        listAuthorizedUids(ownerUid).catch(() => []),
+        listAuthorizedEmails(ownerUid).catch(() => []),
+        listTenantMembers(ownerUid).catch(() => []),
+      ]);
+      setAuthorizedUids(uids);
+      setAuthorizedEmails(emails);
+      setTenantMembers(members);
+    } catch (err) {
+      console.warn('Gagal memuat daftar perangkat terotorisasi:', err);
+    }
+  };
+
+  const handleBrandMediaUpload = async (
+    kind: BrandMediaKind,
+    settingField: keyof SystemSettings,
+    file: File
+  ) => {
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Hanya Owner yang dapat mengganti media branding.');
+      return;
+    }
+    setMediaUploadingField(String(settingField));
+    try {
+      const ownerUid = getTenantOwnerUid();
+      const { mediaUri } = await uploadBrandMedia(kind, file, ownerUid || undefined);
+      handleSettingsChange(String(settingField), mediaUri);
+      triggerToast('✅ Gambar terkompresi berhasil disimpan aman di Cloud Firestore!');
+    } catch (err: any) {
+      console.error('Upload media gagal:', err);
+      triggerToast(`❌ ${err?.message || 'Gagal mengunggah gambar.'}`);
+    } finally {
+      setMediaUploadingField(null);
+    }
   };
 
   const triggerToast = (msg: string) => {
@@ -804,6 +891,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   // Service CRUD
   const handleSaveService = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Hanya Owner yang dapat mengubah master layanan.');
+      return;
+    }
     const currentServices = [...services];
     
     const isSatuan = serviceForm.category === 'satuan';
@@ -910,6 +1001,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   };
 
   const executeDeleteService = (id: string) => {
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Hanya Owner yang dapat menonaktifkan layanan.');
+      return;
+    }
     const srv = services.find(s => s.id === id);
     if (!srv) return;
     const updated = services.map(s => s.id === id ? { ...s, isActive: false } : s);
@@ -935,6 +1030,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   };
 
   const executeDeleteExpense = (id: string) => {
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Hanya Owner yang dapat menghapus pengeluaran dari Dasbor Owner.');
+      return;
+    }
     const exp = expenses.find(e => e.id === id);
     if (!exp) return;
     const updated = expenses.filter(e => e.id !== id);
@@ -949,6 +1048,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   // Expense Create & Update
   const handleAddExpenseSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Akses ditolak: hanya Owner yang dapat menyimpan di modul ini.');
+      return;
+    }
     const currentExpenses = [...expenses];
     const amountSanitized = String(expenseForm.amount).replace(/[,.]/g, '');
     const amountVal = parseFloat(amountSanitized);
@@ -995,58 +1098,140 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     triggerToast("Pengeluaran operasional berhasil disimpan!");
   };
 
-  // Cashier CRUD
-  const handleSaveCashier = (e: React.FormEvent) => {
+  // Cashier CRUD (Firebase Auth + Firestore RBAC, zero stored plaintext passwords)
+  const handleSaveCashier = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Akses ditolak: hanya Owner yang dapat mengelola akun kasir.');
+      return;
+    }
+
     const nameVal = (cashierForm.name || '').trim();
-    const usernameVal = (cashierForm.username || '').trim().toLowerCase().replace(/\s/g, '');
+    const usernameVal = (cashierForm.username || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
     const passwordVal = (cashierForm.password || '').trim();
 
-    if (!nameVal || !usernameVal || !passwordVal) {
-      triggerToast("⚠️ Semua kolom nama, username, dan password kasir harus diisi!");
+    if (!nameVal || !usernameVal) {
+      triggerToast("⚠️ Nama lengkap dan username kasir wajib diisi!");
+      return;
+    }
+
+    if (!editingCashierId && passwordVal.length < 6) {
+      triggerToast("⚠️ Password kasir baru minimal 6 karakter (syarat Firebase Auth).");
+      return;
+    }
+
+    if (editingCashierId && passwordVal.length > 0 && passwordVal.length < 6) {
+      triggerToast("⚠️ Password baru kasir minimal 6 karakter.");
       return;
     }
 
     const currentUsers = [...LaughDryDatabase.getUsers()];
+    const tenantOwnerUid = getTenantOwnerUid();
+    const isCloudTenant = Boolean(tenantOwnerUid && !isOfflineSentinelUid(tenantOwnerUid));
 
     if (editingCashierId) {
       const idx = currentUsers.findIndex(u => u.id === editingCashierId);
       if (idx !== -1) {
-        currentUsers[idx] = {
-          ...currentUsers[idx],
+        const existingStaff = currentUsers[idx];
+        const derivedAuthEmail = existingStaff.authEmail || (isCloudTenant ? staffEmailForUsername(usernameVal, tenantOwnerUid) : `${usernameVal}@staff.laughdry.app`);
+        let authUid = existingStaff.authUid;
+        let migratedToAuth = Boolean(existingStaff.migratedToAuth && existingStaff.authUid);
+        let needsPasswordActivation = Boolean(existingStaff.needsPasswordActivation);
+
+        if (isCloudTenant && (!authUid || passwordVal.length >= 6)) {
+          if (passwordVal.length >= 6) {
+            try {
+              const provisioned = await provisionStaffFirebaseAuth(derivedAuthEmail, passwordVal);
+              authUid = provisioned.uid;
+              migratedToAuth = true;
+              needsPasswordActivation = false;
+            } catch (authErr: any) {
+              const code = authErr?.code || '';
+              if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+                triggerToast("⚠️ Akun Auth kasir sudah aktif dengan password berbeda. Password tetap memakai kredensial Auth yang aktif.");
+              } else {
+                triggerToast(`❌ Gagal sinkron Firebase Auth kasir: ${authErr?.message || authErr}`);
+                return;
+              }
+            }
+          }
+        }
+
+        const updatedStaff = sanitizeUserForStorage({
+          ...existingStaff,
           name: nameVal,
           username: usernameVal,
-          password: passwordVal,
           branchId: cashierForm.branchId || 'br-1',
-        };
-        try {
-          LaundryService.saveFirestoreUser(currentUsers[idx]).catch(err => {
+          authUid,
+          authEmail: derivedAuthEmail,
+          migratedToAuth,
+          needsPasswordActivation,
+        });
+        currentUsers[idx] = updatedStaff;
+
+        if (isCloudTenant && authUid) {
+          try {
+            await publishStaffAccessRecords(tenantOwnerUid, updatedStaff, authUid, derivedAuthEmail);
+          } catch (err) {
+            console.warn("Sinkronasi kasir & RBAC ke Firestore deferred:", err);
+          }
+        } else {
+          LaundryService.saveFirestoreUser(updatedStaff).catch(err => {
             console.warn("Sinkronasi kasir ke Firestore deferred:", err);
           });
-        } catch (e) {}
-        LaughDryDatabase.logActivity('usr-1', 'Andi Owner', 'owner', 'USER_UPDATE', `Mengubah akun kasir [${usernameVal}]`);
+        }
+        LaughDryDatabase.logActivity('usr-1', getOwnerName(), 'owner', 'USER_UPDATE', `Mengubah akun kasir [${usernameVal}]`);
       }
     } else {
       if (currentUsers.some(u => (u.username || '').toLowerCase() === usernameVal.toLowerCase())) {
         triggerToast("⚠️ Username kasir sudah digunakan! Silakan gunakan username lain.");
         return;
       }
-      const newCashier: User = {
+
+      const derivedAuthEmail = isCloudTenant
+        ? staffEmailForUsername(usernameVal, tenantOwnerUid)
+        : `${usernameVal}@staff.laughdry.app`;
+
+      let authUid: string | undefined;
+      let migratedToAuth = false;
+      if (isCloudTenant) {
+        try {
+          const provisioned = await provisionStaffFirebaseAuth(derivedAuthEmail, passwordVal);
+          authUid = provisioned.uid;
+          migratedToAuth = true;
+        } catch (authErr: any) {
+          triggerToast(`❌ Gagal membuat akun login Firebase kasir: ${authErr?.message || authErr}`);
+          return;
+        }
+      }
+
+      const newCashier: User = sanitizeUserForStorage({
         id: `usr-${Date.now()}`,
         name: nameVal,
         role: 'karyawan' as const,
-        email: `${usernameVal}@laughdry.co.id`,
+        email: derivedAuthEmail,
         username: usernameVal,
-        password: passwordVal,
         branchId: cashierForm.branchId || 'br-1',
-      };
+        authUid,
+        authEmail: derivedAuthEmail,
+        migratedToAuth,
+        needsPasswordActivation: !isCloudTenant,
+        permissions: ['create_order'],
+      });
+
       currentUsers.push(newCashier);
-      try {
+      if (isCloudTenant && authUid) {
+        try {
+          await publishStaffAccessRecords(tenantOwnerUid, newCashier, authUid, derivedAuthEmail);
+        } catch (err) {
+          console.warn("Sinkronasi RBAC kasir ke Firestore deferred:", err);
+        }
+      } else {
         LaundryService.saveFirestoreUser(newCashier).catch(err => {
           console.warn("Sinkronasi kasir ke Firestore deferred:", err);
         });
-      } catch (e) {}
-      LaughDryDatabase.logActivity('usr-1', 'Andi Owner', 'owner', 'USER_CREATE', `Membuat akun kasir baru [${usernameVal}] untuk cabang ${cashierForm.branchId || 'br-1'}`);
+      }
+      LaughDryDatabase.logActivity('usr-1', getOwnerName(), 'owner', 'USER_CREATE', `Membuat akun kasir baru [${usernameVal}] (Firebase Auth) untuk cabang ${cashierForm.branchId || 'br-1'}`);
     }
 
     LaughDryDatabase.saveUsers(currentUsers);
@@ -1055,24 +1240,25 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     setEditingCashierId(null);
     setCashierForm({ name: '', username: '', password: '', branchId: 'br-1' });
     loadDatabaseState();
-    triggerToast("✅ Akun kasir berhasil disimpan!");
+    triggerToast("✅ Akun kasir & otorisasi Firebase berhasil disimpan tanpa password plaintext!");
   };
 
   const handleUpdateStaffIcon = (staffId: string, newAvatar: string) => {
+    if (!isAuthorizedOwner) return;
     const currentUsers = [...LaughDryDatabase.getUsers()];
     const idx = currentUsers.findIndex(u => u.id === staffId);
     if (idx !== -1) {
-      currentUsers[idx] = {
+      currentUsers[idx] = sanitizeUserForStorage({
         ...currentUsers[idx],
         avatar: newAvatar,
         icon: newAvatar
-      };
+      });
       try {
         LaundryService.saveFirestoreUser(currentUsers[idx]).catch(err => {
           console.warn("Sinkronasi avatar kasir ke Firestore:", err);
         });
       } catch (e) {}
-      LaughDryDatabase.logActivity('usr-1', 'Andi Owner', 'owner', 'USER_UPDATE', `Mengubah ikon profil staff [${currentUsers[idx].name}]`);
+      LaughDryDatabase.logActivity('usr-1', getOwnerName(), 'owner', 'USER_UPDATE', `Mengubah ikon profil staff [${currentUsers[idx].name}]`);
       LaughDryDatabase.saveUsers(currentUsers);
       setUsers(currentUsers);
       if (selectedActiveCashier && selectedActiveCashier.id === staffId) {
@@ -1091,13 +1277,17 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     setCashierForm({
       name: u.name,
       username: u.username,
-      password: u.password || '',
+      password: '',
       branchId: u.branchId || 'br-1',
     });
     setShowAddCashier(true);
   };
 
-  const executeDeleteCashier = (id: string) => {
+  const executeDeleteCashier = async (id: string) => {
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Hanya Owner yang dapat menghapus akun kasir.');
+      return;
+    }
     if (id === 'usr-1') {
       triggerToast("⚠️ Tidak dapat menghapus akun owner!");
       return;
@@ -1107,25 +1297,32 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     const currentUsers = LaughDryDatabase.getUsers().filter(u => u.id !== id);
     LaughDryDatabase.saveUsers(currentUsers);
     setUsers(currentUsers);
+    const tenantOwnerUid = getTenantOwnerUid();
+    if (tenantOwnerUid && !isOfflineSentinelUid(tenantOwnerUid)) {
+      await revokeStaffAccessRecords(tenantOwnerUid, userToDel);
+    }
     try {
       LaundryService.deleteFirestoreUser(id).catch(err => {
         console.warn("Hapus kasir di Firestore deferred:", err);
       });
     } catch (e) {}
-    LaughDryDatabase.logActivity('usr-1', 'Andi Owner', 'owner', 'USER_DELETE', `Menghapus akun kasir [${userToDel.username}]`);
+    LaughDryDatabase.logActivity('usr-1', getOwnerName(), 'owner', 'USER_DELETE', `Menghapus akun & mencabut akses kasir [${userToDel.username}]`);
     setDeleteConfirmCashier(null);
     loadDatabaseState();
-    triggerToast("✅ Akun kasir berhasil dihapus!");
+    triggerToast("✅ Akun kasir & izin aksesnya berhasil dihapus!");
   };
 
   const handleSaveOwner = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Hanya Owner yang dapat mengubah profil Owner.');
+      return;
+    }
     const nameVal = (ownerForm.name || '').trim();
-    const usernameVal = (ownerForm.username || '').trim().toLowerCase().replace(/\s/g, '');
-    const passwordVal = (ownerForm.password || '').trim();
+    const usernameVal = (ownerForm.username || '').trim().toLowerCase().replace(/[^a-z0-9._-]/g, '');
 
-    if (!nameVal || !usernameVal || !passwordVal) {
-      triggerToast("⚠️ Nama lengkap, username, dan password profil owner harus diisi!");
+    if (!nameVal || !usernameVal) {
+      triggerToast("⚠️ Nama lengkap dan username profil owner harus diisi!");
       return;
     }
 
@@ -1133,18 +1330,20 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     const ownerIndex = currentUsers.findIndex(u => u.role === 'owner');
     const existingOwner = ownerIndex !== -1 ? currentUsers[ownerIndex] : null;
 
-    const emailVal = (ownerForm.email || '').trim() || existingOwner?.email || `${usernameVal}@laughdry.co.id`;
+    const emailVal = (ownerForm.email || '').trim() || existingOwner?.email || auth.currentUser?.email || '';
 
-    const updatedOwner: User = {
+    const updatedOwner: User = sanitizeUserForStorage<User>({
       ...(existingOwner || { id: 'usr-1', branchId: 'br-1' }),
       id: existingOwner ? existingOwner.id : 'usr-1',
       name: nameVal,
       username: usernameVal,
-      password: passwordVal,
       email: emailVal,
       role: 'owner',
-      branchId: existingOwner?.branchId || 'br-1'
-    };
+      branchId: existingOwner?.branchId || 'br-1',
+      authUid: auth.currentUser?.uid || existingOwner?.authUid,
+      migratedToAuth: true,
+      needsPasswordActivation: false,
+    });
 
     if (ownerIndex !== -1) {
       currentUsers[ownerIndex] = updatedOwner;
@@ -1155,7 +1354,6 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     LaughDryDatabase.saveUsers(currentUsers);
     setUsers(currentUsers);
     
-    // Also persist to Live Firestore immediately
     try {
       LaundryService.saveFirestoreUser(updatedOwner).catch(err => {
         console.warn("Sinkronasi owner ke Firestore offline/deferred:", err);
@@ -1165,11 +1363,15 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
     }
     
     LaughDryDatabase.logActivity('usr-1', updatedOwner.name, 'owner', 'OWNER_PROFILE_UPDATE', `Mengubah profil owner menjadi [${updatedOwner.name}]`);
-    triggerToast("✅ Profil & Hak Akses Owner berhasil disimpan ke Database Live!");
+    triggerToast("✅ Profil Owner berhasil disimpan ke Database Live (tanpa password lokal)!");
     setShowEditOwner(false);
   };
 
   const handleTogglePermission = (employeeId: string, permission: string) => {
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Hanya Owner yang dapat mengubah hak akses staf.');
+      return;
+    }
     const currentUsers = [...users];
     const idx = currentUsers.findIndex(usr => usr.id === employeeId);
     if (idx !== -1) {
@@ -1181,18 +1383,25 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
       } else {
         updatedPerms = [...prevPerms, permission];
       }
-      const updatedEmployee = { ...employee, permissions: updatedPerms };
+      const updatedEmployee: User = sanitizeUserForStorage<User>({ ...employee, permissions: updatedPerms });
       currentUsers[idx] = updatedEmployee;
       
       LaughDryDatabase.saveUsers(currentUsers);
       setUsers(currentUsers);
       
-      // Push the updated employee document directly into Firebase Firestore
       LaundryService.saveFirestoreUser(updatedEmployee).catch(err => {
         console.error("Gagal update izin karyawan di Firestore:", err);
       });
+
+      const tenantOwnerUid = getTenantOwnerUid();
+      if (tenantOwnerUid && !isOfflineSentinelUid(tenantOwnerUid) && updatedEmployee.authUid) {
+        const staffEmail = updatedEmployee.authEmail || staffEmailForUsername(updatedEmployee.username, tenantOwnerUid);
+        publishStaffAccessRecords(tenantOwnerUid, updatedEmployee, updatedEmployee.authUid, staffEmail).catch(err => {
+          console.error("Gagal sinkronasi permissions ke members/staff_directory:", err);
+        });
+      }
       
-      LaughDryDatabase.logActivity('usr-1', 'Andi Owner', 'owner', 'STAFF_PERMS_UPDATE', `Mengubah hak akses staf [${employee.name}]: ${updatedPerms.join(', ') || 'tidak ada'}`);
+      LaughDryDatabase.logActivity('usr-1', getOwnerName(), 'owner', 'STAFF_PERMS_UPDATE', `Mengubah hak akses staf [${employee.name}]: ${updatedPerms.join(', ') || 'tidak ada'}`);
       triggerToast(`✅ Hak akses ${employee.name} berhasil diperbarui di database!`);
     }
   };
@@ -1223,6 +1432,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
   const handleSaveBranch = (e: React.FormEvent) => {
     e.preventDefault();
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Hanya Owner yang dapat mengubah data cabang.');
+      return;
+    }
     if (!branchForm.name.trim() || !branchForm.address.trim() || !branchForm.phone.trim()) {
       triggerToast("Semua kolom harus diisi!");
       return;
@@ -1312,7 +1525,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   };
 
   const executeDeleteBranch = () => {
-    if (!deleteConfirmBranch) return;
+    if (!isAuthorizedOwner || !deleteConfirmBranch) return;
     const updatedBranches = branches.filter(b => b.id !== deleteConfirmBranch.id);
     LaughDryDatabase.logActivity('usr-1', 'Andi Owner', 'owner', 'BRANCH_DELETE', `Menghapus cabang [${deleteConfirmBranch.name}]`);
     
@@ -1327,6 +1540,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
   const [isResetting, setIsResetting] = useState(false);
 
   const executeResetDatabase = async () => {
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Hanya Owner yang dapat mereset database.');
+      return;
+    }
     try {
       setIsResetting(true);
       await LaughDryDatabase.purgeAllDatabaseData();
@@ -3156,6 +3373,27 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
       window.print();
     }
   };
+
+  if (!isAuthorizedOwner) {
+    return (
+      <div className="max-w-md mx-auto my-10 bg-white p-8 rounded-3xl border border-rose-200 shadow-xl text-center space-y-4 font-sans">
+        <div className="text-3xl">🔒</div>
+        <h3 className="font-black text-slate-900 text-lg">Akses Dasbor Owner Dibatasi</h3>
+        <p className="text-xs text-slate-500 leading-relaxed">
+          Akun kasir tidak memiliki otorisasi untuk membuka Dasbor Owner atau mengubah pengaturan master outlet.
+        </p>
+        {onSwitchConsole && (
+          <button
+            type="button"
+            onClick={() => onSwitchConsole('karyawan')}
+            className="w-full py-2.5 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-xl text-xs cursor-pointer transition"
+          >
+            Kembali ke POS Kasir
+          </button>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div 
@@ -5585,25 +5823,25 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
                   <div className="p-3.5 bg-indigo-950/50 border border-indigo-900/60 rounded-xl space-y-2">
                     <div className="text-[9px] font-extrabold text-indigo-400 uppercase tracking-wider">Metode Sinkronisasi Utama</div>
-                    <div className="text-[11px] text-slate-200 flex items-center justify-between">
+                    <div className="text-[11px] text-slate-200 flex items-center justify-between gap-2">
                       <span>Email Owner Pusat:</span>
-                      <strong className="text-white select-all bg-indigo-900/30 px-2 py-0.5 rounded border border-indigo-900/40">{auth.currentUser?.email || 'Belum terlogin email Cloud'}</strong>
+                      <strong className="text-white select-all bg-indigo-900/30 px-2 py-0.5 rounded border border-indigo-900/40 truncate max-w-[200px]">{auth.currentUser?.email || 'Belum terlogin email Cloud'}</strong>
                     </div>
                     <div className="text-[11px] text-slate-200 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 mt-1 font-mono">
-                      <span>ID Database Cloud:</span>
+                      <span>ID Toko (UID Owner):</span>
                       <div className="flex items-center gap-1.5 self-start sm:self-auto bg-slate-900 px-2 py-0.5 rounded border border-indigo-950 text-[10px] text-indigo-300 break-all select-all">
-                        <span>{auth.currentUser?.uid || 'default'}</span>
+                        <span>{getTenantOwnerUid() || auth.currentUser?.uid || 'default'}</span>
                         <button
                           type="button"
                           onClick={() => {
-                            const val = auth.currentUser?.uid || '';
+                            const val = getTenantOwnerUid() || auth.currentUser?.uid || '';
                             if (val) {
                               navigator.clipboard.writeText(val);
-                              alert("ID Database berhasil disalin!");
+                              triggerToast('📋 ID Toko (UID Owner) berhasil disalin!');
                             }
                           }}
                           className="hover:text-white transition cursor-pointer"
-                          title="Salin ID"
+                          title="Salin ID Toko"
                         >
                           <Copy className="w-3.5 h-3.5" />
                         </button>
@@ -5619,10 +5857,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                     {dbSharedId ? (
                       <div className="space-y-2 text-[11px]">
                         <div className="flex items-center gap-1 text-emerald-400 font-extrabold">
-                          <span>●</span> TERSAMBUNG KE STAFF/OWNER LAIN
+                          <span>●</span> TERSAMBUNG KE TOKO PUSAT
                         </div>
                         <div className="text-slate-350 leading-snug break-all bg-slate-950 p-2 rounded border border-slate-900">
-                          Email Target: <strong className="text-white">{dbOwnerEmail}</strong>
+                          ID / Target Toko: <strong className="text-white">{dbOwnerEmail || dbSharedId}</strong>
                         </div>
                         <button
                           type="button"
@@ -5631,7 +5869,6 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                             localStorage.removeItem('laughdry_shared_database_email');
                             setDbSharedId('');
                             setDbOwnerEmail('');
-                            alert("Koneksi diputus. Harap tunggu, halaman akan dimuat ulang...");
                             window.location.reload();
                           }}
                           className="w-full py-1.5 bg-rose-950/60 hover:bg-rose-900/40 text-rose-400 hover:text-rose-300 transition text-[10.5px] font-extrabold rounded-lg flex items-center justify-center gap-1 border border-rose-900/20 cursor-pointer"
@@ -5642,10 +5879,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                     ) : (
                       <div className="space-y-2 text-[11px]">
                         <div className="flex items-center gap-1 text-indigo-400 font-extrabold">
-                          <span>●</span> BERDIRI SENDIRI (DB DEFAULT)
+                          <span>●</span> BERDIRI SENDIRI (DB PUSAT)
                         </div>
                         <p className="text-[10.5px] text-slate-400 leading-normal">
-                          Perangkat ini bertindak sebagai database pusat. Jika ingin menghubungkan perangkat ini sebagai kasir/layar bantu ke HP owner utama lainnya, silakan masukkan Email owner utama di bawah ini:
+                          Perangkat ini bertindak sebagai database pusat. Untuk menautkan perangkat lain ke toko pusat, masukkan <strong>ID Toko (UID Owner)</strong> yang disalin dari Owner utama (pastikan akun/UID perangkat ini sudah diotorisasi):
                         </p>
 
                         <form
@@ -5654,38 +5891,46 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                             setDashboardMappingError(null);
                             setDashboardMappingSuccess(null);
                             setDashboardMappingLoading(true);
-                            const val = dbOwnerEmail.trim().toLowerCase();
-                            if (!val) {
-                              setDashboardMappingError("Email atau ID wajib diisi!");
+                            const rawVal = dbOwnerEmail.trim();
+                            if (!rawVal) {
+                              setDashboardMappingError("ID Toko (UID Owner) wajib diisi!");
                               setDashboardMappingLoading(false);
                               return;
                             }
 
-                            if (!val.includes('@')) {
-                              localStorage.setItem('laughdry_shared_database_id', val);
-                              localStorage.setItem('laughdry_shared_database_email', "Kustom ID: " + val);
-                              setDbSharedId(val);
-                              setDashboardMappingSuccess("Berhasil disambungkan! Harap muat ulang halaman.");
+                            if (!rawVal.includes('@')) {
+                              localStorage.setItem('laughdry_shared_database_id', rawVal);
+                              localStorage.setItem('laughdry_shared_database_email', "ID Toko: " + rawVal);
+                              setDbSharedId(rawVal);
+                              setDashboardMappingSuccess("Berhasil disambungkan! Memuat ulang...");
                               setDashboardMappingLoading(false);
-                              setTimeout(() => window.location.reload(), 1500);
+                              setTimeout(() => window.location.reload(), 1200);
+                              return;
+                            }
+
+                            const emailVal = rawVal.toLowerCase();
+                            const currentEmail = auth.currentUser?.email?.toLowerCase().trim();
+                            if (!currentEmail || currentEmail !== emailVal) {
+                              setDashboardMappingError("Demi privasi, pencarian email lintas akun dinonaktifkan. Masukkan ID Toko (UID Owner) langsung.");
+                              setDashboardMappingLoading(false);
                               return;
                             }
 
                             try {
-                              const ref = doc(db, 'email_mappings', val);
+                              const ref = doc(db, 'email_mappings', emailVal);
                               const snap = await getDoc(ref);
                               if (snap.exists() && snap.data()?.uid) {
                                 const targetUid = snap.data().uid;
                                 localStorage.setItem('laughdry_shared_database_id', targetUid);
-                                localStorage.setItem('laughdry_shared_database_email', val);
+                                localStorage.setItem('laughdry_shared_database_email', emailVal);
                                 setDbSharedId(targetUid);
-                                setDashboardMappingSuccess(`Sukses terhubung ke database owner: ${val}! Memuat ulang...`);
-                                setTimeout(() => window.location.reload(), 1500);
+                                setDashboardMappingSuccess(`Sukses terhubung ke database owner: ${emailVal}! Memuat ulang...`);
+                                setTimeout(() => window.location.reload(), 1200);
                               } else {
-                                setDashboardMappingError("Email owner pusat belum memiliki database cloud.");
+                                setDashboardMappingError("Mapping email Anda belum ditemukan. Gunakan ID Toko (UID) langsung.");
                               }
                             } catch (err) {
-                              setDashboardMappingError("Gagal memeriksa cloud database. Hubungkan internet.");
+                              setDashboardMappingError("Gagal memeriksa cloud database. Pastikan ID Toko sudah diotorisasi.");
                             } finally {
                               setDashboardMappingLoading(false);
                             }
@@ -5696,7 +5941,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                             type="text"
                             value={dbOwnerEmail}
                             onChange={(e) => setDbOwnerEmail(e.target.value)}
-                            placeholder="Email Owner Pusat (contoh@gmail.com)"
+                            placeholder="Tempel ID Toko (UID Owner)"
                             className="w-full text-xs font-semibold p-2 bg-slate-900 border border-indigo-900/60 rounded-lg outline-none focus:ring-1 focus:ring-indigo-500 text-white placeholder:text-slate-600"
                           />
 
@@ -5717,6 +5962,203 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                             )}
                           </button>
                         </form>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Akses Perangkat & Email Owner Terotorisasi */}
+                  <div className="bg-slate-950/60 border border-indigo-900/50 p-3.5 rounded-xl space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10.5px] font-black uppercase tracking-wider text-sky-300">
+                        🛡️ Akses Perangkat & Email Owner
+                      </span>
+                      <button
+                        type="button"
+                        onClick={loadTenantAccessControls}
+                        className="text-[10px] text-indigo-300 hover:text-white underline cursor-pointer"
+                      >
+                        Refresh
+                      </button>
+                    </div>
+                    <p className="text-[10px] text-slate-400 leading-relaxed">
+                      Undang perangkat/email Owner tambahan tanpa hardcode. Hanya UID atau email terverifikasi yang terdaftar di sini yang bisa mengakses database toko secara penuh.
+                    </p>
+
+                    {/* Tambah UID Perangkat */}
+                    <div className="space-y-1.5">
+                      <label className="text-[9.5px] font-bold uppercase text-slate-400 block">Tambah UID Perangkat Owner</label>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          value={inviteUidInput}
+                          onChange={(e) => setInviteUidInput(e.target.value)}
+                          placeholder="UID Firebase perangkat"
+                          className="flex-1 min-w-0 text-[11px] p-2 bg-slate-900 border border-indigo-900/60 rounded-lg text-white placeholder:text-slate-600 outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={inviteUidLabel}
+                          onChange={(e) => setInviteUidLabel(e.target.value)}
+                          placeholder="Label (mis: Tablet)"
+                          className="w-28 text-[11px] p-2 bg-slate-900 border border-indigo-900/60 rounded-lg text-white placeholder:text-slate-600 outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={isManagingAccess}
+                          onClick={async () => {
+                            const ownerUid = getTenantOwnerUid();
+                            if (!ownerUid || isOfflineSentinelUid(ownerUid)) {
+                              triggerToast('⚠️ Login Cloud Owner diperlukan untuk mengundang perangkat.');
+                              return;
+                            }
+                            setIsManagingAccess(true);
+                            try {
+                              await addAuthorizedUid(ownerUid, inviteUidInput, inviteUidLabel);
+                              setInviteUidInput('');
+                              setInviteUidLabel('');
+                              await loadTenantAccessControls();
+                              triggerToast('✅ UID perangkat berhasil diotorisasi!');
+                            } catch (err: any) {
+                              triggerToast(`❌ ${err?.message || 'Gagal menambah UID.'}`);
+                            } finally {
+                              setIsManagingAccess(false);
+                            }
+                          }}
+                          className="px-3 py-2 bg-sky-500 hover:bg-sky-400 text-slate-950 font-black text-[10px] rounded-lg cursor-pointer shrink-0 disabled:opacity-50"
+                        >
+                          + UID
+                        </button>
+                      </div>
+                      {authorizedUids.length > 0 && (
+                        <div className="space-y-1 pt-1">
+                          {authorizedUids.map((item) => (
+                            <div key={item.id} className="flex items-center justify-between gap-2 bg-slate-900/80 border border-slate-800 px-2.5 py-1.5 rounded-lg text-[10px]">
+                              <div className="min-w-0">
+                                <div className="font-mono text-indigo-200 truncate">{item.id}</div>
+                                {item.label && <div className="text-[9px] text-slate-400 truncate">{item.label}</div>}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const ownerUid = getTenantOwnerUid();
+                                  if (!ownerUid) return;
+                                  await revokeAuthorizedUid(ownerUid, item.id);
+                                  await loadTenantAccessControls();
+                                  triggerToast('🗑️ Akses UID perangkat dicabut.');
+                                }}
+                                className="text-rose-400 hover:text-rose-300 font-bold text-[10px] cursor-pointer shrink-0"
+                              >
+                                Cabut
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Tambah Email Owner Terotorisasi */}
+                    <div className="space-y-1.5 pt-2 border-t border-indigo-900/40">
+                      <label className="text-[9.5px] font-bold uppercase text-slate-400 block">Tambah Email Owner Terotorisasi</label>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="email"
+                          value={inviteEmailInput}
+                          onChange={(e) => setInviteEmailInput(e.target.value)}
+                          placeholder="email-owner@domain.com"
+                          className="flex-1 min-w-0 text-[11px] p-2 bg-slate-900 border border-indigo-900/60 rounded-lg text-white placeholder:text-slate-600 outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={inviteEmailLabel}
+                          onChange={(e) => setInviteEmailLabel(e.target.value)}
+                          placeholder="Label"
+                          className="w-24 text-[11px] p-2 bg-slate-900 border border-indigo-900/60 rounded-lg text-white placeholder:text-slate-600 outline-none"
+                        />
+                        <button
+                          type="button"
+                          disabled={isManagingAccess}
+                          onClick={async () => {
+                            const ownerUid = getTenantOwnerUid();
+                            if (!ownerUid || isOfflineSentinelUid(ownerUid)) {
+                              triggerToast('⚠️ Login Cloud Owner diperlukan untuk menambah email terotorisasi.');
+                              return;
+                            }
+                            setIsManagingAccess(true);
+                            try {
+                              await addAuthorizedEmail(ownerUid, inviteEmailInput, inviteEmailLabel);
+                              setInviteEmailInput('');
+                              setInviteEmailLabel('');
+                              await loadTenantAccessControls();
+                              triggerToast('✅ Email owner terotorisasi berhasil ditambahkan!');
+                            } catch (err: any) {
+                              triggerToast(`❌ ${err?.message || 'Gagal menambah email.'}`);
+                            } finally {
+                              setIsManagingAccess(false);
+                            }
+                          }}
+                          className="px-3 py-2 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black text-[10px] rounded-lg cursor-pointer shrink-0 disabled:opacity-50"
+                        >
+                          + Email
+                        </button>
+                      </div>
+                      {authorizedEmails.length > 0 && (
+                        <div className="space-y-1 pt-1">
+                          {authorizedEmails.map((item) => (
+                            <div key={item.id} className="flex items-center justify-between gap-2 bg-slate-900/80 border border-slate-800 px-2.5 py-1.5 rounded-lg text-[10px]">
+                              <div className="min-w-0">
+                                <div className="text-emerald-200 font-semibold truncate">{item.id}</div>
+                                {item.label && <div className="text-[9px] text-slate-400 truncate">{item.label}</div>}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const ownerUid = getTenantOwnerUid();
+                                  if (!ownerUid) return;
+                                  await revokeAuthorizedEmail(ownerUid, item.id);
+                                  await loadTenantAccessControls();
+                                  triggerToast('🗑️ Akses email dicabut.');
+                                }}
+                                className="text-rose-400 hover:text-rose-300 font-bold text-[10px] cursor-pointer shrink-0"
+                              >
+                                Cabut
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Ringkasan Member Staf Kasir Terdaftar di Firestore /members */}
+                    {tenantMembers.length > 0 && (
+                      <div className="space-y-1.5 pt-2 border-t border-indigo-900/40">
+                        <div className="text-[9.5px] font-bold uppercase text-slate-400">Keanggotaan Staf Kasir (/members)</div>
+                        <div className="space-y-1 max-h-40 overflow-y-auto">
+                          {tenantMembers.map((member) => (
+                            <div key={member.authUid} className="flex items-center justify-between gap-2 bg-slate-900/80 border border-slate-800 px-2.5 py-1.5 rounded-lg text-[10px]">
+                              <div className="min-w-0">
+                                <div className="text-white font-bold truncate">@{member.username}</div>
+                                <div className="text-[9px] text-slate-400 font-mono truncate">{member.authUid}</div>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const ownerUid = getTenantOwnerUid();
+                                  if (!ownerUid) return;
+                                  await updateTenantMemberAccess(ownerUid, member, { active: !member.active });
+                                  await loadTenantAccessControls();
+                                  triggerToast(member.active ? '⛔ Akses member staf dinonaktifkan.' : '✅ Akses member staf diaktifkan.');
+                                }}
+                                className={`px-2 py-1 rounded font-extrabold text-[9.5px] cursor-pointer shrink-0 ${
+                                  member.active
+                                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                                    : 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                                }`}
+                              >
+                                {member.active ? 'Aktif' : 'Nonaktif'}
+                              </button>
+                            </div>
+                          ))}
+                        </div>
                       </div>
                     )}
                   </div>
@@ -5770,23 +6212,15 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                     />
                   </div>
 
-                  <div className="space-y-1">
-                    <label className="text-[10px] font-extrabold text-slate-450 uppercase">Password Baru</label>
-                    <input
-                      type="text"
-                      required
-                      value={ownerForm.password}
-                      onChange={(e) => setOwnerForm({ ...ownerForm, password: e.target.value })}
-                      placeholder="Masukkan password baru"
-                      className="w-full text-xs font-semibold p-2.5 bg-slate-50 border border-slate-200 rounded-xl outline-none focus:ring-2 focus:ring-slate-900 transition font-mono"
-                    />
+                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[10.5px] text-emerald-800 font-semibold leading-snug">
+                    🔒 Keamanan Akun: Password Owner dikelola langsung oleh Firebase Authentication / Google Sign-In dan tidak disimpan di database lokal.
                   </div>
 
                   <button
                     type="submit"
                     className="w-full py-2.5 mt-2 bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-[11px] rounded-xl shadow-md cursor-pointer transition flex items-center justify-center gap-1.5"
                   >
-                    <span>💾 Simpan Kredensial &amp; Sinkronasi Live</span>
+                    <span>💾 Simpan Profil Owner &amp; Sinkronasi Live</span>
                   </button>
                 </form>
               </div>
@@ -6344,7 +6778,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                 <div className="flex items-center gap-3 mt-2">
                   {settings.logoUrl ? (
                     <div className="relative group shrink-0">
-                      <img
+                      <CloudImage
                         src={settings.logoUrl}
                         alt="Logo Utama"
                         className="w-16 h-16 rounded-xl border border-slate-250 object-contain bg-white"
@@ -6366,21 +6800,17 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
                   <label className="flex-1 max-w-xs">
                     <span className="p-2.5 px-4 bg-sky-500 hover:bg-sky-600 hover:shadow text-xs font-extrabold text-white rounded-xl cursor-pointer transition flex items-center justify-center gap-1.5">
-                      📂 Ganti Logo Utama...
+                      {mediaUploadingField === 'logoUrl' ? '⏳ Mengompres & Mengunggah...' : '📂 Ganti Logo Utama...'}
                     </span>
                     <input
                       type="file"
                       accept="image/*"
-                      onChange={(e) => {
+                      disabled={mediaUploadingField === 'logoUrl'}
+                      onChange={async (e) => {
                         const file = e.target.files?.[0];
+                        e.target.value = '';
                         if (file) {
-                          const reader = new FileReader();
-                          reader.onload = (event) => {
-                            if (event.target?.result) {
-                              handleSettingsChange('logoUrl', event.target.result as string);
-                            }
-                          };
-                          reader.readAsDataURL(file);
+                          await handleBrandMediaUpload('logo', 'logoUrl', file);
                         }
                       }}
                       className="hidden"
@@ -6436,7 +6866,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                   <div className="flex items-center gap-3">
                     {settings.qrisStaticQrUrl ? (
                       <div className="relative group shrink-0">
-                        <img 
+                        <CloudImage 
                           src={settings.qrisStaticQrUrl} 
                           alt="QRIS Static QR" 
                           className="w-12 h-12 rounded-lg border border-slate-250 object-contain bg-white"
@@ -6458,21 +6888,17 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
                     <label className="flex-1">
                       <span className="p-2 px-3 bg-sky-500 hover:bg-sky-600 hover:shadow text-[10.5px] font-extrabold text-white rounded-xl cursor-pointer transition flex items-center justify-center gap-1 w-fit">
-                        📂 Unggah Foto QRIS...
+                        {mediaUploadingField === 'qrisStaticQrUrl' ? '⏳ Mengunggah QRIS...' : '📂 Unggah Foto QRIS...'}
                       </span>
                       <input
                         type="file"
                         accept="image/*"
-                        onChange={(e) => {
+                        disabled={mediaUploadingField === 'qrisStaticQrUrl'}
+                        onChange={async (e) => {
                           const file = e.target.files?.[0];
+                          e.target.value = '';
                           if (file) {
-                            const reader = new FileReader();
-                            reader.onload = (event) => {
-                              if (event.target?.result) {
-                                handleSettingsChange('qrisStaticQrUrl', event.target.result as string);
-                              }
-                            };
-                            reader.readAsDataURL(file);
+                            await handleBrandMediaUpload('qris_static', 'qrisStaticQrUrl', file);
                           }
                         }}
                         className="hidden"
@@ -6537,7 +6963,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                         <div className="flex items-center gap-3">
                           {settings.customReceiptHeaderLogoImg ? (
                             <div className="relative group shrink-0">
-                              <img 
+                              <CloudImage 
                                 src={settings.customReceiptHeaderLogoImg} 
                                 alt="Receipt Header Logo" 
                                 className="w-12 h-12 rounded-lg border border-slate-250 object-contain bg-white"
@@ -6559,26 +6985,17 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
                           <label className="flex-1">
                             <span className="p-2 px-3 bg-sky-500 hover:bg-sky-600 hover:shadow text-[10.5px] font-extrabold text-white rounded-xl cursor-pointer transition flex items-center justify-center gap-1">
-                              📂 Pilih Logo...
+                              {mediaUploadingField === 'customReceiptHeaderLogoImg' ? '⏳ Mengunggah...' : '📂 Pilih Logo...'}
                             </span>
                             <input
                               type="file"
                               accept="image/*"
-                              onChange={(e) => {
+                              disabled={mediaUploadingField === 'customReceiptHeaderLogoImg'}
+                              onChange={async (e) => {
                                 const file = e.target.files?.[0];
+                                e.target.value = '';
                                 if (file) {
-                                  const reader = new FileReader();
-                                  reader.onload = async (event) => {
-                                    if (event.target?.result) {
-                                      try {
-                                        const resized = await resizeLogoForThermalPrinter(event.target.result as string);
-                                        handleSettingsChange('customReceiptHeaderLogoImg', resized);
-                                      } catch (err) {
-                                        handleSettingsChange('customReceiptHeaderLogoImg', event.target.result as string);
-                                      }
-                                    }
-                                  };
-                                  reader.readAsDataURL(file);
+                                  await handleBrandMediaUpload('receipt_header', 'customReceiptHeaderLogoImg', file);
                                 }
                               }}
                               className="hidden"
@@ -6987,7 +7404,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                           <div className="flex items-center gap-3">
                             {settings.qrisStaticQrUrl ? (
                               <div className="relative group shrink-0">
-                                <img 
+                                <CloudImage 
                                   src={settings.qrisStaticQrUrl} 
                                   alt="QRIS Static QR" 
                                   className="w-12 h-12 rounded-lg border border-slate-250 object-contain bg-white"
@@ -7009,21 +7426,17 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
 
                             <label className="flex-1">
                               <span className="p-2 px-3 bg-sky-500 hover:bg-sky-600 hover:shadow text-[10.5px] font-extrabold text-white rounded-xl cursor-pointer transition flex items-center justify-center gap-1 w-fit">
-                                📂 Unggah Foto QRIS...
+                                {mediaUploadingField === 'qrisStaticQrUrl' ? '⏳ Mengunggah QRIS...' : '📂 Unggah Foto QRIS...'}
                               </span>
                               <input
                                 type="file"
                                 accept="image/*"
-                                onChange={(e) => {
+                                disabled={mediaUploadingField === 'qrisStaticQrUrl'}
+                                onChange={async (e) => {
                                   const file = e.target.files?.[0];
+                                  e.target.value = '';
                                   if (file) {
-                                    const reader = new FileReader();
-                                    reader.onload = (event) => {
-                                      if (event.target?.result) {
-                                        handleSettingsChange('qrisStaticQrUrl', event.target.result as string);
-                                      }
-                                    };
-                                    reader.readAsDataURL(file);
+                                    await handleBrandMediaUpload('qris_static', 'qrisStaticQrUrl', file);
                                   }
                                 }}
                                 className="hidden"
@@ -7117,7 +7530,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                         {/* Header logo */}
                         {settings.showHeaderLogoInReceipt && settings.customReceiptHeaderLogoImg && (
                           <div className="flex justify-center mb-2 animate-fade-in text-center">
-                            <img 
+                            <CloudImage 
                               src={settings.customReceiptHeaderLogoImg} 
                               alt="Receipt Header Logo" 
                               className="w-14 h-14 object-contain rounded border border-slate-200 p-0.5 bg-white bg-opacity-90"
@@ -7447,11 +7860,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                             
                             <div className="p-1 bg-white border border-slate-350 rounded flex flex-col items-center shadow-xs">
                               {settings.qrisType === 'static' && settings.qrisStaticQrUrl ? (
-                                <img 
+                                <CloudImage 
                                   src={settings.qrisStaticQrUrl} 
                                   alt="QRIS Static QR"
                                   className="w-16 h-16 object-contain"
-                                  referrerPolicy="no-referrer"
                                 />
                               ) : (
                                 <svg viewBox="0 0 100 100" className="w-16 h-16 text-slate-900 bg-white p-0.5">
@@ -7683,11 +8095,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                         {/* Header logo */}
                         {settings.showHeaderLogoInReceipt && settings.customReceiptHeaderLogoImg && (
                           <div className="flex justify-center mb-2 text-center">
-                            <img 
+                            <CloudImage 
                               src={settings.customReceiptHeaderLogoImg} 
                               alt="Receipt Header Logo" 
                               className="w-14 h-14 object-contain rounded border border-slate-200 p-0.5 bg-white bg-opacity-90"
-                              referrerPolicy="no-referrer"
                             />
                           </div>
                         )}
@@ -7958,7 +8369,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                             )}
                             <div className="p-1 bg-white border border-slate-300 rounded flex flex-col items-center">
                               {settings.qrisType === 'static' && settings.qrisStaticQrUrl ? (
-                                <img src={settings.qrisStaticQrUrl} alt="QRIS Static QR" className="w-16 h-16 object-contain" referrerPolicy="no-referrer" />
+                                <CloudImage src={settings.qrisStaticQrUrl} alt="QRIS Static QR" className="w-16 h-16 object-contain" />
                               ) : (
                                 <svg viewBox="0 0 100 100" className="w-16 h-16 text-slate-900 bg-white p-0.5">
                                   <rect x="0" y="0" width="10" height="10" fill="currentColor" />
@@ -8274,15 +8685,40 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
               <p className="text-[11px] text-slate-500">Mendaftarkan kasir baru, menetapkan password, serta alokasi cabang penugasan shift harian.</p>
             </div>
             <div className="flex flex-wrap gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={isMigratingAuth}
+                onClick={async () => {
+                  const tenantUid = getTenantOwnerUid();
+                  if (!tenantUid || isOfflineSentinelUid(tenantUid)) {
+                    triggerToast('⚠️ Hubungkan akun Firebase Owner terlebih dahulu untuk sinkronasi Auth staf.');
+                    return;
+                  }
+                  setIsMigratingAuth(true);
+                  try {
+                    const summary = await migrateLegacyAccountsToFirebaseAuth(tenantUid);
+                    setMigrationSummary(summary);
+                    loadDatabaseState();
+                    triggerToast(`✅ Migrasi Auth selesai: ${summary.migratedCount} akun baru, ${summary.strippedPasswordCount} password lama dihapus.`);
+                  } catch (err: any) {
+                    triggerToast(`❌ Gagal migrasi Auth: ${err?.message || err}`);
+                  } finally {
+                    setIsMigratingAuth(false);
+                  }
+                }}
+                className="flex items-center gap-1 px-2.5 py-1.5 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-700 font-bold rounded-lg text-[10.5px] transition shadow-2xs cursor-pointer disabled:opacity-60"
+                id="btn-migrate-staff-auth"
+              >
+                <Shield className="w-3.5 h-3.5" /> {isMigratingAuth ? 'Menyelaraskan...' : 'Sinkron Auth Staf'}
+              </button>
               {!showEditOwner && (
                 <button
                   onClick={() => {
-                    const owner = users.find(u => u.role === 'owner') || { name: 'Andi Owner', username: 'owner', password: 'owner', email: 'owner@laughdry.co.id' };
+                    const owner = users.find(u => u.role === 'owner') || { name: 'Owner', username: 'owner', email: auth.currentUser?.email || '' };
                     setOwnerForm({
-                      name: owner.name || 'Andi Owner',
+                      name: owner.name || 'Owner',
                       username: owner.username || 'owner',
-                      password: owner.password || 'owner',
-                      email: owner.email || 'owner@laughdry.co.id'
+                      email: owner.email || auth.currentUser?.email || ''
                     });
                     setShowEditOwner(true);
                     setShowAddCashier(false);
@@ -8310,11 +8746,25 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
             </div>
           </div>
 
+          {migrationSummary && (
+            <div className="bg-emerald-50 border border-emerald-200 rounded-xl p-3 text-[11px] text-emerald-900 space-y-1">
+              <div className="font-bold">Status Sinkronasi Firebase Auth Staf:</div>
+              <div>
+                Termigrasi baru: <strong>{migrationSummary.migratedCount}</strong> &middot; Sudah aktif: <strong>{migrationSummary.alreadyMigratedCount}</strong> &middot; Password plaintext dibersihkan: <strong>{migrationSummary.strippedPasswordCount}</strong>
+              </div>
+              {migrationSummary.needsActivationUsernames.length > 0 && (
+                <div className="text-amber-800 font-semibold">
+                  ⚠️ Perlu aktivasi password (min 6 karakter) lewat tombol Edit untuk: {migrationSummary.needsActivationUsernames.join(', ')}
+                </div>
+              )}
+            </div>
+          )}
+
           {showEditOwner && (
             <form onSubmit={handleSaveOwner} className="bg-slate-950 text-slate-100 p-5 rounded-2xl border border-slate-800 shadow-xl space-y-4 text-xs font-sans animate-scaleIn">
               <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
                 <h4 className="font-bold text-sky-400 text-sm flex items-center gap-2">
-                  <span>⚙️ Pengaturan Profil &amp; Kredensial Database Owner</span>
+                  <span>⚙️ Pengaturan Profil Database Owner</span>
                 </h4>
                 <button
                   type="button"
@@ -8326,10 +8776,10 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
               </div>
 
               <p className="text-slate-400 text-[11px] leading-relaxed">
-                Ubah informasi profil owner utama yang terdaftar dalam database pengguna. Perubahan nama akan otomatis menyesuaikan semua label izin/hak akses, riwayat aktivitas, serta otorisasi di seluruh modul kasir laundry.
+                Ubah informasi profil owner utama yang terdaftar dalam database pengguna. Autentikasi Owner menggunakan akun Firebase / Google Sign-In tanpa menyimpan password di database.
               </p>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <div className="space-y-1">
                   <label className="text-slate-300 font-semibold block">Nama Lengkap Owner:</label>
                   <input
@@ -8342,12 +8792,12 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-slate-300 font-semibold block">Username Login:</label>
+                  <label className="text-slate-300 font-semibold block">Username Label:</label>
                   <input
                     type="text"
                     required
                     value={ownerForm.username}
-                    onChange={(e) => setOwnerForm({ ...ownerForm, username: e.target.value.toLowerCase().replace(/\s/g, '') })}
+                    onChange={(e) => setOwnerForm({ ...ownerForm, username: e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, '') })}
                     placeholder="owner"
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-white focus:border-sky-500 focus:outline-none"
                   />
@@ -8361,17 +8811,6 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                     onChange={(e) => setOwnerForm({ ...ownerForm, email: e.target.value })}
                     placeholder="owner@laughdry.co.id"
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg p-2.5 text-white focus:border-sky-500 focus:outline-none"
-                  />
-                </div>
-                <div className="space-y-1">
-                  <label className="text-slate-300 font-semibold block">Password Akun:</label>
-                  <input
-                    type="password"
-                    required
-                    value={ownerForm.password}
-                    onChange={(e) => setOwnerForm({ ...ownerForm, password: e.target.value })}
-                    placeholder="Password Owner"
-                    className="w-full bg-slate-900 border border-slate-800 text-white rounded-lg p-2.5 focus:border-sky-500 focus:outline-none animate-none"
                   />
                 </div>
               </div>
@@ -8416,19 +8855,22 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                     required
                     disabled={!!editingCashierId}
                     value={cashierForm.username}
-                    onChange={(e) => setCashierForm({ ...cashierForm, username: e.target.value.toLowerCase().replace(/\s/g, '') })}
-                    placeholder="rian"
+                    onChange={(e) => setCashierForm({ ...cashierForm, username: e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, '') })}
+                    placeholder="kasir01"
                     className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 focus:border-sky-500 focus:outline-none disabled:opacity-60"
                   />
                 </div>
                 <div className="space-y-1">
-                  <label className="text-slate-500 font-semibold block">Password:</label>
+                  <label className="text-slate-500 font-semibold block">
+                    {editingCashierId ? 'Password Auth (Opsional / Aktivasi):' : 'Password Login (Min 6 Karak):'}
+                  </label>
                   <input
                     type="password"
-                    required
+                    required={!editingCashierId}
+                    minLength={editingCashierId ? undefined : 6}
                     value={cashierForm.password}
                     onChange={(e) => setCashierForm({ ...cashierForm, password: e.target.value })}
-                    placeholder="Min 4 karakter"
+                    placeholder={editingCashierId ? 'Kosongkan jika tetap / Min 6 utk aktivasi' : 'Min 6 karakter'}
                     className="w-full bg-slate-50 border border-slate-200 rounded-lg p-2.5 focus:border-sky-500 focus:outline-none"
                   />
                 </div>
@@ -8482,8 +8924,22 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                         <span className="px-2 py-0.5 bg-sky-50 text-sky-700 border border-sky-200 rounded text-[9px] font-extrabold uppercase">KASIR</span>
                         <strong className="text-slate-800 text-sm">{u.name}</strong>
                       </div>
-                      <div className="text-slate-500 text-xs mt-1">
-                        Username: <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">{u.username}</span> &middot; Password: <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">{u.password || '●●●●●●'}</span>
+                      <div className="text-slate-500 text-xs mt-1 flex flex-wrap items-center gap-1.5">
+                        <span>Username: <span className="font-mono bg-slate-100 px-1.5 py-0.5 rounded text-slate-700">{u.username}</span></span>
+                        <span>&middot;</span>
+                        {u.migratedToAuth ? (
+                          <span className="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-md text-[10px] font-bold">
+                            🔒 Firebase Auth Aktif
+                          </span>
+                        ) : u.needsPasswordActivation ? (
+                          <span className="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 rounded-md text-[10px] font-bold">
+                            ⚠️ Perlu Aktivasi Password (Min. 6 Karakter)
+                          </span>
+                        ) : (
+                          <span className="px-2 py-0.5 bg-slate-100 text-slate-600 border border-slate-200 rounded-md text-[10px] font-bold">
+                            ⏳ Belum Termigrasi Auth
+                          </span>
+                        )}
                       </div>
                       <div className="text-slate-500 text-[11px] space-y-0.5 mt-1">
                         <div>🏢 Bekerja di: <strong className="text-slate-700">{br ? br.name : 'Cabang Utama'}</strong></div>
@@ -9321,7 +9777,7 @@ export default function OwnerDashboard({ onLogout, onSwitchConsole }: OwnerDashb
                                 <td className="p-4 pl-6">
                                   <div className="flex items-center gap-2.5">
                                     {r.photoUrl ? (
-                                      <img src={r.photoUrl} className="w-9 h-9 rounded-full object-cover border border-slate-200 shadow-sm shrink-0" referrerPolicy="no-referrer" />
+                                      <CloudImage src={r.photoUrl} alt={r.userName || 'Selfie'} className="w-9 h-9 rounded-full object-cover border border-slate-200 shadow-sm shrink-0" />
                                     ) : (
                                       <div className="w-9 h-9 rounded-full bg-slate-105 flex items-center justify-center font-bold text-[11px] text-slate-600 border border-slate-200 shrink-0">
                                         {r.userName?.charAt(0) || 'K'}

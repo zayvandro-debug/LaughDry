@@ -10,10 +10,13 @@ export interface User {
   email: string;
   username: string;
   branchId: string;
-  password?: string;
   permissions?: string[];
   avatar?: string;
   icon?: string;
+  authUid?: string;
+  authEmail?: string;
+  migratedToAuth?: boolean;
+  needsPasswordActivation?: boolean;
 }
 
 export interface Branch {
@@ -114,6 +117,7 @@ export interface Order {
   deletedFromStatus?: string;
   restoredAt?: string;
   restoredBy?: string;
+  trackingToken?: string;
 }
 
 export type ExpenseCategory =
@@ -169,6 +173,8 @@ export interface AuditLog {
   action: string;
   details: string;
   timestamp: string;
+  branchId?: string;
+  targetId?: string;
 }
 
 export interface WhatsAppTemplate {
@@ -196,6 +202,7 @@ export interface SystemSettings {
   receiptFontSize?: 'small' | 'medium' | 'large';
   receiptAlignment?: 'left' | 'center';
   customReceiptHeader?: string;
+  customReceiptHeaderName?: string;
   customReceiptFooter?: string;
   customReceiptLogo?: string;
   customReceiptLogoImg?: string;

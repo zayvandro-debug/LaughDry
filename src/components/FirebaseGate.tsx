@@ -11,9 +11,16 @@ import {
   getRedirectResult,
   sendPasswordResetEmail
 } from 'firebase/auth';
-import { Mail, Lock, User as UserIcon, LogIn, UserPlus, Info, Sparkles, CheckCircle, Network, Link2, Unlink, Copy, Check, Shirt, Droplet, Camera, RotateCcw, Upload } from 'lucide-react';
+import { Mail, Lock, User as UserIcon, LogIn, UserPlus, Info, Sparkles, CheckCircle, Network, Link2, Unlink, Copy, Check, Shirt, Droplet, Camera, RotateCcw, Upload, Store } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { auth, db, isFirebaseQuotaExceeded, setFirebaseQuotaExceeded, doc, setDoc, getDoc } from '../lib/firebase';
+import { signInCashierWithUsername } from '../services/staffAuthService';
+import {
+  checkRateLimit,
+  formatLockoutMessage,
+  recordFailedAttempt,
+  resetRateLimit,
+} from '../utils/authRateLimiter';
 import logoImg from '../assets/images/logo_laughdry_1781839107009.jpg';
 
 const isWebView = () => {
@@ -93,6 +100,10 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
     }
   };
 
+  const [gateAccountType, setGateAccountType] = useState<'owner' | 'cashier'>('owner');
+  const [cashierUsername, setCashierUsername] = useState<string>('');
+  const [cashierPassword, setCashierPassword] = useState<string>('');
+  const [cashierOwnerHint, setCashierOwnerHint] = useState<string>(() => localStorage.getItem('laughdry_shared_database_email') || '');
   const [isRegisterMode, setIsRegisterMode] = useState<boolean>(false);
   const [isForgotPasswordMode, setIsForgotPasswordMode] = useState<boolean>(false);
   const [email, setEmail] = useState<string>('');
@@ -162,17 +173,16 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
     };
   }, []);
 
-  // Helper to register mapping from email to user uid
+  // Helper to register mapping from email to user uid (owner's verified email only)
   const registerEmailMapping = async (user: User) => {
     if (isFirebaseQuotaExceeded()) {
       console.warn("Firebase quota exceeded, skipping registerEmailMapping.");
       return;
     }
-    if (user && user.email) {
+    if (user && user.email && user.emailVerified) {
       try {
         const emailClean = user.email.toLowerCase().trim();
-        await setDoc(doc(db, 'email_mappings', emailClean), { uid: user.uid }, { merge: true });
-        console.log("Email mapping registered successfully:", emailClean, "->", user.uid);
+        await setDoc(doc(db, 'email_mappings', emailClean), { uid: user.uid });
       } catch (e: any) {
         console.warn("Failed to register email mapping (non-fatal info):", e);
         const errMsg = (e?.message || '').toLowerCase();
@@ -189,26 +199,35 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
     setMappingSuccess(null);
     setMappingLoading(true);
 
-    const emailInput = targetOwnerEmail.trim().toLowerCase();
-    if (!emailInput) {
-      setMappingError('Silakan masukkan email Owner atau ID Database Cloud!');
+    const rawInput = targetOwnerEmail.trim();
+    if (!rawInput) {
+      setMappingError('Silakan masukkan ID Toko (UID Owner) yang disalin dari Dasbor Owner.');
       setMappingLoading(false);
       return;
     }
 
-    // Checking if it's a raw UID
-    if (!emailInput.includes('@')) {
-      localStorage.setItem('laughdry_shared_database_id', emailInput);
-      localStorage.setItem('laughdry_shared_database_email', 'Kustom ID: ' + emailInput);
-      setActiveSharedDbId(emailInput);
-      setMappingSuccess('Berhasil terhubung menggunakan ID Database langsung!');
+    if (!rawInput.includes('@')) {
+      localStorage.setItem('laughdry_shared_database_id', rawInput);
+      localStorage.setItem('laughdry_shared_database_email', 'ID Toko: ' + rawInput);
+      setActiveSharedDbId(rawInput);
+      setMappingSuccess('ID Toko tersimpan! Silakan login dengan akun Gmail/Email yang sudah diundang Owner.');
+      setMappingLoading(false);
+      return;
+    }
+
+    const emailInput = rawInput.toLowerCase();
+    const currentEmail = auth.currentUser?.email?.toLowerCase().trim();
+    if (!currentEmail || currentEmail !== emailInput) {
+      setMappingError(
+        'Demi keamanan privasi, pencarian lintas akun menggunakan email dinonaktifkan. Salin "ID Toko (UID)" dari Dasbor Owner -> Pengaturan Akses.'
+      );
       setMappingLoading(false);
       return;
     }
 
     try {
       if (isFirebaseQuotaExceeded()) {
-        throw new Error('Firebase quota limit exceeded. Silakan gunakan ID database langsung!');
+        throw new Error('Firebase quota limit exceeded. Silakan gunakan ID Toko (UID) secara langsung!');
       }
       const mappingRef = doc(db, 'email_mappings', emailInput);
       const mappingSnap = await getDoc(mappingRef);
@@ -223,16 +242,16 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
           setMappingError('Akun Owner tersebut belum memiliki database cloud.');
         }
       } else {
-        setMappingError('Tidak ditemukan database cloud terkait email owner tersebut. Pastikan email owner sudah diisi dengan benar dan sudah pernah masuk ke aplikasi sekali.');
+        setMappingError('Tidak ditemukan mapping akun Anda. Gunakan ID Toko (UID) secara langsung.');
       }
     } catch (err: any) {
       console.warn("Mapping fetch error (non-fatal info):", err);
       const errMsg = (err?.message || '').toLowerCase();
       if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
         setFirebaseQuotaExceeded();
-        setMappingError('Koneksi database atau kuota harian cloud server penuh/terlampaui. Silakan gunakan ID database (UID) di atas secara langsung.');
+        setMappingError('Koneksi database atau kuota harian cloud server penuh. Silakan gunakan ID Toko (UID) secara langsung.');
       } else {
-        setMappingError('Gagal memeriksa database cloud. Pastikan Anda terhubung ke internet.');
+        setMappingError('Demi keamanan, silakan masukkan ID Toko (UID Owner) secara langsung.');
       }
     } finally {
       setMappingLoading(false);
@@ -399,19 +418,80 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
     await signOut(auth);
   };
 
+  const handleCashierSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    setAuthErrorCode(null);
+    setSuccessMsg(null);
+
+    const cleanUser = cashierUsername.trim().toLowerCase();
+    const rateScope = `gate_cashier:${cleanUser || 'anon'}`;
+    const rl = checkRateLimit(rateScope);
+    if (!rl.allowed) {
+      setAuthError(formatLockoutMessage(rl.remainingSeconds));
+      return;
+    }
+
+    if (!cleanUser || !cashierPassword) {
+      setAuthError('Username dan password kasir wajib diisi.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const { firebaseUser } = await signInCashierWithUsername({
+        username: cleanUser,
+        password: cashierPassword,
+        ownerEmailOrId: cashierOwnerHint.trim() || undefined,
+      });
+      if (cashierOwnerHint.trim().includes('@')) {
+        localStorage.setItem('laughdry_shared_database_email', cashierOwnerHint.trim().toLowerCase());
+      }
+      resetRateLimit(rateScope);
+      setSuccessMsg('Login kasir terverifikasi! Membuka POS Kasir...');
+      setTimeout(() => {
+        onSignedIn(firebaseUser);
+      }, 600);
+    } catch (err: any) {
+      const status = recordFailedAttempt(rateScope);
+      setLoading(false);
+      if (!status.allowed) {
+        setAuthError(formatLockoutMessage(status.remainingSeconds));
+        return;
+      }
+      const code = err?.code || '';
+      if (code === 'auth/wrong-password' || code === 'auth/user-not-found' || code === 'auth/invalid-credential') {
+        setAuthError('Username atau password kasir tidak sesuai (atau akun kasir belum diaktifkan oleh Owner).');
+      } else {
+        setAuthError(err?.message || 'Gagal masuk sebagai kasir.');
+      }
+      setAuthErrorCode(code || null);
+    }
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
     setAuthError(null);
     setAuthErrorCode(null);
     setSuccessMsg(null);
 
     const cleanEmail = email.trim();
+    const rateScope = `gate_owner:${cleanEmail.toLowerCase() || 'anon'}`;
+
+    if (!isRegisterMode) {
+      const rl = checkRateLimit(rateScope);
+      if (!rl.allowed) {
+        setAuthError(formatLockoutMessage(rl.remainingSeconds));
+        return;
+      }
+    }
+
     if (!cleanEmail || !password) {
       setAuthError('Email dan password wajib diisi!');
-      setLoading(false);
       return;
     }
+
+    setLoading(true);
 
     try {
       if (isRegisterMode) {
@@ -423,44 +503,54 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
         const userCredential = await createUserWithEmailAndPassword(auth, cleanEmail, password);
         localStorage.setItem('laughdry_firebase_uid', userCredential.user.uid);
         localStorage.setItem('laughdry_owner_name_registered', name.trim());
-        
-        // Send email verification
+
         try {
           await sendEmailVerification(userCredential.user);
         } catch (evErr) {
           console.warn("Failed to send verification email (non-fatal info):", evErr);
         }
-        
+
         setUnverifiedUser(userCredential.user);
         setSuccessMsg('Pendaftaran berhasil! Kami telah mengirimkan email konfirmasi. Silakan periksa kotak masuk Anda untuk melakukan konfirmasi pendaftaran.');
         setLoading(false);
       } else {
         const userCredential = await signInWithEmailAndPassword(auth, cleanEmail, password);
-        
-        // Check if email has been verified
+
         if (!userCredential.user.emailVerified) {
           setUnverifiedUser(userCredential.user);
           setAuthError('Email Anda belum dikonfirmasi! Silakan buka email Anda untuk melakukan verifikasi konfirmasi pendaftaran.');
           setLoading(false);
           return;
         }
-        
+
+        resetRateLimit(rateScope);
         localStorage.removeItem('laughdry_firebase_disabled');
         localStorage.setItem('laughdry_firebase_uid', userCredential.user.uid);
         sessionStorage.removeItem('laughdry_active_role');
         await registerEmailMapping(userCredential.user);
-        setSuccessMsg('Autentikasi berhasil! Mengarahkan ke opsi pengguna (Owner / Kasir)...');
+        setSuccessMsg('Autentikasi berhasil! Membuka gerbang LaughDry...');
         setTimeout(() => {
           onSignedIn(userCredential.user);
-        }, 1000);
+        }, 800);
       }
     } catch (err: any) {
       console.warn("Firebase auth error (non-fatal info):", err);
+      if (!isRegisterMode) {
+        const status = recordFailedAttempt(rateScope);
+        if (!status.allowed) {
+          setAuthError(formatLockoutMessage(status.remainingSeconds));
+          setAuthErrorCode(err.code || null);
+          setLoading(false);
+          return;
+        }
+      }
       let localizedError = 'Gagal melakukan otentikasi. Silakan periksa kembali.';
       if (err.code === 'auth/email-already-in-use') {
         localizedError = 'Alamat email ini sudah terdaftar. Silakan masuk.';
       } else if (err.code === 'auth/operation-not-allowed') {
         localizedError = 'Metode login Email/Password secara default dinonaktifkan di Firebase Console Anda. Silakan ikuti petunjuk panduan di bawah untuk mengaktifkannya atau login menggunakan akun Gmail.';
+      } else if (err.code === 'auth/too-many-requests') {
+        localizedError = 'Terlalu banyak percobaan login di server Firebase. Tunggu beberapa saat sebelum mencoba lagi.';
       } else {
         if (err.code === 'auth/wrong-password' || err.code === 'auth/user-not-found' || err.code === 'auth/invalid-credential') {
           localizedError = 'Email atau password salah. Pastikan kredensial diisi dengan benar.';
@@ -670,47 +760,88 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
           /* Normal Auth Screen */
           <div className="space-y-4">
             
-            {/* Google Integration Button */}
-            <button
-              type="button"
-              onClick={handleGoogleSignIn}
-              disabled={loading}
-              className="w-full py-2.5 bg-white hover:bg-slate-50 text-slate-850 font-black text-xs rounded-xl border border-slate-200 transition flex items-center justify-center gap-2 cursor-pointer shadow-sm active:scale-95"
-              id="google-signin-btn"
-            >
-              <img 
-                src="https://www.gstatic.com/images/branding/product/1x/gsa_64dp.png" 
-                alt="Google G" 
-                className="w-4 h-4 object-contain"
-              />
-              <span>MASUK DENGAN AKUN GMAIL</span>
-            </button>
+            {/* Segmented Login Switcher: Owner Cloud vs Kasir Shift */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 bg-slate-950/90 border border-slate-800 rounded-xl">
+              <button
+                type="button"
+                onClick={() => {
+                  setGateAccountType('owner');
+                  setAuthError(null);
+                  setSuccessMsg(null);
+                }}
+                className={`py-2 px-3 rounded-lg text-[11px] font-black transition cursor-pointer ${
+                  gateAccountType === 'owner'
+                    ? 'bg-sky-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Akun Owner
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setGateAccountType('cashier');
+                  setIsRegisterMode(false);
+                  setIsForgotPasswordMode(false);
+                  setAuthError(null);
+                  setSuccessMsg(null);
+                }}
+                className={`py-2 px-3 rounded-lg text-[11px] font-black transition cursor-pointer ${
+                  gateAccountType === 'cashier'
+                    ? 'bg-sky-600 text-white shadow-sm'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Login Kasir (Username)
+              </button>
+            </div>
 
-            {/* Offline Bypass Option with beautiful styling */}
-            <button
-              type="button"
-              onClick={() => {
-                localStorage.setItem('laughdry_firebase_disabled', 'true');
-                localStorage.setItem('laughdry_firebase_uid', 'offline_local_owner');
-                localStorage.setItem('laughdry_owner_logged_in', 'true');
-                setSuccessMsg('Masuk menggunakan Mode Lokal (Aman, Cepat & Bebas Hambatan Cloud)...');
-                setTimeout(() => {
-                  onSignedIn({
-                    uid: 'offline_local_owner',
-                    email: 'local@laughdry.app',
-                    emailVerified: true,
-                    displayName: 'Local Owner'
-                  } as any);
-                  window.location.reload();
-                }, 1000);
-              }}
-              disabled={loading}
-              className="w-full py-2.5 bg-slate-850 hover:bg-slate-800 text-amber-400 font-extrabold text-xs rounded-xl border border-amber-500/20 hover:border-amber-500/40 transition flex items-center justify-center gap-2 cursor-pointer shadow-md active:scale-95"
-              id="offline-bypass-btn"
-            >
-              <span className="text-sm">⚡</span>
-              <span>MASUK OFFLINE (Bypass Firebase: Mode Lokal)</span>
-            </button>
+            {gateAccountType === 'owner' && (
+              <>
+                {/* Google Integration Button */}
+                <button
+                  type="button"
+                  onClick={handleGoogleSignIn}
+                  disabled={loading}
+                  className="w-full py-2.5 bg-white hover:bg-slate-50 text-slate-850 font-black text-xs rounded-xl border border-slate-200 transition flex items-center justify-center gap-2 cursor-pointer shadow-sm active:scale-95"
+                  id="google-signin-btn"
+                >
+                  <img
+                    src="https://www.gstatic.com/images/branding/product/1x/gsa_64dp.png"
+                    alt="Google G"
+                    className="w-4 h-4 object-contain"
+                  />
+                  <span>MASUK DENGAN AKUN GMAIL</span>
+                </button>
+
+                {/* Offline Bypass Option strictly gated to local DEV builds */}
+                {import.meta.env.DEV && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      localStorage.setItem('laughdry_firebase_disabled', 'true');
+                      localStorage.setItem('laughdry_firebase_uid', 'offline_local_owner');
+                      setSuccessMsg('Masuk menggunakan Mode DEV Lokal...');
+                      setTimeout(() => {
+                        onSignedIn({
+                          uid: 'offline_local_owner',
+                          email: 'local@laughdry.app',
+                          emailVerified: true,
+                          displayName: 'Local Owner (DEV)'
+                        } as any);
+                        window.location.reload();
+                      }, 600);
+                    }}
+                    disabled={loading}
+                    className="w-full py-2.5 bg-slate-850 hover:bg-slate-800 text-amber-400 font-extrabold text-xs rounded-xl border border-amber-500/20 hover:border-amber-500/40 transition flex items-center justify-center gap-2 cursor-pointer shadow-md active:scale-95"
+                    id="offline-bypass-btn"
+                  >
+                    <span className="text-sm">⚡</span>
+                    <span>MODE DEV LOKAL (Hanya Development)</span>
+                  </button>
+                )}
+              </>
+            )}
 
             {/* Shared Database / Multi-Device link settings */}
             <div className="p-3 bg-slate-950/60 border border-slate-800/80 rounded-2xl space-y-2.5 font-sans" id="shared-db-panel">
@@ -728,7 +859,7 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
               {(showSharedConfig || activeSharedDbId) && (
                 <div className="pt-2 border-t border-slate-900 space-y-2.5">
                   <p className="text-[10px] text-slate-400 leading-relaxed font-semibold">
-                    Silakan hubungkan perangkat ini ke database utama dengan memasukkan email owner di bawah:
+                    Silakan hubungkan perangkat ini ke database utama dengan memasukkan ID Toko (UID Owner) di bawah:
                   </p>
 
                   {activeSharedDbId ? (
@@ -737,7 +868,7 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
                         <Check className="w-3.5 h-3.5 text-emerald-400" /> STATUS: TERSYNC KE OWNER
                       </div>
                       <div className="text-[10px] text-slate-300 leading-snug break-all font-semibold">
-                        Email Owner: <strong className="text-white">{localStorage.getItem('laughdry_shared_database_email')}</strong>
+                        Target Toko: <strong className="text-white">{localStorage.getItem('laughdry_shared_database_email') || activeSharedDbId}</strong>
                       </div>
                       <button
                         type="button"
@@ -750,12 +881,12 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
                   ) : (
                     <form onSubmit={handleConnectSharedDatabase} className="space-y-2">
                       <div className="space-y-1">
-                        <label className="text-[9px] font-extrabold uppercase text-slate-450 tracking-wider">Email Utama Owner</label>
+                        <label className="text-[9px] font-extrabold uppercase text-slate-450 tracking-wider">ID Toko (UID Owner)</label>
                         <input
                           type="text"
                           value={targetOwnerEmail}
                           onChange={(e) => setTargetOwnerEmail(e.target.value)}
-                          placeholder="Contoh: zayvandro@gmail.com"
+                          placeholder="Tempel ID Toko (UID Owner) dari Dasbor Owner"
                           className="w-full p-2.5 bg-slate-950 border border-slate-800 focus:border-sky-500 focus:ring-1 focus:ring-sky-500/30 text-white rounded-lg text-xs font-semibold outline-none transition-all placeholder:text-slate-650"
                         />
                       </div>
@@ -792,11 +923,99 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
 
             <div className="flex items-center my-4 justify-between" id="auth-divider">
               <span className="h-px bg-slate-800 flex-1"></span>
-              <span className="text-[10px] text-slate-500 uppercase tracking-wider px-3 font-semibold">Atau login mandiri</span>
+              <span className="text-[10px] text-slate-500 uppercase tracking-wider px-3 font-semibold">
+                {gateAccountType === 'cashier' ? 'Autentikasi Staf Kasir' : 'Atau login mandiri'}
+              </span>
               <span className="h-px bg-slate-800 flex-1"></span>
             </div>
 
-            {isForgotPasswordMode ? (
+            {gateAccountType === 'cashier' ? (
+              <form onSubmit={handleCashierSubmit} className="space-y-4" id="gate-cashier-form">
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider flex items-center gap-1" htmlFor="gate-cashier-username">
+                    <UserIcon className="w-3 h-3 text-slate-500" /> Username Kasir
+                  </label>
+                  <input
+                    type="text"
+                    id="gate-cashier-username"
+                    placeholder="Contoh: kasir1"
+                    value={cashierUsername}
+                    onChange={(e) => setCashierUsername(e.target.value.toLowerCase().replace(/\s/g, ''))}
+                    className="w-full p-3 bg-slate-950 border border-slate-800 focus:border-sky-550 focus:ring-1 focus:ring-sky-500/30 text-white rounded-xl text-xs font-semibold outline-none transition-all placeholder:text-slate-600"
+                    required
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider flex items-center gap-1" htmlFor="gate-cashier-password">
+                    <Lock className="w-3 h-3 text-slate-500" /> Kata Sandi Kasir
+                  </label>
+                  <input
+                    type="password"
+                    id="gate-cashier-password"
+                    placeholder="••••••••"
+                    value={cashierPassword}
+                    onChange={(e) => setCashierPassword(e.target.value)}
+                    className="w-full p-3 bg-slate-950 border border-slate-800 focus:border-sky-550 focus:ring-1 focus:ring-sky-500/30 text-white rounded-xl text-xs font-semibold outline-none transition-all placeholder:text-slate-600"
+                    required
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-[10px] font-extrabold uppercase text-slate-400 tracking-wider flex items-center gap-1" htmlFor="gate-cashier-owner">
+                    <Store className="w-3 h-3 text-slate-500" /> ID Toko (UID Owner) {!activeSharedDbId ? '(Wajib di perangkat baru)' : '(Opsional)'}
+                  </label>
+                  <input
+                    type="text"
+                    id="gate-cashier-owner"
+                    placeholder="Tempel UID Toko dari Dasbor Owner"
+                    value={cashierOwnerHint}
+                    onChange={(e) => setCashierOwnerHint(e.target.value)}
+                    className="w-full p-3 bg-slate-950 border border-slate-800 focus:border-sky-550 focus:ring-1 focus:ring-sky-500/30 text-white rounded-xl text-xs font-semibold outline-none transition-all placeholder:text-slate-600"
+                  />
+                </div>
+
+                <AnimatePresence mode="wait">
+                  {authError && (
+                    <motion.div
+                      initial={{ opacity: 0, y: 5 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -5 }}
+                      className="p-3 bg-red-950/40 border border-red-900/60 rounded-xl text-xs text-red-400 leading-relaxed font-medium flex items-start gap-2"
+                    >
+                      <span className="text-sm mt-0.5">⚠️</span>
+                      <span>{authError}</span>
+                    </motion.div>
+                  )}
+                  {successMsg && (
+                    <motion.div
+                      initial={{ opacity: 0, y: 5 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -5 }}
+                      className="p-3 bg-emerald-950/40 border border-emerald-900/60 rounded-xl text-xs text-emerald-400 leading-relaxed font-semibold flex items-center gap-2"
+                    >
+                      <CheckCircle className="w-4 h-4 text-emerald-400" />
+                      <span>{successMsg}</span>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className={`w-full py-3 h-11 flex items-center justify-center gap-2 bg-sky-600 hover:bg-sky-500 text-white rounded-xl text-xs font-black tracking-wide transition-all shadow-lg shadow-sky-500/15 select-none active:scale-95 cursor-pointer ${loading ? 'opacity-80 cursor-not-allowed' : ''}`}
+                  id="gate-cashier-submit-btn"
+                >
+                  {loading ? (
+                    <span className="w-4 h-4 border-2 border-white/20 border-t-white rounded-full animate-spin"></span>
+                  ) : (
+                    <>
+                      <LogIn className="w-4 h-4" /> MASUK SEBAGAI KASIR
+                    </>
+                  )}
+                </button>
+              </form>
+            ) : isForgotPasswordMode ? (
               /* Forgot password portal form */
               <form onSubmit={handleResetPassword} className="space-y-4" id="gate-forgot-form">
                 <div className="space-y-1.5">
@@ -998,13 +1217,15 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
                             </div>
                             <div className="space-y-2 pt-0.5">
                               <div className="flex items-start gap-1.5">
-                                <span className="text-amber-400 font-extrabold">Jalan A - Rekomendasi:</span>
-                                <span><strong>Buka di Tab Baru</strong>. Tekan tombol ikon panah/popout di kanan atas layar pratinjau web Anda untuk membukanya secara independen. Login Google akan langsung berjalan 100% lancar tanpa hambatan sandbox!</span>
+                                <span className="text-amber-400 font-extrabold">Solusi Rekomendasi:</span>
+                                <span><strong>Buka di Tab Baru</strong> atau gunakan form <strong>Email &amp; Password</strong> di atas agar autentikasi berjalan 100% lancar tanpa hambatan sandbox.</span>
                               </div>
-                              <div className="flex items-start gap-1.5 pt-1">
-                                <span className="text-amber-400 font-extrabold">Jalan B - Paling Cepat:</span>
-                                <span>Gunakan tombol **MASUK OFFLINE (Bypass Firebase)** di atas untuk masuk langsung dengan data lokal aman.</span>
-                              </div>
+                              {import.meta.env.DEV && (
+                                <div className="flex items-start gap-1.5 pt-1">
+                                  <span className="text-amber-400 font-extrabold">Mode DEV:</span>
+                                  <span>Tombol MODE DEV LOKAL tersedia khusus di build development.</span>
+                                </div>
+                              )}
                             </div>
                           </div>
                         </motion.div>

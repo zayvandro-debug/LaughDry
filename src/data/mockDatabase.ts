@@ -21,11 +21,23 @@ import {
 } from '../types';
 import { LaundryService } from '../services/laundryService';
 import { db, auth, setFirebaseQuotaExceeded, collection, doc, onSnapshot, waitForAuthReady } from '../lib/firebase';
-import logoImg from '../assets/images/logo_laughdry_1781839107009.jpg';
+import { sanitizeUserListForStorage } from '../utils/rbac';
+import {
+  isBase64DataUrl,
+  migrateInlineSettingsMedia,
+  sanitizeSettingsForFirestore,
+} from '../services/storageService';
+import {
+  buildTokenTrackingUrl,
+  deleteTrackingSnapshot,
+  generateTrackingToken,
+  isValidTrackingToken,
+  publishTrackingSnapshot,
+} from '../services/trackingService';
 
 // Let's seed with rich initial data that demonstrates the platform's features instantly.
 const INITIAL_USERS: User[] = [
-  { id: 'usr-1', name: 'Andi Owner', role: 'owner', email: 'owner@laughdry.co.id', username: 'owner', branchId: 'br-1', password: 'owner' }
+  { id: 'usr-1', name: 'Owner', role: 'owner', email: '', username: 'owner', branchId: 'br-1' }
 ];
 
 const INITIAL_BRANCHES: Branch[] = [
@@ -109,7 +121,7 @@ Promo berlaku hingga akhir bulan ini.`
 const INITIAL_ATTENDANCE: AttendanceRecord[] = [];
 
 const INITIAL_SETTINGS: SystemSettings = {
-  logoUrl: logoImg,
+  logoUrl: '',
   pointsMultiplier: 10000, // 1 point per 10,000 IDR
   pointsValue: 100, // 1 point = 100 IDR discount
   bluetoothPrinterAddress: 'CC:3F:1D:9B:D2:4E (Thermal POS-58)',
@@ -128,7 +140,7 @@ const INITIAL_SETTINGS: SystemSettings = {
   receiptFontSize: 'medium',
   receiptAlignment: 'center',
   customReceiptHeader: 'LAUGHDRY EXPRESS\nLAUNDRY KILOAN & SATUAN BINTARO',
-  customReceiptHeaderLogoImg: logoImg,
+  customReceiptHeaderLogoImg: '',
   customReceiptFooter: 'TERIMA KASIH ATAS KUNJUNGAN ANDA!\nSIMPAN STRUK INI SEBAGAI PENJAMIN',
   receiptElements: [
     { id: 'outlet_name', label: 'Nama Outlet / Cabang', fontSize: 13, alignment: 'center', isBold: true, isVisible: true, showPrefix: true, isItalic: false, isVisibleInti: true, spacing: 4 },
@@ -197,29 +209,67 @@ export class LaughDryDatabase {
     return false;
   }
 
+  private static getEffectiveTenantOwnerUid(): string {
+    if (typeof localStorage === 'undefined') return '';
+    const sharedDbId = localStorage.getItem('laughdry_shared_database_id')?.trim() || '';
+    return sharedDbId || auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid') || '';
+  }
+
+  private static syncOrderTrackingSnapshot(order: Order): void {
+    const ownerUid = this.getEffectiveTenantOwnerUid();
+    if (!ownerUid || ownerUid.startsWith('offline_')) return;
+
+    const settings = this.getSettings();
+    const branch = this.getBranches().find((b) => b.id === order.branchId);
+    const outletName =
+      settings.customReceiptHeaderName ||
+      (settings.customReceiptHeader ? settings.customReceiptHeader.split('\n')[0] : 'LaughDry');
+    const logoCandidate =
+      !isBase64DataUrl(settings.customReceiptHeaderLogoImg) && settings.customReceiptHeaderLogoImg
+        ? settings.customReceiptHeaderLogoImg
+        : !isBase64DataUrl(settings.logoUrl)
+        ? settings.logoUrl
+        : '';
+
+    publishTrackingSnapshot(ownerUid, order, {
+      outletName,
+      branchName: branch?.name || 'Cabang Utama',
+      branchAddress: branch?.address || '',
+      outletPhone: settings.branchPhone || branch?.phone || '',
+      logoUrl: logoCandidate,
+    }).catch((err) => {
+      console.warn(`[saveOrders] Gagal publish tracking snapshot untuk ${order.invoiceNumber}:`, err);
+    });
+  }
+
   /**
-   * [FIX] Buat tracking URL yang menyertakan ?owner=UID agar pelanggan yang membuka link
-   * dapat membaca database owner yang benar dari Firestore tanpa perlu login.
-   * Format: https://domain.vercel.app?owner=UID&phone=08xxx&invoice=INV-001
+   * Buat tracking URL aman berbasis token kriptografis (?t=TOKEN) tanpa membocorkan
+   * nomor HP pelanggan maupun UID Owner di parameter URL.
    */
-  public static getTrackingUrl(phone: string, invoiceNumber?: string): string {
+  public static getTrackingUrl(phoneOrOrder?: string | Order, invoiceNumber?: string): string {
     const settings = this.getSettings();
     const baseUrl = settings.vercelTrackingUrl?.trim() || '';
     if (!baseUrl) return '';
 
-    // Ambil owner UID dari shared database ID (jika terhubung), Firebase Auth, atau localStorage
-    const sharedDbId = localStorage.getItem('laughdry_shared_database_id')?.trim() || '';
-    const ownerUid = sharedDbId || auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid') || '';
-
-    try {
-      const url = new URL(baseUrl);
-      if (ownerUid) url.searchParams.set('owner', ownerUid);
-      if (phone) url.searchParams.set('phone', phone);
-      if (invoiceNumber) url.searchParams.set('invoice', invoiceNumber);
-      return url.toString();
-    } catch (e) {
-      return baseUrl;
+    let matchedOrder: Order | undefined;
+    if (phoneOrOrder && typeof phoneOrOrder === 'object') {
+      matchedOrder = phoneOrOrder;
+    } else {
+      const orders = this.getOrders();
+      if (invoiceNumber) {
+        matchedOrder = orders.find((o) => o.invoiceNumber === invoiceNumber);
+      }
+      if (!matchedOrder && typeof phoneOrOrder === 'string' && phoneOrOrder.trim()) {
+        const clean = phoneOrOrder.replace(/\D/g, '');
+        matchedOrder = orders.find((o) => o.customerPhone && o.customerPhone.replace(/\D/g, '') === clean);
+      }
     }
+
+    if (matchedOrder && isValidTrackingToken(matchedOrder.trackingToken)) {
+      return buildTokenTrackingUrl(matchedOrder.trackingToken!, baseUrl);
+    }
+
+    return baseUrl;
   }
 
   // Validation layer to verify database integrity during Firebase raw synchronization
@@ -272,210 +322,51 @@ export class LaughDryDatabase {
       console.log('Firebase quota is currently exceeded, skipping syncFromFirestore.');
       return;
     }
-    if (localStorage.getItem('laughdry_firebase_disabled') === 'true') {
-      console.log('Firebase is disabled, skipping syncFromFirestore.');
+    if (import.meta.env.DEV && localStorage.getItem('laughdry_firebase_disabled') === 'true') {
+      console.log('Firebase is disabled (DEV), skipping syncFromFirestore.');
       return;
     }
-    // [FIX] Cek uid dari auth ATAU dari ?owner= di URL (mode tracking pelanggan tanpa login)
     const isClient = typeof window !== 'undefined';
     const queryParams = isClient ? new URLSearchParams(window.location.search) : null;
-    const ownerParamUid = queryParams?.get('owner')?.trim() || null;
+    const TRACKING_HOSTNAME = 'laughdry-steel.vercel.app';
+    const currentHostname = isClient ? window.location.hostname : '';
 
-    const uid = auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid') || ownerParamUid;
-    if (!uid) {
+    // Portal pelanggan publik (?t=TOKEN atau domain tracking) HANYA menggunakan /tracking/{token},
+    // tidak pernah menyinkronkan koleksi privat orders/customers dari users_db.
+    const isCustomerOnlyMode = isClient && (
+      currentHostname === TRACKING_HOSTNAME ||
+      Boolean(queryParams?.get('t'))
+    );
+
+    if (isCustomerOnlyMode && !auth.currentUser) {
+      return;
+    }
+
+    const uid = auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid');
+    if (!uid || uid.startsWith('offline_')) {
       console.log('No authenticated user, skipping syncFromFirestore.');
       return;
     }
-    // Simpan uid ke localStorage agar fungsi-fungsi lain yang masih menggunakannya tetap berjalan
     if (auth.currentUser?.uid) {
       localStorage.setItem('laughdry_firebase_uid', auth.currentUser.uid);
-    } else if (ownerParamUid) {
-      // Mode pelanggan: simpan owner UID dari URL agar LaundryService membaca database yang benar
-      localStorage.setItem('laughdry_firebase_uid', ownerParamUid);
     }
 
-    // Check if we are in customer-only / guest tracking mode
-    // [FIX] Gunakan domain spesifik 'laughdry-steel.vercel.app' bukan generic 'vercel.app'
-    // agar app admin/karyawan di subdomain Vercel lain tidak salah terdeteksi sebagai customer portal
-    const TRACKING_HOSTNAME = 'laughdry-steel.vercel.app';
-    const currentHostname = isClient ? window.location.hostname : '';
-    // [FIX] isCustomerOnlyMode hanya true jika ada sinyal eksplisit dari URL
-    // (owner param + phone/invoice, atau hostname tracking). Jangan gunakan !auth.currentUser
-    // karena Firebase Auth belum restore session saat fungsi ini pertama kali dipanggil.
-    const isCustomerOnlyMode = isClient && (
-      currentHostname === TRACKING_HOSTNAME ||
-      (ownerParamUid !== null && (queryParams?.has('phone') || queryParams?.has('invoice'))) ||
-      (ownerParamUid !== null && !auth.currentUser)
-    );
+    const sharedDbId = localStorage.getItem('laughdry_shared_database_id')?.trim() || '';
+    const tenantOwnerUid = sharedDbId || uid;
+    const activeRole = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('laughdry_active_role') : null;
+    const isLikelyOwner = activeRole !== 'karyawan' && Boolean(auth.currentUser);
 
     try {
       localStorage.setItem('laughdry_skip_demo_seeds', 'true');
 
-      if (isCustomerOnlyMode) {
-        console.log('Customer-only / Guest mode detected. Syncing only tracking data.');
-        
-        // 1. Sync Settings
-        try {
-          const firestoreSettings = await LaundryService.getSettings();
-          if (firestoreSettings && this.isValidSettings(firestoreSettings)) {
-            this.saveKey('settings', firestoreSettings);
-          }
-        } catch (e) {
-          console.warn("Failed syncing settings:", e);
-        }
-
-        // 2. Sync Branches
-        try {
-          const firestoreBranches = await LaundryService.getBranches();
-          if (firestoreBranches.length > 0) {
-            this.saveKey('branches', firestoreBranches);
-          }
-        } catch (e) {
-          console.warn("Failed syncing branches:", e);
-        }
-
-        // 3. Sync Perfumes
-        try {
-          const firestorePerfumes = await LaundryService.getPerfumes();
-          if (firestorePerfumes.length > 0) {
-            this.saveKey('perfumes', firestorePerfumes);
-          }
-        } catch (e) {
-          console.warn("Failed syncing perfumes:", e);
-        }
-
-        // 4. Sync Services
-        try {
-          const firestoreServices = await LaundryService.getServices();
-          if (firestoreServices.length > 0) {
-            this.saveKey('services', firestoreServices);
-          }
-        } catch (e) {
-          console.warn("Failed syncing services:", e);
-        }
-
-        // 5. Sync orders matching the invoice or phone from URL
-        const invoiceNum = queryParams?.get('invoice');
-        const phoneNum = queryParams?.get('phone');
-
-        /**
-         * [FIX] Helper: sync customer dengan 3 strategi fallback agar UI SELALU tampil
-         * meski ada masalah Firestore Security Rules untuk unauthenticated access:
-         * 1. getCustomerById  — by Firestore doc ID (paling cepat)
-         * 2. getCustomerByPhone — query by phone field (fallback jika rules blokir by ID)
-         * 3. Synthetic customer dari data order (jika Firestore sama sekali tidak bisa diakses)
-         */
-        const syncCustomerWithFallback = async (order: any, phone?: string): Promise<void> => {
-          let customer: any = null;
-
-          // Strategi 1: fetch by document ID
-          if (order.customerId) {
-            try {
-              customer = await LaundryService.getCustomerById(order.customerId);
-            } catch (e) {
-              console.warn('[Tracking] getCustomerById gagal, coba by phone:', e);
-            }
-          }
-
-          // Strategi 2: fetch by phone number
-          if (!customer) {
-            const targetPhone = phone || order.customerPhone;
-            if (targetPhone) {
-              try {
-                customer = await LaundryService.getCustomerByPhone(targetPhone);
-              } catch (e) {
-                console.warn('[Tracking] getCustomerByPhone gagal, pakai synthetic:', e);
-              }
-            }
-          }
-
-          // Strategi 3: buat synthetic customer dari data order
-          // Pelanggan tetap bisa lihat status cucian meski poin/deposit tidak tersedia
-          if (!customer && order.customerName) {
-            const now = new Date().toISOString();
-            customer = {
-              id: order.customerId || `cust-${(order.customerPhone || phone || '').replace(/\D/g, '')}`,
-              name: order.customerName,
-              phone: order.customerPhone || phone || '',
-              address: '',
-              depositBalance: 0,
-              loyaltyPoints: 0,
-              createdAt: now,
-              lastActive: now,
-            };
-            console.log('[Tracking] Menggunakan synthetic customer dari data order');
-          }
-
-          if (customer) {
-            const localCusts = this.getCustomers().filter(c => c.id !== customer.id);
-            this.saveKey('customers', [customer, ...localCusts]);
-          }
-        };
-
-        if (invoiceNum) {
-          // Mode detail: cari order berdasarkan invoice number spesifik
-          try {
-            const trackingOrder = await LaundryService.getOrderByInvoiceAndPhone(invoiceNum, phoneNum || '');
-            if (trackingOrder) {
-              const localOrders = this.getOrders().filter(o => o.id !== trackingOrder.id);
-              this.saveKey('orders', [trackingOrder, ...localOrders]);
-              await syncCustomerWithFallback(trackingOrder, phoneNum || undefined);
-            } else if (phoneNum) {
-              // Invoice tidak ditemukan tapi phone ada — fallback ke mode phone
-              console.warn('[Tracking] Invoice tidak ditemukan, fallback ke pencarian by phone');
-              const phoneOrders = await LaundryService.getOrdersByPhone(phoneNum);
-              if (phoneOrders.length > 0) {
-                const existingIds = new Set(phoneOrders.map(o => o.id));
-                const localOrders = this.getOrders().filter(o => !existingIds.has(o.id));
-                this.saveKey('orders', [...phoneOrders, ...localOrders]);
-                await syncCustomerWithFallback(phoneOrders[0], phoneNum);
-              }
-            }
-          } catch (e) {
-            console.warn("Failed syncing tracking order by invoice:", e);
-          }
-        } else if (phoneNum) {
-          // Mode "Lacak Sekarang": cari semua order berdasarkan nomor HP pelanggan
-          try {
-            const phoneOrders = await LaundryService.getOrdersByPhone(phoneNum);
-            if (phoneOrders.length > 0) {
-              const existingIds = new Set(phoneOrders.map(o => o.id));
-              const localOrders = this.getOrders().filter(o => !existingIds.has(o.id));
-              this.saveKey('orders', [...phoneOrders, ...localOrders]);
-              await syncCustomerWithFallback(phoneOrders[0], phoneNum);
-            } else {
-              // Tidak ada order → coba fetch customer langsung by phone
-              try {
-                const customer = await LaundryService.getCustomerByPhone(phoneNum);
-                if (customer) {
-                  const localCusts = this.getCustomers().filter(c => c.id !== customer.id);
-                  this.saveKey('customers', [customer, ...localCusts]);
-                }
-              } catch (e) {
-                console.warn('[Tracking] getCustomerByPhone juga gagal:', e);
-              }
-            }
-          } catch (e) {
-            console.warn("Failed syncing tracking orders by phone:", e);
-          }
-        }
-
-        // [FIX] Mulai realtime listeners setelah sync awal selesai
-        // agar pelanggan mendapat update status cucian secara live tanpa perlu polling.
-        this.startRealtimeListeners();
-        window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
-        return;
-
-      }
-
-      // 0. Users (Owner & Kasir)
+      // 0. Users (Owner & Kasir - always sanitized without plaintext passwords)
       try {
         const firestoreUsers = await LaundryService.getFirestoreUsers();
-        const validUsers = firestoreUsers.filter(u => this.isValidUser(u));
+        const validUsers = sanitizeUserListForStorage(firestoreUsers.filter(u => this.isValidUser(u)));
         if (validUsers.length > 0) {
           this.saveKey('users', validUsers);
         } else {
-          const localUsers = this.getUsers().filter(u => this.isValidUser(u));
+          const localUsers = sanitizeUserListForStorage(this.getUsers().filter(u => this.isValidUser(u)));
           const finalUsers = localUsers.length > 0 ? localUsers : INITIAL_USERS;
           this.saveKey('users', finalUsers);
           try {
@@ -561,20 +452,38 @@ export class LaughDryDatabase {
         console.warn("Failed syncing expenses step:", err);
       }
 
-      // 6. Settings
+      // 6. Settings (never persist raw base64 data URLs to Firestore; auto-migrate legacy ones for owner)
       try {
         const firestoreSettings = await LaundryService.getSettings();
-        const localSettings = this.loadKey('settings', null);
+        const localSettings = this.loadKey<SystemSettings | null>('settings', null);
 
         if (firestoreSettings && this.isValidSettings(firestoreSettings)) {
-          this.saveKey('settings', firestoreSettings);
+          let mergedSettings: SystemSettings = { ...INITIAL_SETTINGS, ...firestoreSettings };
+          if (isLikelyOwner) {
+            const mig = await migrateInlineSettingsMedia(tenantOwnerUid, mergedSettings);
+            if (mig.updated) {
+              mergedSettings = mig.settings;
+              await LaundryService.saveSettings(mergedSettings);
+            }
+          } else {
+            mergedSettings = sanitizeSettingsForFirestore(mergedSettings);
+          }
+          this.saveKey('settings', mergedSettings);
         } else {
-          const finalSettings = (localSettings && this.isValidSettings(localSettings)) ? localSettings : INITIAL_SETTINGS;
-          this.saveKey('settings', finalSettings);
-          try {
-            await LaundryService.saveSettings(finalSettings);
-          } catch (e) {
-            console.warn("Could not save initial settings to Firestore:", e);
+          let finalSettings: SystemSettings = (localSettings && this.isValidSettings(localSettings))
+            ? { ...INITIAL_SETTINGS, ...localSettings }
+            : { ...INITIAL_SETTINGS };
+          if (isLikelyOwner) {
+            const mig = await migrateInlineSettingsMedia(tenantOwnerUid, finalSettings);
+            finalSettings = sanitizeSettingsForFirestore(mig.settings);
+            this.saveKey('settings', finalSettings);
+            try {
+              await LaundryService.saveSettings(finalSettings);
+            } catch (e) {
+              console.warn("Could not save initial settings to Firestore:", e);
+            }
+          } else {
+            this.saveKey('settings', sanitizeSettingsForFirestore(finalSettings));
           }
         }
       } catch (err) {
@@ -631,6 +540,24 @@ export class LaughDryDatabase {
         console.warn("Failed syncing templates:", e);
       }
 
+      // 10. Audit logs (read by owner)
+      if (isLikelyOwner) {
+        try {
+          const firestoreLogs = await LaundryService.getAuditLogs();
+          if (firestoreLogs.length > 0) {
+            const localLogs = this.getAuditLogs();
+            const map = new Map(localLogs.map((l) => [l.id, l]));
+            firestoreLogs.forEach((l) => map.set(l.id, l));
+            const merged = Array.from(map.values()).sort(
+              (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+            );
+            this.saveKey('audit_logs', merged);
+          }
+        } catch (e) {
+          console.warn("Failed syncing audit logs:", e);
+        }
+      }
+
       window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
     } catch (e) {
       console.error("Gagal sinkronasi awal Firestore:", e);
@@ -666,20 +593,23 @@ export class LaughDryDatabase {
     });
   }
 
-  public static getUsers(): User[] { return this.loadKey('users', INITIAL_USERS); }
-  public static saveUsers(data: User[]) { 
+  public static getUsers(): User[] {
+    return sanitizeUserListForStorage(this.loadKey('users', INITIAL_USERS));
+  }
+  public static saveUsers(data: User[]) {
+    const cleanData = sanitizeUserListForStorage(data);
     const previous = this.getUsers();
-    this.saveKey('users', data); 
+    this.saveKey('users', cleanData);
 
     // Differential Sync using QueueSync for network recovery
-    data.forEach(item => {
+    cleanData.forEach(item => {
       const prevItem = previous.find(p => p.id === item.id);
       if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(item)) {
         this.queueSync('user', 'save', item.id, item);
       }
     });
     previous.forEach(prevItem => {
-      const exists = data.some(d => d.id === prevItem.id);
+      const exists = cleanData.some(d => d.id === prevItem.id);
       if (!exists) {
         this.queueSync('user', 'delete', prevItem.id, null);
       }
@@ -693,7 +623,7 @@ export class LaughDryDatabase {
     payloadId: string,
     payload: any
   ): Promise<void> {
-    if (localStorage.getItem('laughdry_firebase_disabled') === 'true') {
+    if (import.meta.env.DEV && localStorage.getItem('laughdry_firebase_disabled') === 'true') {
       return;
     }
 
@@ -780,7 +710,7 @@ export class LaughDryDatabase {
   private static isSyncingPending = false;
 
   public static async processPendingSyncs(): Promise<number> {
-    if (localStorage.getItem('laughdry_firebase_disabled') === 'true') {
+    if (import.meta.env.DEV && localStorage.getItem('laughdry_firebase_disabled') === 'true') {
       return 0;
     }
     // [FIX] Cek auth.currentUser langsung agar pending syncs diproses segera setelah login
@@ -946,35 +876,39 @@ export class LaughDryDatabase {
   public static getOrders(): Order[] { return this.loadKey('orders', INITIAL_ORDERS); }
   public static saveOrders(data: Order[]) { 
     const previous = this.getOrders();
-    this.saveKey('orders', data); 
+    const normalizedData = data.map((item) =>
+      isValidTrackingToken(item.trackingToken)
+        ? item
+        : { ...item, trackingToken: generateTrackingToken() }
+    );
+    this.saveKey('orders', normalizedData); 
     
     // Dispatch event so UI components re-render immediately with new local data
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('laughdry_orders_updated'));
     }
 
-    // Differential Sync using QueueSync for network recovery
-    // [FIX] queueSync dipanggil secara fire-and-forget (void) tapi dengan error handling
-    // agar kegagalan Firestore tidak memblokir update UI lokal
-    data.forEach(item => {
+    normalizedData.forEach(item => {
       const prevItem = previous.find(p => p.id === item.id);
       if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(item)) {
-        // [FIX] Tambahkan field 'services' sebagai alias dari 'items' agar kompatibel
-        // dengan Firestore Security Rules yang memeriksa 'data.services is list'
         const itemForSync = (item as any).items && !(item as any).services 
           ? { ...item, services: (item as any).items }
           : item;
         this.queueSync('order', 'save', item.id, itemForSync).catch(err => {
           console.warn(`[saveOrders] queueSync gagal untuk order ${item.id}:`, err);
         });
+        this.syncOrderTrackingSnapshot(item);
       }
     });
     previous.forEach(prevItem => {
-      const exists = data.some(d => d.id === prevItem.id);
+      const exists = normalizedData.some(d => d.id === prevItem.id);
       if (!exists) {
         this.queueSync('order', 'delete', prevItem.id, null).catch(err => {
           console.warn(`[saveOrders] queueSync delete gagal untuk order ${prevItem.id}:`, err);
         });
+        if (isValidTrackingToken(prevItem.trackingToken)) {
+          deleteTrackingSnapshot(prevItem.trackingToken);
+        }
       }
     });
   }
@@ -1022,7 +956,7 @@ export class LaughDryDatabase {
       window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
     }
     // Direct write to Firestore for instant synchronisation across devices
-    if (localStorage.getItem('laughdry_firebase_disabled') !== 'true') {
+    if (!(import.meta.env.DEV && localStorage.getItem('laughdry_firebase_disabled') === 'true')) {
       const uid = localStorage.getItem('laughdry_firebase_uid') || auth.currentUser?.uid;
       if (uid && uid !== 'default') {
         LaundryService.saveTemplates(data).catch(e => {
@@ -1053,21 +987,14 @@ export class LaughDryDatabase {
     });
   }
 
-  public static getSettings(): SystemSettings { 
-    const isClient = typeof window !== 'undefined';
-    const gateLogo = isClient ? localStorage.getItem('laughdry_gate_logo') : null;
-    const defaultLogo = gateLogo || logoImg;
+  public static getSettings(): SystemSettings {
+    const settings = this.loadKey<SystemSettings>('settings', { ...INITIAL_SETTINGS });
 
-    INITIAL_SETTINGS.logoUrl = defaultLogo;
-    INITIAL_SETTINGS.customReceiptHeaderLogoImg = defaultLogo;
-
-    const settings = this.loadKey('settings', INITIAL_SETTINGS); 
-
-    if (!settings.logoUrl || settings.logoUrl.includes('unsplash') || settings.logoUrl.includes('logo_laughdry_1781839107009')) {
-      settings.logoUrl = defaultLogo;
+    if (settings.logoUrl && settings.logoUrl.includes('unsplash')) {
+      settings.logoUrl = '';
     }
-    if (!settings.customReceiptHeaderLogoImg || settings.customReceiptHeaderLogoImg.includes('unsplash') || settings.customReceiptHeaderLogoImg.includes('logo_laughdry_1781839107009')) {
-      settings.customReceiptHeaderLogoImg = defaultLogo;
+    if (settings.customReceiptHeaderLogoImg && settings.customReceiptHeaderLogoImg.includes('unsplash')) {
+      settings.customReceiptHeaderLogoImg = '';
     }
 
     const hasNewEl = settings.receiptElements && settings.receiptElements.some(el => el.id === 'cashier_info');
@@ -1081,13 +1008,14 @@ export class LaughDryDatabase {
         this.saveKey('settings', settings);
       }
     }
-    return settings; 
+    return settings;
   }
-  public static saveSettings(data: SystemSettings) { 
-    this.saveKey('settings', data); 
-    this.queueSync('settings', 'save', 'system', data);
+  public static saveSettings(data: SystemSettings) {
+    const clean = sanitizeSettingsForFirestore(data);
+    this.saveKey('settings', clean);
+    this.queueSync('settings', 'save', 'system', clean);
     if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('laughdry_settings_updated', { detail: data }));
+      window.dispatchEvent(new CustomEvent('laughdry_settings_updated', { detail: clean }));
       window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
     }
   }
@@ -1103,15 +1031,23 @@ export class LaughDryDatabase {
   public static logActivity(userId: string, userName: string, role: string, action: string, details: string) {
     const logs = this.getAuditLogs();
     const newLog: AuditLog = {
-      id: `log-${Date.now()}`,
-      userId,
-      userName,
-      role,
+      id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      userId: userId || auth.currentUser?.uid || 'system',
+      userName: userName || 'Operator',
+      role: role || 'karyawan',
       action,
       details,
       timestamp: new Date().toISOString()
     };
     this.saveAuditLogs([newLog, ...logs]);
+
+    if (!(import.meta.env.DEV && typeof localStorage !== 'undefined' && localStorage.getItem('laughdry_firebase_disabled') === 'true')) {
+      if (auth.currentUser && !this.isFirebaseQuotaExceeded()) {
+        LaundryService.saveAuditLog(newLog).catch((err) => {
+          console.warn('[audit_logs] Gagal menulis audit log ke Firestore:', err);
+        });
+      }
+    }
   }
 
   // Backup Sim
@@ -1422,7 +1358,7 @@ export class LaughDryDatabase {
     } catch (e) {}
 
     // 2. Clear remote Firestore if active
-    if (localStorage.getItem('laughdry_firebase_disabled') !== 'true') {
+    if (!(import.meta.env.DEV && localStorage.getItem('laughdry_firebase_disabled') === 'true')) {
       try {
         await this.purgeAllDatabaseData();
       } catch (e) {
@@ -1466,7 +1402,7 @@ export class LaughDryDatabase {
     this.saveKey('attendance', []);
     this.saveKey('audit_logs', []);
     this.saveKey('settings', INITIAL_SETTINGS);
-    if (localStorage.getItem('laughdry_firebase_disabled') === 'true') {
+    if (import.meta.env.DEV && localStorage.getItem('laughdry_firebase_disabled') === 'true') {
       return;
     }
     try {
@@ -1592,26 +1528,21 @@ export class LaughDryDatabase {
       console.warn("Firebase quota is currently exceeded, skipping startRealtimeListeners.");
       return;
     }
-    if (localStorage.getItem('laughdry_firebase_disabled') === 'true') {
-      console.log('Firebase is disabled, skipping startRealtimeListeners.');
+    if (import.meta.env.DEV && localStorage.getItem('laughdry_firebase_disabled') === 'true') {
+      console.log('Firebase is disabled (DEV), skipping startRealtimeListeners.');
       return;
     }
     if (this.unsubscribes.length > 0) {
       return;
     }
-    // [FIX] Baca ?owner= dari URL untuk mode tracking pelanggan (tidak login)
-    const ownerParam = typeof window !== 'undefined'
-      ? new URLSearchParams(window.location.search).get('owner')?.trim() || null
-      : null;
-    const sharedDbId = localStorage.getItem('laughdry_shared_database_id')?.trim() || '';
-    const uid = sharedDbId || auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid') || ownerParam;
-    if (!uid) {
-      console.warn("Unauthenticated. Skipping realtime listeners.");
+    if (!auth.currentUser) {
       return;
     }
-    // Pastikan localStorage juga terisi agar isOfflineOrQuota() lolos
-    if (ownerParam && !localStorage.getItem('laughdry_firebase_uid')) {
-      localStorage.setItem('laughdry_firebase_uid', ownerParam);
+    const sharedDbId = localStorage.getItem('laughdry_shared_database_id')?.trim() || '';
+    const uid = sharedDbId || auth.currentUser.uid;
+    if (!uid || uid.startsWith('offline_')) {
+      console.warn("Unauthenticated. Skipping realtime listeners.");
+      return;
     }
     const parent = `users_db/${uid}`;
 
@@ -1728,15 +1659,16 @@ export class LaughDryDatabase {
       });
       this.unsubscribes.push(unsubServices);
 
-      // 6. Listen to users
+      // 6. Listen to users (strictly stripped of any legacy password fields)
       const unsubUsers = this.safeOnSnapshot(collection(db, parent, 'users'), (snapshot) => {
         const list: User[] = [];
-        snapshot.forEach(doc => {
-          list.push(doc.data() as User);
+        snapshot.forEach(docSnap => {
+          list.push(docSnap.data() as User);
         });
+        const cleanList = sanitizeUserListForStorage(list);
         const currentLocal = this.loadKey<User[]>('users', []);
-        if (JSON.stringify(currentLocal) !== JSON.stringify(list)) {
-          this.saveKey('users', list);
+        if (JSON.stringify(currentLocal) !== JSON.stringify(cleanList)) {
+          this.saveKey('users', cleanList);
           window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
           window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
         }

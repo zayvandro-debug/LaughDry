@@ -3,60 +3,39 @@ import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
 
-// Suppress benign ResizeObserver loop and quota errors to avoid developer console pollution or test suite alerts
-window.onerror = function (message, source, lineno, colno, error) {
-  const msg = String(message || '').toLowerCase();
+// Log runtime errors explicitly instead of swallowing quota or application errors silently.
+window.addEventListener('error', (e) => {
+  const msg = String(e.message || '').toLowerCase();
+  const filename = String(e.filename || '').toLowerCase();
   if (
-    msg === 'script error.' ||
-    msg.includes('script error') ||
     msg.includes('resizeobserver') ||
     msg.includes('loop completed') ||
     msg.includes('loop limit exceeded') ||
-    msg.includes('quota') ||
-    msg.includes('resource-exhausted') ||
-    msg.includes('limit exceeded') ||
-    msg.includes('exhausted')
+    (filename.includes('@vite/client') && msg.includes('websocket'))
   ) {
-    console.warn("Silenced benign error via main window.onerror:", message);
-    return true; // Prevents the error from propagating further
+    // Browser layout quirk or Vite dev HMR WebSocket disconnect in preview proxy (not an application error)
+    e.preventDefault();
+    return;
   }
-};
-
-window.addEventListener('error', (e) => {
-  const msg = (e.message || '').toLowerCase();
-  if (
-    msg.includes('script error') ||
-    msg === '' ||
-    msg.includes('resizeobserver') || 
-    msg.includes('loop completed') ||
-    msg.includes('loop limit exceeded') ||
-    msg.includes('quota') ||
-    msg.includes('resource-exhausted') ||
-    msg.includes('limit exceeded')
-  ) {
-    try {
-      e.stopImmediatePropagation();
-      e.preventDefault();
-    } catch (err) {}
-  }
+  console.error('[LaughDry Runtime Error]', e.message || e.error || 'Unknown error', {
+    filename: e.filename,
+    lineno: e.lineno,
+    colno: e.colno,
+  });
 });
 
 window.addEventListener('unhandledrejection', (e) => {
-  const reasonStr = String(e.reason || '');
-  const msg = (e.reason?.message || reasonStr).toLowerCase();
+  const reasonMsg = String((e.reason && (e.reason.message || e.reason)) || e.reason || '').toLowerCase();
+  const reasonStack = String((e.reason && e.reason.stack) || '').toLowerCase();
   if (
-    msg.includes('quota') ||
-    msg.includes('resource-exhausted') ||
-    msg.includes('limit exceeded') ||
-    msg.includes('exhausted') ||
-    msg.includes('script error') ||
-    msg === ''
+    reasonStack.includes('@vite/client') &&
+    (reasonMsg.includes('websocket') || reasonMsg.includes('closed without opened'))
   ) {
-    try {
-      e.stopImmediatePropagation();
-      e.preventDefault();
-    } catch (err) {}
+    // Vite dev HMR WebSocket is disabled/proxied in AI Studio preview (not an application failure)
+    e.preventDefault();
+    return;
   }
+  console.error('[LaughDry Unhandled Rejection]', e.reason);
 });
 
 createRoot(document.getElementById('root')!).render(

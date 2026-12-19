@@ -43,6 +43,12 @@ import {
   Check,
   RotateCcw
 } from 'lucide-react';
+import {
+  canAccessEmployeeTab,
+  getFirstAllowedEmployeeTab,
+  hasPermission,
+  sanitizeUserForStorage,
+} from '../utils/rbac';
 import { motion, AnimatePresence } from 'motion/react';
 import { LaughDryDatabase } from '../data/mockDatabase';
 import { LaundryService } from '../services/laundryService';
@@ -64,6 +70,8 @@ import { useBluetoothPrinter, NativeBluetooth } from '../utils/bluetoothManager'
 import { connectBluetooth, convertHtmlToEscPos } from '../utils/escposHelper';
 import { printRawBytes } from '../lib/nativePrinter';
 import { GlobalPrinterManager, ConnectionType, PaperSize } from '../utils/printerManager';
+import { CloudImage } from './CloudImage';
+import { isFirestoreMediaRef, resolveMediaSource, uploadAttendanceSelfie } from '../services/storageService';
 
 const getPerfumeEmoji = (name: string): string => {
   const norm = (name || '').toLowerCase();
@@ -360,18 +368,31 @@ interface EmployeeConsoleProps {
 
 export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeConsoleProps = {}) {
   const [currentUser, setCurrentUser] = useState(() => {
-    if (loggedInUser) return loggedInUser;
+    if (loggedInUser) return sanitizeUserForStorage(loggedInUser);
     const users = LaughDryDatabase.getUsers();
     const stored = localStorage.getItem('laughdry_logged_in_cashier');
     if (stored) {
       try {
         const parsed = JSON.parse(stored);
         const match = users.find(u => u.id === parsed.id);
-        if (match) return match;
+        if (match) return sanitizeUserForStorage(match);
       } catch (e) {}
     }
-    return users.find(u => u.role === 'karyawan') || users[1];
+    const fallback = users.find(u => u.role === 'karyawan') || users[0];
+    return sanitizeUserForStorage(fallback);
   });
+
+  useEffect(() => {
+    if (loggedInUser) {
+      setCurrentUser(sanitizeUserForStorage(loggedInUser));
+    }
+  }, [loggedInUser]);
+
+  const effectiveRole: 'owner' | 'karyawan' = currentUser?.role === 'owner' ? 'owner' : 'karyawan';
+  const canCreateOrder = hasPermission(currentUser, 'create_order', effectiveRole);
+  const canManageExpenses = hasPermission(currentUser, 'manage_expenses', effectiveRole);
+  const canManageAttendance = hasPermission(currentUser, 'manage_attendance', effectiveRole);
+  const canViewReports = hasPermission(currentUser, 'view_reports', effectiveRole);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [services, setServices] = useState<Service[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
@@ -1007,6 +1028,12 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   }, [queueSearchQuery, queueServiceFilter, processGroupBy, activeMenuTab]);
 
   useEffect(() => {
+    if (!canAccessEmployeeTab(activeMenuTab, currentUser, effectiveRole)) {
+      setActiveMenuTab(getFirstAllowedEmployeeTab(currentUser, effectiveRole));
+    }
+  }, [activeMenuTab, currentUser, effectiveRole]);
+
+  useEffect(() => {
     if (activeMenuTab !== 'transaksi_selesai') {
       setSelesaiSubView('completed');
       setShowSelesaiMoreMenu(false);
@@ -1134,24 +1161,16 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           showToast("📸 Foto selfie wajah berhasil terekam!");
         }
       } catch (err) {
-        console.error("Gagal capture via canvas, fallback ke simulasi:", err);
-        triggerMockSelfie();
+        console.error("Gagal capture via canvas:", err);
+        setCapturedPhotoUrl('');
+        stopCameraStream();
+        showToast("⚠️ Kamera gagal mengambil foto. Pastikan izin kamera aktif lalu coba lagi.");
       }
     } else {
-      triggerMockSelfie();
+      setCapturedPhotoUrl('');
+      stopCameraStream();
+      showToast("⚠️ Kamera tidak aktif. Aktifkan kamera browser atau perangkat Anda terlebih dahulu.");
     }
-  };
-
-  const triggerMockSelfie = () => {
-    const mockPhotos = [
-      "https://images.unsplash.com/photo-1544005313-94ddf0286df2?auto=format&fit=crop&q=80&w=200", 
-      "https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?auto=format&fit=crop&q=80&w=200", 
-      "https://images.unsplash.com/photo-1438761681033-6461ffad8d80?auto=format&fit=crop&q=80&w=200"
-    ];
-    const idx = currentUser.name.charCodeAt(0) % mockPhotos.length;
-    setCapturedPhotoUrl(mockPhotos[idx]);
-    stopCameraStream();
-    showToast("📸 Selfie Presensi berhasil disimulasikan!");
   };
 
   const takeNativePhoto = async () => {
@@ -1304,6 +1323,10 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   };
 
   const handleCheckIn = () => {
+    if (!canManageAttendance) {
+      showToast('⛔ Akses ditolak: izin Kelola Absensi tidak aktif.');
+      return;
+    }
     const records = LaughDryDatabase.getAttendance();
     const active = records.find(r => r.userId === currentUser.id && r.status === 'Hadir');
     if (active) {
@@ -1314,6 +1337,10 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   };
 
   const handleCheckOut = () => {
+    if (!canManageAttendance) {
+      showToast('⛔ Akses ditolak: izin Kelola Absensi tidak aktif.');
+      return;
+    }
     const records = LaughDryDatabase.getAttendance();
     const activeIndex = records.findIndex(r => r.userId === currentUser.id && r.status === 'Hadir');
     if (activeIndex === -1) {
@@ -1323,7 +1350,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     initiateAttendanceFlow('checkout');
   };
 
-  const executeSubmitAttendance = () => {
+  const executeSubmitAttendance = async () => {
     // 1. GPS Accuracy Safety Check
     if (gpsAccuracy !== null && gpsAccuracy > 50) {
       showToast(`⚠️ Sinyal GPS tidak stabil (Akurasi: ${Math.round(gpsAccuracy)}m). Menunggu sinyal lebih kuat...`);
@@ -1339,11 +1366,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     if (gpsDistance !== null && gpsDistance > 2000) {
       const distKm = (gpsDistance / 1000).toFixed(2);
       const startCash = parseFloat(startingCashBalanceInput) || 200000;
+      const attId = `att-failed-${Date.now()}`;
+      let safeSelfieUri = '';
+      if (capturedPhotoUrl) {
+        try {
+          safeSelfieUri = await uploadAttendanceSelfie(attId, capturedPhotoUrl);
+        } catch (err) {
+          console.warn('Gagal mengunggah foto absensi ditolak:', err);
+          safeSelfieUri = '';
+        }
+      }
       
       // Save rejected attendance log to database so owner can check and review in the list
       const records = LaughDryDatabase.getAttendance();
       const newRejectedRecord: AttendanceRecord = {
-        id: `att-failed-${Date.now()}`,
+        id: attId,
         userId: currentUser.id,
         userName: currentUser.name,
         branchId: currentUser.branchId || 'br-1',
@@ -1351,7 +1388,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         status: 'Ditolak',
         notes: `DITOLAK: Jarak upaya absensi (${distKm} KM) melebih ambang batas legal operasional (2 KM Maksimal).`,
         latLong: capturedCoordinates ? `${capturedCoordinates.lat.toFixed(6)}, ${capturedCoordinates.lng.toFixed(6)}` : '-6.255, 106.715',
-        photoUrl: capturedPhotoUrl || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?q=80&w=150',
+        photoUrl: safeSelfieUri,
         startingCashDrawer: startCash
       };
 
@@ -1392,10 +1429,19 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         showToast("⚠️ Saldo awal kas kasir harus berupa angka positif!");
         return;
       }
+
+      const attId = `att-${Date.now()}`;
+      let safeSelfieUri = '';
+      try {
+        safeSelfieUri = await uploadAttendanceSelfie(attId, capturedPhotoUrl);
+      } catch (err: any) {
+        showToast(`⚠️ ${err?.message || 'Gagal mengunggah foto selfie check-in.'}`);
+        return;
+      }
       
       const records = LaughDryDatabase.getAttendance();
       const newRecord: AttendanceRecord = {
-        id: `att-${Date.now()}`,
+        id: attId,
         userId: currentUser.id,
         userName: currentUser.name,
         branchId: currentUser.branchId || 'br-1',
@@ -1403,7 +1449,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         status: 'Hadir',
         notes: attendanceNotes || 'Check-in Shift Kerja Baru',
         latLong: capturedCoordinates ? `${capturedCoordinates.lat.toFixed(6)}, ${capturedCoordinates.lng.toFixed(6)}` : '-6.255, 106.715',
-        photoUrl: capturedPhotoUrl,
+        photoUrl: safeSelfieUri,
         startingCashDrawer: startCash
       };
       
@@ -1437,13 +1483,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         showToast("⚠️ Terdeteksi selisih keuangan kasir! Silakan tulis alasan/keterangan selisih pada kolom catatan.");
         return;
       }
+
+      let safeSelfieUri = activeRecord.photoUrl || '';
+      try {
+        safeSelfieUri = await uploadAttendanceSelfie(`${activeRecord.id}_out`, capturedPhotoUrl);
+      } catch (err: any) {
+        showToast(`⚠️ ${err?.message || 'Gagal mengunggah foto selfie check-out.'}`);
+        return;
+      }
       
       const updatedRecord: AttendanceRecord = {
         ...activeRecord,
         checkOut: checkOutTime.toISOString(),
         workDuration: durationMinutes,
         status: 'Selesai',
-        photoUrl: capturedPhotoUrl,
+        photoUrl: safeSelfieUri,
         endingCashDrawerInput: endCash,
         expectedCashBalance: expectedCashDrawerValue,
         cashDifference: variance,
@@ -1459,7 +1513,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       setAttendanceNotes('');
       setShowAttendanceModal(false);
       
-      if (variance === 0) {
+      if (!canViewReports) {
+        alert(`🔴 CHECK-OUT SHIFT SUKSES!\n\n• Cash Drawer Fisik: Rp ${endCash.toLocaleString('id-ID')}\n• Durasi Kerja Shift: ${durationMinutes} menit.\n\nLaporan rekonsiliasi telah dikirim ke Owner.`);
+      } else if (variance === 0) {
         alert(`🔴 CHECK-OUT SHIFT SUKSES!\n\n📋 Hasil Cash Reconciliation:\n👍 Keuangan COCOK (0 Selisih)!\n• Cash Drawer Fisik: Rp ${endCash.toLocaleString('id-ID')}\n• Cash Buku Sistem: Rp ${expectedCashDrawerValue.toLocaleString('id-ID')}\n• Durasi Kerja Shift: ${durationMinutes} menit.\n\nSelamat beristirahat!`);
       } else {
         const type = variance > 0 ? "SURPLUS" : "DEFISIT / KURANG";
@@ -1926,8 +1982,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     const targetPhone = dbCustomer ? dbCustomer.phone : order.customerPhone;
     const targetName = dbCustomer ? dbCustomer.name : order.customerName;
 
-    // [FIX] Gunakan LaughDryDatabase.getTrackingUrl() yang secara otomatis menyertakan ?owner=UID
-    const finalTrackingUrl = LaughDryDatabase.getTrackingUrl(targetPhone, order.invoiceNumber);
+    // URL tracking bertoken acak (?t=TOKEN) tanpa PII nomor HP
+    const finalTrackingUrl = LaughDryDatabase.getTrackingUrl(order, order.invoiceNumber);
 
     const isDP = order.paymentStatus === 'Bayar DP';
     const remaining = order.remainingAmount ?? (order.totalAmount - (order.paidAmount || 0));
@@ -2318,6 +2374,10 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
   // Complete Order Checkout Validation and trigger confirmation flow
   const checkoutOrder = () => {
+    if (!canCreateOrder) {
+      showToast('⛔ Akses ditolak: izin Buat/Proses Order tidak aktif.');
+      return;
+    }
     if (!selectedCustomer) {
       alert("Harap pilih atau daftar pelanggan terlebih dahulu!");
       return;
@@ -2358,6 +2418,10 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   };
 
   const executeCheckoutOrder = () => {
+    if (!canCreateOrder) {
+      showToast('⛔ Akses ditolak: izin Buat/Proses Order tidak aktif.');
+      return;
+    }
     if (!selectedCustomer || cartItems.length === 0) return;
 
     const isEditingExisting = !!activeInvoice && orders.some(o => o.id === activeInvoice.id);
@@ -2651,13 +2715,20 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     const amountToCharge = totalCartAmount;
     const localTxId = `QRIS-${Date.now().toString().slice(-6)}`;
     const qrPayload = `QRIS|LAUGHDRY|NMID:${settings.qrisMerchantId || 'LAUGHDRY'}|TOTAL:${amountToCharge}|CUST:${selectedCustomer ? selectedCustomer.name : 'Pelanggan Umum'}`;
-    const qrUrl = settings.qrisStaticQrUrl && settings.qrisStaticQrUrl.trim() !== ''
+    const fallbackQrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qrPayload)}`;
+    const rawQr = settings.qrisStaticQrUrl && settings.qrisStaticQrUrl.trim() !== ''
       ? settings.qrisStaticQrUrl
-      : `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(qrPayload)}`;
+      : fallbackQrUrl;
 
     setMidtransTransactionId(localTxId);
-    setMidtransQrCodeUrl(qrUrl);
+    setMidtransQrCodeUrl(isFirestoreMediaRef(rawQr) ? null : rawQr);
     setMidtransStatus('pending');
+
+    if (isFirestoreMediaRef(rawQr)) {
+      resolveMediaSource(rawQr)
+        .then((resolved) => setMidtransQrCodeUrl(resolved || fallbackQrUrl))
+        .catch(() => setMidtransQrCodeUrl(fallbackQrUrl));
+    }
   };
 
   // Status transition handler
@@ -3370,6 +3441,10 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   };
 
   const handleClearAllActiveQueue = () => {
+    if (effectiveRole !== 'owner') {
+      showToast('⛔ Hanya Owner yang diizinkan mengosongkan seluruh antrean aktif.');
+      return;
+    }
     if (confirm("Apakah Anda yakin ingin menghapus semua antrean cucian aktif di cabang ini?")) {
       const remainingOrders = orders.filter(o => 
         o.branchId !== currentUser.branchId || 
@@ -3512,7 +3587,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           { key: 'manajemen_pelanggan', icon: <UserCheck className="w-4 h-4" />, label: '👥 Data Pelanggan', desc: 'Loyalitas, saldo & edit', badge: customers.length },
           { key: 'input_pengeluaran', icon: <DollarSign className="w-4 h-4" />, label: '💸 Pengeluaran Rutin', desc: 'Sewa, listrik & detergen' },
           { key: 'absensi_harian', icon: <FileCheck2 className="w-4 h-4" />, label: '📅 Absensi Harian', desc: 'Check-In/Out & Log' }
-        ].map((menu) => {
+        ].filter((menu) => canAccessEmployeeTab(menu.key as any, currentUser, effectiveRole)).map((menu) => {
           const isActive = activeMenuTab === menu.key;
           return (
             <button
@@ -3545,7 +3620,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       </div>
 
       <AnimatePresence mode="wait">
-        {activeMenuTab === 'input_transaksi' && (
+        {activeMenuTab === 'input_transaksi' && canCreateOrder && (
           <motion.div
             key="input_transaksi"
             initial={{ opacity: 0, y: 12 }}
@@ -5828,7 +5903,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       )}
 
       {/* ==================== TAB 4: INPUT PENGELUARAN ==================== */}
-      {activeMenuTab === 'input_pengeluaran' && (
+      {activeMenuTab === 'input_pengeluaran' && canManageExpenses && (
         <motion.div
           key="input_pengeluaran"
           initial={{ opacity: 0, y: 12 }}
@@ -5843,12 +5918,13 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
             currentUser={currentUser}
             onShowToast={showToast}
             loadDB={loadDB}
+            canManageExpenses={canManageExpenses}
           />
         </motion.div>
       )}
 
       {/* ==================== TAB 5: ABSENSI HARIAN KASIR ==================== */}
-      {activeMenuTab === 'absensi_harian' && (
+      {activeMenuTab === 'absensi_harian' && canManageAttendance && (
         <motion.div
           key="absensi_harian"
           initial={{ opacity: 0, y: 12 }}
@@ -5999,7 +6075,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                           
                           <div className="flex gap-2.5 items-start">
                             {r.photoUrl && (
-                              <img src={r.photoUrl} alt="Selfie" className="w-[38px] h-[38px] rounded-full object-cover border border-slate-200 shrink-0" referrerPolicy="no-referrer" />
+                              <CloudImage src={r.photoUrl} alt="Selfie" className="w-[38px] h-[38px] rounded-full object-cover border border-slate-200 shrink-0" />
                             )}
                             <div className="flex-1 min-w-0">
                               <div className="flex justify-between items-start">
@@ -6048,7 +6124,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                   <strong className="text-slate-700">Rp {r.endingCashDrawerInput.toLocaleString('id-ID')}</strong>
                                 </div>
                               )}
-                              {r.expectedCashBalance !== undefined && (
+                              {canViewReports && r.expectedCashBalance !== undefined && (
                                 <div className="col-span-2 pt-1 mt-0.5 border-t border-slate-200/50 flex justify-between items-center text-[9px]">
                                   <span>Hitungan Sistem: <strong className="text-slate-600 font-bold">Rp {r.expectedCashBalance.toLocaleString('id-ID')}</strong></span>
                                   <span className="font-extrabold uppercase">
@@ -6110,7 +6186,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           { key: 'manajemen_pelanggan', icon: <UserCheck className="w-5 h-5" />, label: 'Pelanggan' },
           { key: 'input_pengeluaran', icon: <DollarSign className="w-5 h-5" />, label: 'Pengeluaran' },
           { key: 'absensi_harian', icon: <FileCheck2 className="w-5 h-5" />, label: 'Presensi' }
-        ].map((item) => {
+        ].filter((item) => canAccessEmployeeTab(item.key as any, currentUser, effectiveRole)).map((item) => {
           const isActive = activeMenuTab === item.key;
           return (
             <button
@@ -6435,13 +6511,13 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     ) : cameraPermissionGranted === false ? (
                       <div className="p-4 text-center space-y-2 text-slate-400">
                         <Camera className="w-8 h-8 text-slate-600 mx-auto" />
-                        <p className="text-[10px] leading-snug">Deteksi kamera tidak aktif / diblokir di sandbox.</p>
+                        <p className="text-[10px] leading-snug">Akses kamera tidak aktif atau diblokir. Izinkan akses kamera di pengaturan perangkat/browser.</p>
                         <button
                           type="button"
-                          onClick={triggerMockSelfie}
+                          onClick={() => startCameraStream()}
                           className="px-3 py-1 bg-sky-600 text-white rounded-lg text-[9.5px] font-black hover:bg-sky-500 transition-all cursor-pointer"
                         >
-                          Simulasikan Webcam Selfie
+                          Coba Aktifkan Kamera
                         </button>
                       </div>
                     ) : (
@@ -6516,18 +6592,20 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                         Mencocokkan uang fisik di laci dengan hitungan sistem untuk mendeteksi selisih.
                       </p>
                       
-                      <div className="space-y-1.5 bg-white/70 p-2.5 rounded-xl border border-rose-100 text-slate-700 leading-normal">
-                        <div className="flex justify-between items-center text-[10.5px]">
-                          <span>Kas Buku (Sistem):</span>
-                          <strong className="text-slate-900 font-mono">Rp {expectedCashDrawerValue.toLocaleString('id-ID')}</strong>
+                      {canViewReports && (
+                        <div className="space-y-1.5 bg-white/70 p-2.5 rounded-xl border border-rose-100 text-slate-700 leading-normal">
+                          <div className="flex justify-between items-center text-[10.5px]">
+                            <span>Kas Buku (Sistem):</span>
+                            <strong className="text-slate-900 font-mono">Rp {expectedCashDrawerValue.toLocaleString('id-ID')}</strong>
+                          </div>
+                          <div className="flex justify-between items-center text-[11px] font-black border-t border-rose-100/50 pt-1 mt-1 text-slate-850">
+                            <span>Selisih Keuangan:</span>
+                            <span className={reconciliationVariance === 0 ? "text-emerald-700" : reconciliationVariance > 0 ? "text-sky-700" : "text-rose-700 animate-pulse bg-rose-50 px-1 py-0.25 rounded"}>
+                              {reconciliationVariance === 0 ? "✓ Sesuai (Rp 0)" : `Rp ${reconciliationVariance.toLocaleString('id-ID')}`}
+                            </span>
+                          </div>
                         </div>
-                        <div className="flex justify-between items-center text-[11px] font-black border-t border-rose-100/50 pt-1 mt-1 text-slate-850">
-                          <span>Selisih Keuangan:</span>
-                          <span className={reconciliationVariance === 0 ? "text-emerald-700" : reconciliationVariance > 0 ? "text-sky-700" : "text-rose-700 animate-pulse bg-rose-50 px-1 py-0.25 rounded"}>
-                            {reconciliationVariance === 0 ? "✓ Sesuai (Rp 0)" : `Rp ${reconciliationVariance.toLocaleString('id-ID')}`}
-                          </span>
-                        </div>
-                      </div>
+                      )}
 
                       <div className="space-y-1.5">
                         <label className="text-[9.5px] font-black uppercase text-slate-500 block">Uang Fisik Di Laci Tunai (IDR):</label>
@@ -6752,11 +6830,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                 <div className="space-y-3 flex flex-col items-center">
                   <div className="bg-slate-50 p-2 rounded-xl border border-slate-200 relative flex flex-col items-center">
                     {midtransQrCodeUrl ? (
-                      <img
+                      <CloudImage
                         src={midtransQrCodeUrl}
                         alt="QRIS Outlet"
-                        referrerPolicy="no-referrer"
-                        onError={() => setMidtransQrCodeUrl(null)}
                         className={`w-48 h-48 rounded object-contain transition-all duration-300 ${midtransStatus === 'settlement' ? 'opacity-20 blur-xs' : ''}`}
                       />
                     ) : (
@@ -7191,7 +7267,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   {/* Header logo */}
                   {settings.showHeaderLogoInReceipt && settings.customReceiptHeaderLogoImg && (
                     <div className="flex justify-center mb-2 text-center">
-                      <img 
+                      <CloudImage 
                         src={settings.customReceiptHeaderLogoImg} 
                         alt="Receipt Header Logo" 
                         className="w-14 h-14 object-contain rounded border border-black p-0.5 bg-white filter grayscale contrast-200"
@@ -7462,7 +7538,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                         const defaultTmpl = (templates && templates.length > 0)
                           ? (templates.find(t => t.category === 'nota_layanan') || templates[0])
                           : null;
-                        const trackingUrl = LaughDryDatabase.getTrackingUrl(activeInvoice.customerPhone || '', activeInvoice.invoiceNumber);
+                        const trackingUrl = LaughDryDatabase.getTrackingUrl(activeInvoice, activeInvoice.invoiceNumber);
                         const waText = defaultTmpl
                           ? defaultTmpl.body
                               .replace(/\{\{customer_name\}\}/g, activeInvoice.customerName)
@@ -7525,11 +7601,10 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       
                       <div className="p-1 bg-white border border-black rounded flex flex-col items-center shadow-xs">
                         {settings.qrisType === 'static' && settings.qrisStaticQrUrl ? (
-                          <img 
+                          <CloudImage 
                             src={settings.qrisStaticQrUrl} 
                             alt="QRIS Static QR"
                             className="w-16 h-16 object-contain filter grayscale contrast-200"
-                            referrerPolicy="no-referrer"
                           />
                         ) : (
                           <svg viewBox="0 0 100 100" className="w-16 h-16 text-black bg-white p-0.5">

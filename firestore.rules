@@ -25,40 +25,68 @@ service cloud.firestore {
       return isSignedIn() && request.auth.uid == ownerUid;
     }
 
-    function isBootstrappedSharedMember(ownerUid) {
-      return ownerUid == 'eiFyBLBnHkbkdBuHngha65noaw72' &&
-        hasVerifiedEmail() &&
-        (
-          request.auth.token.email.lower() == 'laundrykita.sbw@gmail.com' ||
-          request.auth.token.email.lower() == 'zayvandro@gmail.com'
-        );
+    function isTenantOwner(ownerUid) {
+      return isOwner(ownerUid)
+        && !exists(/databases/$(database)/documents/staff_directory/$(request.auth.uid));
     }
 
-    function isBootstrappedOwnerAdmin(ownerUid) {
-      return isOwner(ownerUid) || (
-        ownerUid == 'eiFyBLBnHkbkdBuHngha65noaw72' &&
-        hasVerifiedEmail() &&
-        request.auth.token.email.lower() == 'zayvandro@gmail.com'
+    function isAuthorizedDeviceOwner(ownerUid) {
+      return isTenantOwner(ownerUid) || (
+        isSignedIn() &&
+        !exists(/databases/$(database)/documents/staff_directory/$(request.auth.uid)) && (
+          exists(/databases/$(database)/documents/users_db/$(ownerUid)/authorized_uids/$(request.auth.uid)) ||
+          (hasVerifiedEmail() && exists(/databases/$(database)/documents/users_db/$(ownerUid)/authorized_emails/$(request.auth.token.email.lower())))
+        )
+      );
+    }
+
+    function isActiveMember(ownerUid) {
+      return isSignedIn()
+        && exists(/databases/$(database)/documents/users_db/$(ownerUid)/members/$(request.auth.uid))
+        && get(/databases/$(database)/documents/users_db/$(ownerUid)/members/$(request.auth.uid)).data.active == true;
+    }
+
+    function hasMemberPermission(ownerUid, perm) {
+      return isActiveMember(ownerUid) && (
+        'all' in get(/databases/$(database)/documents/users_db/$(ownerUid)/members/$(request.auth.uid)).data.permissions ||
+        perm in get(/databases/$(database)/documents/users_db/$(ownerUid)/members/$(request.auth.uid)).data.permissions
       );
     }
 
     function isAuthorizedUsersDbMember(ownerUid) {
-      return isOwner(ownerUid) ||
-        isBootstrappedSharedMember(ownerUid) ||
-        (isSignedIn() && exists(/databases/$(database)/documents/users_db/$(ownerUid)/authorized_uids/$(request.auth.uid))) ||
-        (hasVerifiedEmail() && exists(/databases/$(database)/documents/users_db/$(ownerUid)/authorized_emails/$(request.auth.token.email.lower())));
+      return isAuthorizedDeviceOwner(ownerUid) || isActiveMember(ownerUid);
+    }
+
+    function hasOperationalPermission(ownerUid, perm) {
+      return isAuthorizedDeviceOwner(ownerUid) || (
+        exists(/databases/$(database)/documents/users_db/$(ownerUid)/members/$(request.auth.uid))
+          ? hasMemberPermission(ownerUid, perm)
+          : false
+      );
     }
 
     function isValidId(id) {
       return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_.\\-]+$');
     }
 
+    function isValidTrackingToken(token) {
+      return token is string && token.size() >= 24 && token.size() <= 64 && token.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     function isValidEmailDocId(emailId) {
       return emailId is string && emailId.size() >= 3 && emailId.size() <= 200;
     }
 
+    function isNoDataUri(val, maxLen) {
+      return val is string && val.size() <= maxLen && !val.matches('^data:.*');
+    }
+
     function incoming() {
       return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
     }
 
     // =========================================================================
@@ -73,22 +101,62 @@ service cloud.firestore {
 
     function isValidAuthorizedAccess(data) {
       return data.keys().hasAll(['id'])
-        && data.id is string && data.id.size() > 0 && data.id.size() <= 200;
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 200
+        && (!('label' in data) || (data.label is string && data.label.size() <= 120))
+        && (!('grantedAt' in data) || (data.grantedAt is string && data.grantedAt.size() <= 64))
+        && (!('grantedBy' in data) || (data.grantedBy is string && data.grantedBy.size() <= 128));
+    }
+
+    function isValidStaffDirectoryDoc(data) {
+      return data.keys().hasAll(['authUid', 'ownerUid', 'userId', 'username', 'authEmail', 'role', 'branchId', 'active'])
+        && data.authUid is string && data.authUid.size() > 0 && data.authUid.size() <= 128
+        && data.ownerUid is string && data.ownerUid.size() > 0 && data.ownerUid.size() <= 128
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128
+        && data.username is string && data.username.size() > 0 && data.username.size() <= 80
+        && data.authEmail is string && data.authEmail.size() > 0 && data.authEmail.size() <= 200
+        && data.role == 'karyawan'
+        && data.branchId is string && data.branchId.size() > 0 && data.branchId.size() <= 128
+        && data.active is bool
+        && (!('permissions' in data) || (data.permissions is list && data.permissions.size() <= 20));
+    }
+
+    function isValidMemberDoc(data) {
+      return data.keys().hasAll(['authUid', 'userId', 'username', 'role', 'branchId', 'permissions', 'active'])
+        && data.authUid is string && data.authUid.size() > 0 && data.authUid.size() <= 128
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128
+        && data.username is string && data.username.size() > 0 && data.username.size() <= 80
+        && data.role == 'karyawan'
+        && data.branchId is string && data.branchId.size() > 0 && data.branchId.size() <= 128
+        && data.permissions is list && data.permissions.size() <= 20
+        && data.active is bool;
+    }
+
+    function isValidStaffUsernameDoc(data) {
+      return data.keys().hasAll(['username', 'authEmail', 'authUid', 'userId', 'ownerUid'])
+        && data.username is string && data.username.size() > 0 && data.username.size() <= 80
+        && data.authEmail is string && data.authEmail.size() > 0 && data.authEmail.size() <= 200
+        && data.authUid is string && data.authUid.size() > 0 && data.authUid.size() <= 128
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128
+        && data.ownerUid is string && data.ownerUid.size() > 0 && data.ownerUid.size() <= 128;
     }
 
     function isValidUserDoc(data) {
       return data.keys().hasAll(['id', 'name', 'role', 'email', 'username', 'branchId'])
-        && data.id is string && data.id.size() <= 128
+        && !('password' in data)
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
         && data.name is string && data.name.size() <= 150
-        && data.role is string && (data.role == 'owner' || data.role == 'karyawan' || data.role == 'kasir' || data.role == 'admin')
+        && data.role is string && data.role.size() <= 20 && (data.role == 'owner' || data.role == 'karyawan')
         && data.email is string && data.email.size() <= 200
         && data.username is string && data.username.size() <= 80
-        && data.branchId is string && data.branchId.size() <= 128;
+        && data.branchId is string && data.branchId.size() <= 128
+        && (!('authUid' in data) || data.authUid == null || (data.authUid is string && data.authUid.size() <= 128))
+        && (!('authEmail' in data) || data.authEmail == null || (data.authEmail is string && data.authEmail.size() <= 200))
+        && (!('permissions' in data) || (data.permissions is list && data.permissions.size() <= 20));
     }
 
     function isValidBranchDoc(data) {
       return data.keys().hasAll(['id', 'name', 'address', 'phone'])
-        && data.id is string && data.id.size() <= 128
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
         && data.name is string && data.name.size() <= 150
         && data.address is string && data.address.size() <= 500
         && data.phone is string && data.phone.size() <= 40;
@@ -96,7 +164,7 @@ service cloud.firestore {
 
     function isValidServiceDoc(data) {
       return data.keys().hasAll(['id', 'name', 'category', 'price', 'unit', 'estimateHours', 'isActive'])
-        && data.id is string && data.id.size() <= 128
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
         && data.name is string && data.name.size() <= 150
         && data.category is string && data.category.size() <= 40
         && data.price is number && data.price >= 0
@@ -107,32 +175,45 @@ service cloud.firestore {
 
     function isValidPerfumeDoc(data) {
       return data.keys().hasAll(['id', 'name', 'isActive'])
-        && data.id is string && data.id.size() <= 128
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
         && data.name is string && data.name.size() <= 100
         && data.isActive is bool;
     }
 
     function isValidSystemSettingsDoc(data) {
       return data.keys().hasAll(['logoUrl', 'pointsMultiplier', 'pointsValue', 'bluetoothPrinterAddress'])
-        && data.logoUrl is string && data.logoUrl.size() <= 900000
+        && isNoDataUri(data.logoUrl, 1000)
         && data.pointsMultiplier is number && data.pointsMultiplier >= 0
         && data.pointsValue is number && data.pointsValue >= 0
-        && data.bluetoothPrinterAddress is string && data.bluetoothPrinterAddress.size() <= 250;
+        && data.bluetoothPrinterAddress is string && data.bluetoothPrinterAddress.size() <= 250
+        && (!('customReceiptLogoImg' in data) || data.customReceiptLogoImg == null || isNoDataUri(data.customReceiptLogoImg, 1000))
+        && (!('customReceiptHeaderLogoImg' in data) || data.customReceiptHeaderLogoImg == null || isNoDataUri(data.customReceiptHeaderLogoImg, 1000))
+        && (!('qrisStaticQrUrl' in data) || data.qrisStaticQrUrl == null || isNoDataUri(data.qrisStaticQrUrl, 1000))
+        && (!('branchPhone' in data) || data.branchPhone == null || (data.branchPhone is string && data.branchPhone.size() <= 40))
+        && (!('customReceiptHeader' in data) || data.customReceiptHeader == null || (data.customReceiptHeader is string && data.customReceiptHeader.size() <= 500))
+        && (!('customReceiptHeaderName' in data) || data.customReceiptHeaderName == null || (data.customReceiptHeaderName is string && data.customReceiptHeaderName.size() <= 200))
+        && (!('customReceiptFooter' in data) || data.customReceiptFooter == null || (data.customReceiptFooter is string && data.customReceiptFooter.size() <= 2000))
+        && (!('customReceiptPromo' in data) || data.customReceiptPromo == null || (data.customReceiptPromo is string && data.customReceiptPromo.size() <= 500))
+        && (!('qrisType' in data) || data.qrisType == null || (data.qrisType is string && data.qrisType.size() <= 20 && (data.qrisType == 'none' || data.qrisType == 'static' || data.qrisType == 'dynamic')))
+        && (!('qrisMerchantId' in data) || data.qrisMerchantId == null || (data.qrisMerchantId is string && data.qrisMerchantId.size() <= 120))
+        && (!('vercelTrackingUrl' in data) || data.vercelTrackingUrl == null || (data.vercelTrackingUrl is string && data.vercelTrackingUrl.size() <= 500))
+        && (!('accentColor' in data) || data.accentColor == null || (data.accentColor is string && data.accentColor.size() <= 30));
     }
 
     function isValidCustomerDoc(data) {
       return data.keys().hasAll(['id', 'name', 'phone', 'depositBalance', 'loyaltyPoints', 'createdAt'])
-        && data.id is string && data.id.size() <= 128
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
         && data.name is string && data.name.size() <= 150
         && data.phone is string && data.phone.size() <= 40
         && data.depositBalance is number && data.depositBalance >= 0
         && data.loyaltyPoints is number && data.loyaltyPoints >= 0
-        && data.createdAt is string && data.createdAt.size() <= 64;
+        && data.createdAt is string && data.createdAt.size() <= 64
+        && (!('address' in data) || data.address == null || (data.address is string && data.address.size() <= 500));
     }
 
     function isValidExpenseDoc(data) {
       return data.keys().hasAll(['id', 'description', 'category', 'amount', 'branchId', 'date', 'recordedBy'])
-        && data.id is string && data.id.size() <= 128
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
         && data.description is string && data.description.size() <= 500
         && data.category is string && data.category.size() <= 100
         && data.amount is number && data.amount >= 0
@@ -147,20 +228,23 @@ service cloud.firestore {
           'items', 'totalAmount', 'paymentMethod', 'paymentStatus', 'status',
           'createdAt', 'updatedAt'
         ])
-        && data.id is string && data.id.size() <= 128
-        && data.invoiceNumber is string && data.invoiceNumber.size() <= 80
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.invoiceNumber is string && data.invoiceNumber.size() > 0 && data.invoiceNumber.size() <= 80
         && data.customerId is string && data.customerId.size() <= 128
         && data.customerName is string && data.customerName.size() <= 150
         && data.customerPhone is string && data.customerPhone.size() <= 40
         && data.items is list && data.items.size() > 0 && data.items.size() <= 100
         && data.totalAmount is number && data.totalAmount >= 0
         && data.paymentMethod is string && data.paymentMethod.size() <= 40
-        && data.paymentStatus is string && (data.paymentStatus == 'Lunas' || data.paymentStatus == 'Belum Lunas' || data.paymentStatus == 'Bayar DP')
+        && data.paymentStatus is string && data.paymentStatus.size() <= 30 && (data.paymentStatus == 'Lunas' || data.paymentStatus == 'Belum Lunas' || data.paymentStatus == 'Bayar DP')
         && data.status is string && data.status.size() <= 60
-        && data.createdAt is string && data.createdAt.size() <= 64
-        && data.updatedAt is string && data.updatedAt.size() <= 64
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64
+        && (!('trackingToken' in data) || data.trackingToken == null || isValidTrackingToken(data.trackingToken))
+        && (!('rating' in data) || data.rating == null || (data.rating is number && data.rating >= 1 && data.rating <= 5))
+        && (!('feedback' in data) || data.feedback == null || (data.feedback is string && data.feedback.size() <= 300))
         && (!('completedAt' in data) || data.completedAt == null || (data.completedAt is string && data.completedAt.size() <= 64))
-        && (!('handoverMethod' in data) || data.handoverMethod == null || (data.handoverMethod == 'Diambil Langsung' || data.handoverMethod == 'Antar-Jemput'))
+        && (!('handoverMethod' in data) || data.handoverMethod == null || (data.handoverMethod is string && data.handoverMethod.size() <= 40 && (data.handoverMethod == 'Diambil Langsung' || data.handoverMethod == 'Antar-Jemput')))
         && (!('itemHandedOver' in data) || data.itemHandedOver == null || data.itemHandedOver is bool)
         && (!('handoverAt' in data) || data.handoverAt == null || (data.handoverAt is string && data.handoverAt.size() <= 64))
         && (!('handoverBy' in data) || data.handoverBy == null || (data.handoverBy is string && data.handoverBy.size() <= 150))
@@ -174,17 +258,20 @@ service cloud.firestore {
 
     function isValidAttendanceDoc(data) {
       return data.keys().hasAll(['id', 'userId', 'userName', 'branchId', 'checkIn', 'status'])
-        && data.id is string && data.id.size() <= 128
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
         && data.userId is string && data.userId.size() <= 128
         && data.userName is string && data.userName.size() <= 150
         && data.branchId is string && data.branchId.size() <= 128
         && data.checkIn is string && data.checkIn.size() <= 64
-        && data.status is string && (data.status == 'Hadir' || data.status == 'Selesai' || data.status == 'Ditolak');
+        && data.status is string && data.status.size() <= 20 && (data.status == 'Hadir' || data.status == 'Selesai' || data.status == 'Ditolak')
+        && (!('photoUrl' in data) || data.photoUrl == null || isNoDataUri(data.photoUrl, 1000))
+        && (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500))
+        && (!('reconciliationNotes' in data) || data.reconciliationNotes == null || (data.reconciliationNotes is string && data.reconciliationNotes.size() <= 500));
     }
 
     function isValidPushNotificationDoc(data) {
       return data.keys().hasAll(['id', 'title', 'body', 'createdAt', 'isRead'])
-        && data.id is string && data.id.size() <= 128
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
         && data.title is string && data.title.size() <= 200
         && data.body is string && data.body.size() <= 1000
         && data.createdAt is string && data.createdAt.size() <= 64
@@ -193,10 +280,85 @@ service cloud.firestore {
 
     function isValidTemplateDoc(data) {
       return data.keys().hasAll(['id', 'name', 'category', 'body'])
-        && data.id is string && data.id.size() <= 128
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
         && data.name is string && data.name.size() <= 150
         && data.category is string && data.category.size() <= 40
         && data.body is string && data.body.size() <= 5000;
+    }
+
+    function isValidAuditLogDoc(data) {
+      return data.keys().hasAll(['id', 'userId', 'userName', 'role', 'action', 'details', 'timestamp'])
+        && data.keys().hasOnly(['id', 'userId', 'userName', 'role', 'action', 'details', 'timestamp', 'branchId', 'targetId'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.userId is string && data.userId.size() <= 128
+        && data.userName is string && data.userName.size() <= 150
+        && data.role is string && data.role.size() <= 40
+        && data.action is string && data.action.size() <= 100
+        && data.details is string && data.details.size() <= 1000
+        && data.timestamp is string && data.timestamp.size() <= 64
+        && (!('branchId' in data) || (data.branchId is string && data.branchId.size() <= 128))
+        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128));
+    }
+
+    function isValidMediaAssetDoc(data) {
+      return data.keys().hasAll(['id', 'ownerUid', 'kind', 'mimeType', 'dataUrl', 'byteLength', 'updatedAt'])
+        && data.keys().hasOnly(['id', 'ownerUid', 'kind', 'mimeType', 'dataUrl', 'byteLength', 'updatedAt'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 160
+        && data.ownerUid is string && data.ownerUid.size() > 0 && data.ownerUid.size() <= 128
+        && data.kind is string && data.kind.size() <= 40
+        && data.mimeType is string && data.mimeType.size() <= 40 && data.mimeType in ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+        && data.dataUrl is string && data.dataUrl.size() > 0 && data.dataUrl.size() <= 700000
+        && data.dataUrl.matches('^data:image/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$')
+        && data.byteLength is number && data.byteLength > 0 && data.byteLength <= 700000
+        && data.updatedAt is string && data.updatedAt.size() <= 64;
+    }
+
+    function isValidTrackingSnapshotDoc(data) {
+      return data.keys().hasAll([
+          'token', 'orderId', 'ownerUid', 'invoiceNumber', 'status',
+          'paymentStatus', 'paymentMethod', 'totalAmount', 'itemsSummary',
+          'customerFirstName', 'outletName', 'branchName',
+          'estimatedCompletion', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'token', 'orderId', 'ownerUid', 'invoiceNumber', 'status',
+          'paymentStatus', 'paymentMethod', 'totalAmount', 'paidAmount', 'remainingAmount',
+          'itemsSummary', 'perfume', 'handoverMethod', 'itemHandedOver',
+          'customerFirstName', 'outletName', 'branchName', 'branchAddress',
+          'outletPhone', 'logoUrl', 'estimatedCompletion', 'createdAt',
+          'updatedAt', 'completedAt', 'rating', 'feedback'
+        ])
+        && !('customerPhone' in data)
+        && !('phone' in data)
+        && !('customerAddress' in data)
+        && !('address' in data)
+        && !('depositBalance' in data)
+        && isValidTrackingToken(data.token)
+        && data.orderId is string && data.orderId.size() > 0 && data.orderId.size() <= 128
+        && data.ownerUid is string && data.ownerUid.size() > 0 && data.ownerUid.size() <= 128
+        && data.invoiceNumber is string && data.invoiceNumber.size() > 0 && data.invoiceNumber.size() <= 80
+        && data.status is string && data.status.size() <= 60
+        && data.paymentStatus is string && data.paymentStatus.size() <= 30 && (data.paymentStatus == 'Lunas' || data.paymentStatus == 'Belum Lunas' || data.paymentStatus == 'Bayar DP')
+        && data.paymentMethod is string && data.paymentMethod.size() <= 40
+        && data.totalAmount is number && data.totalAmount >= 0
+        && data.itemsSummary is list && data.itemsSummary.size() <= 30
+        && data.customerFirstName is string && data.customerFirstName.size() <= 60
+        && data.outletName is string && data.outletName.size() <= 120
+        && data.branchName is string && data.branchName.size() <= 120
+        && data.estimatedCompletion is string && data.estimatedCompletion.size() <= 64
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64
+        && (!('logoUrl' in data) || isNoDataUri(data.logoUrl, 500))
+        && (!('rating' in data) || (data.rating is number && data.rating >= 1 && data.rating <= 5))
+        && (!('feedback' in data) || (data.feedback is string && data.feedback.size() <= 300));
+    }
+
+    function isValidTrackingRatingDoc(data) {
+      return data.keys().hasAll(['rating', 'feedback', 'createdAt'])
+        && data.keys().hasOnly(['rating', 'feedback', 'createdAt'])
+        && data.rating is int && data.rating >= 1 && data.rating <= 5
+        && data.feedback is string && data.feedback.size() <= 300
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64;
     }
 
     // =========================================================================
@@ -208,12 +370,84 @@ service cloud.firestore {
       allow get: if true;
     }
 
-    // Email mappings for multi-device synchronization (owner email -> ownerUid)
+    // Tokenized public customer tracking (?t=TOKEN) — get by exact >=128-bit token only, zero public list, zero PII
+    match /tracking/{token} {
+      allow get: if isValidTrackingToken(token);
+      allow list: if false;
+      allow create: if isValidTrackingToken(token)
+        && isValidTrackingSnapshotDoc(incoming())
+        && incoming().token == token
+        && isAuthorizedUsersDbMember(incoming().ownerUid)
+        && hasOperationalPermission(incoming().ownerUid, 'create_order');
+      allow update: if isValidTrackingToken(token)
+        && isValidTrackingSnapshotDoc(incoming())
+        && incoming().token == existing().token
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().invoiceNumber == existing().invoiceNumber
+        && isAuthorizedUsersDbMember(existing().ownerUid)
+        && hasOperationalPermission(existing().ownerUid, 'create_order');
+      allow delete: if isValidTrackingToken(token)
+        && resource != null
+        && isAuthorizedDeviceOwner(existing().ownerUid);
+
+      // Write-once customer rating per tracking token
+      match /rating/{ratingId} {
+        allow get: if isValidTrackingToken(token) && ratingId == 'customer';
+        allow list: if false;
+        allow create: if isValidTrackingToken(token)
+          && ratingId == 'customer'
+          && exists(/databases/$(database)/documents/tracking/$(token))
+          && isValidTrackingRatingDoc(incoming());
+        allow update, delete: if false;
+      }
+    }
+
+    // Free-Tier Firestore Media Vault for public outlet branding (logos, receipt header, static QRIS)
+    match /public_branding/{assetId} {
+      allow get: if isValidId(assetId);
+      allow list: if false;
+      allow create: if isValidId(assetId)
+        && isValidMediaAssetDoc(incoming())
+        && incoming().id == assetId
+        && isAuthorizedDeviceOwner(incoming().ownerUid);
+      allow update: if isValidId(assetId)
+        && isValidMediaAssetDoc(incoming())
+        && incoming().id == assetId
+        && incoming().ownerUid == existing().ownerUid
+        && isAuthorizedDeviceOwner(existing().ownerUid);
+      allow delete: if isValidId(assetId)
+        && resource != null
+        && isAuthorizedDeviceOwner(existing().ownerUid);
+    }
+
+    // Global staff directory for cashier Auth UID -> tenant owner resolution
+    match /staff_directory/{authUid} {
+      allow get: if isValidId(authUid) && isSignedIn() && (
+        request.auth.uid == authUid ||
+        (resource != null && isAuthorizedDeviceOwner(existing().ownerUid))
+      );
+      allow create: if isValidId(authUid)
+        && isValidStaffDirectoryDoc(incoming())
+        && incoming().authUid == authUid
+        && isAuthorizedDeviceOwner(incoming().ownerUid);
+      allow update: if isValidId(authUid)
+        && isValidStaffDirectoryDoc(incoming())
+        && incoming().authUid == existing().authUid
+        && incoming().ownerUid == existing().ownerUid
+        && isAuthorizedDeviceOwner(existing().ownerUid);
+      allow delete: if isValidId(authUid) && resource != null && isAuthorizedDeviceOwner(existing().ownerUid);
+    }
+
+    // Email mappings — readable and writable ONLY by the verified email owner (prevents UID enumeration)
     match /email_mappings/{email} {
-      allow get: if isSignedIn() && isValidEmailDocId(email);
+      allow get: if hasVerifiedEmail()
+        && isValidEmailDocId(email)
+        && request.auth.token.email.lower() == email;
+      allow list: if false;
       allow create, update: if hasVerifiedEmail()
         && isValidEmailDocId(email)
-        && email == request.auth.token.email.lower()
+        && request.auth.token.email.lower() == email
         && isValidEmailMapping(incoming())
         && incoming().uid == request.auth.uid;
     }
@@ -221,111 +455,178 @@ service cloud.firestore {
     // Root user database document
     match /users_db/{ownerUid} {
       allow get: if isValidId(ownerUid) && isAuthorizedUsersDbMember(ownerUid);
-      allow create, update: if isValidId(ownerUid) && isBootstrappedOwnerAdmin(ownerUid);
-      allow delete: if isValidId(ownerUid) && isOwner(ownerUid);
+      allow create, update: if isValidId(ownerUid) && isAuthorizedDeviceOwner(ownerUid);
+      allow delete: if isValidId(ownerUid) && isTenantOwner(ownerUid);
 
-      // Authorized linked device UIDs (managed strictly by owner/admin)
+      // Authoritative staff RBAC membership & permissions (managed strictly by owner)
+      match /members/{authUid} {
+        allow get: if isValidId(authUid) && (isAuthorizedDeviceOwner(ownerUid) || (isSignedIn() && request.auth.uid == authUid));
+        allow list: if isAuthorizedDeviceOwner(ownerUid);
+        allow create, update: if isValidId(authUid)
+          && isAuthorizedDeviceOwner(ownerUid)
+          && isValidMemberDoc(incoming())
+          && incoming().authUid == authUid;
+        allow delete: if isValidId(authUid) && isAuthorizedDeviceOwner(ownerUid);
+      }
+
+      // Username mapping within tenant
+      match /staff_usernames/{username} {
+        allow get: if isValidId(username) && isAuthorizedUsersDbMember(ownerUid);
+        allow list: if isAuthorizedDeviceOwner(ownerUid);
+        allow create, update: if isValidId(username)
+          && isAuthorizedDeviceOwner(ownerUid)
+          && isValidStaffUsernameDoc(incoming())
+          && incoming().ownerUid == ownerUid;
+        allow delete: if isValidId(username) && isAuthorizedDeviceOwner(ownerUid);
+      }
+
+      // Authorized linked device UIDs (managed by owner via OwnerDashboard UI)
       match /authorized_uids/{uid} {
-        allow get: if isValidId(uid) && (isBootstrappedOwnerAdmin(ownerUid) || (isSignedIn() && request.auth.uid == uid));
-        allow list: if isBootstrappedOwnerAdmin(ownerUid);
-        allow create, update: if isValidId(uid) && isBootstrappedOwnerAdmin(ownerUid) && isValidAuthorizedAccess(incoming());
-        allow delete: if isValidId(uid) && isBootstrappedOwnerAdmin(ownerUid);
+        allow get: if isValidId(uid) && (isAuthorizedDeviceOwner(ownerUid) || (isSignedIn() && request.auth.uid == uid));
+        allow list: if isAuthorizedDeviceOwner(ownerUid);
+        allow create, update: if isValidId(uid) && isAuthorizedDeviceOwner(ownerUid) && isValidAuthorizedAccess(incoming());
+        allow delete: if isValidId(uid) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Authorized linked device emails (managed strictly by owner/admin)
+      // Authorized linked device emails (managed by owner via OwnerDashboard UI)
       match /authorized_emails/{email} {
-        allow get: if isValidEmailDocId(email) && (isBootstrappedOwnerAdmin(ownerUid) || (hasVerifiedEmail() && request.auth.token.email.lower() == email));
-        allow list: if isBootstrappedOwnerAdmin(ownerUid);
-        allow create, update: if isValidEmailDocId(email) && isBootstrappedOwnerAdmin(ownerUid) && isValidAuthorizedAccess(incoming());
-        allow delete: if isValidEmailDocId(email) && isBootstrappedOwnerAdmin(ownerUid);
+        allow get: if isValidEmailDocId(email) && (isAuthorizedDeviceOwner(ownerUid) || (hasVerifiedEmail() && request.auth.token.email.lower() == email));
+        allow list: if isAuthorizedDeviceOwner(ownerUid);
+        allow create, update: if isValidEmailDocId(email) && isAuthorizedDeviceOwner(ownerUid) && isValidAuthorizedAccess(incoming());
+        allow delete: if isValidEmailDocId(email) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Staff / Kasir / Owner profile records
+      // Staff / Kasir / Owner profile records (strictly owner-managed, zero plaintext passwords)
       match /users/{userId} {
         allow get: if isValidId(userId) && isAuthorizedUsersDbMember(ownerUid);
         allow list: if isAuthorizedUsersDbMember(ownerUid);
-        allow create, update: if isValidId(userId) && isAuthorizedUsersDbMember(ownerUid) && isValidUserDoc(incoming());
-        allow delete: if isValidId(userId) && isAuthorizedUsersDbMember(ownerUid);
+        allow create, update: if isValidId(userId) && isAuthorizedDeviceOwner(ownerUid) && isValidUserDoc(incoming());
+        allow delete: if isValidId(userId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Branches (readable by tracking portal)
+      // Branches (private tenant read/list, owner-only writes)
       match /branches/{branchId} {
-        allow get: if isValidId(branchId);
-        allow list: if true;
-        allow create, update: if isValidId(branchId) && isAuthorizedUsersDbMember(ownerUid) && isValidBranchDoc(incoming());
-        allow delete: if isValidId(branchId) && isAuthorizedUsersDbMember(ownerUid);
+        allow get: if isValidId(branchId) && isAuthorizedUsersDbMember(ownerUid);
+        allow list: if isAuthorizedUsersDbMember(ownerUid);
+        allow create, update: if isValidId(branchId) && isAuthorizedDeviceOwner(ownerUid) && isValidBranchDoc(incoming());
+        allow delete: if isValidId(branchId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Services (readable by tracking portal)
+      // Services (private tenant read/list, owner-only writes)
       match /services/{serviceId} {
-        allow get: if isValidId(serviceId);
-        allow list: if true;
-        allow create, update: if isValidId(serviceId) && isAuthorizedUsersDbMember(ownerUid) && isValidServiceDoc(incoming());
-        allow delete: if isValidId(serviceId) && isAuthorizedUsersDbMember(ownerUid);
+        allow get: if isValidId(serviceId) && isAuthorizedUsersDbMember(ownerUid);
+        allow list: if isAuthorizedUsersDbMember(ownerUid);
+        allow create, update: if isValidId(serviceId) && isAuthorizedDeviceOwner(ownerUid) && isValidServiceDoc(incoming());
+        allow delete: if isValidId(serviceId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Perfumes (parfume collection, readable by tracking portal)
+      // Perfumes (private tenant read/list, owner-only writes)
       match /parfume/{perfumeId} {
-        allow get: if isValidId(perfumeId);
-        allow list: if true;
-        allow create, update: if isValidId(perfumeId) && isAuthorizedUsersDbMember(ownerUid) && isValidPerfumeDoc(incoming());
-        allow delete: if isValidId(perfumeId) && isAuthorizedUsersDbMember(ownerUid);
+        allow get: if isValidId(perfumeId) && isAuthorizedUsersDbMember(ownerUid);
+        allow list: if isAuthorizedUsersDbMember(ownerUid);
+        allow create, update: if isValidId(perfumeId) && isAuthorizedDeviceOwner(ownerUid) && isValidPerfumeDoc(incoming());
+        allow delete: if isValidId(perfumeId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // System settings (readable by tracking portal for brand/header)
+      // System settings (private tenant read/list, owner-only writes, zero base64 data URIs)
       match /settings/{settingId} {
-        allow get: if isValidId(settingId);
+        allow get: if isValidId(settingId) && isAuthorizedUsersDbMember(ownerUid);
         allow list: if isAuthorizedUsersDbMember(ownerUid);
-        allow create, update: if isValidId(settingId) && isAuthorizedUsersDbMember(ownerUid) && isValidSystemSettingsDoc(incoming());
-        allow delete: if isValidId(settingId) && isAuthorizedUsersDbMember(ownerUid);
+        allow create, update: if isValidId(settingId) && isAuthorizedDeviceOwner(ownerUid) && isValidSystemSettingsDoc(incoming());
+        allow delete: if isValidId(settingId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Orders (readable by customer tracking portal via ?owner=UID)
+      // Orders (strictly private to authorized tenant members; immutable id/invoiceNumber/createdAt; owner-only delete)
       match /orders/{orderId} {
-        allow get: if isValidId(orderId);
-        allow list: if true;
-        allow create, update: if isValidId(orderId) && isAuthorizedUsersDbMember(ownerUid) && isValidOrderDoc(incoming());
-        allow delete: if isValidId(orderId) && isAuthorizedUsersDbMember(ownerUid);
-      }
-
-      // Customers (readable by customer tracking portal via ?owner=UID)
-      match /customers/{customerId} {
-        allow get: if isValidId(customerId);
-        allow list: if true;
-        allow create, update: if isValidId(customerId) && isAuthorizedUsersDbMember(ownerUid) && isValidCustomerDoc(incoming());
-        allow delete: if isValidId(customerId) && isAuthorizedUsersDbMember(ownerUid);
-      }
-
-      // Expenses (strictly restricted to owner and authorized tenant devices)
-      match /expenses/{expenseId} {
-        allow get: if isValidId(expenseId) && isAuthorizedUsersDbMember(ownerUid);
+        allow get: if isValidId(orderId) && isAuthorizedUsersDbMember(ownerUid);
         allow list: if isAuthorizedUsersDbMember(ownerUid);
-        allow create, update: if isValidId(expenseId) && isAuthorizedUsersDbMember(ownerUid) && isValidExpenseDoc(incoming());
-        allow delete: if isValidId(expenseId) && isAuthorizedUsersDbMember(ownerUid);
+        allow create: if isValidId(orderId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && hasOperationalPermission(ownerUid, 'create_order')
+          && isValidOrderDoc(incoming())
+          && incoming().id == orderId;
+        allow update: if isValidId(orderId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && hasOperationalPermission(ownerUid, 'create_order')
+          && isValidOrderDoc(incoming())
+          && incoming().id == existing().id
+          && incoming().invoiceNumber == existing().invoiceNumber
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isValidId(orderId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Attendance records (strictly restricted to owner and authorized tenant devices)
+      // Customers (strictly private to authorized tenant members; owner-only delete)
+      match /customers/{customerId} {
+        allow get: if isValidId(customerId) && isAuthorizedUsersDbMember(ownerUid);
+        allow list: if isAuthorizedUsersDbMember(ownerUid);
+        allow create: if isValidId(customerId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && isValidCustomerDoc(incoming())
+          && incoming().id == customerId;
+        allow update: if isValidId(customerId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && isValidCustomerDoc(incoming())
+          && incoming().id == existing().id
+          && incoming().createdAt == existing().createdAt;
+        allow delete: if isValidId(customerId) && isAuthorizedDeviceOwner(ownerUid);
+      }
+
+      // Expenses (restricted by manage_expenses / view_reports permission)
+      match /expenses/{expenseId} {
+        allow get: if isValidId(expenseId) && (hasOperationalPermission(ownerUid, 'manage_expenses') || hasOperationalPermission(ownerUid, 'view_reports'));
+        allow list: if hasOperationalPermission(ownerUid, 'manage_expenses') || hasOperationalPermission(ownerUid, 'view_reports');
+        allow create, update: if isValidId(expenseId) && hasOperationalPermission(ownerUid, 'manage_expenses') && isValidExpenseDoc(incoming());
+        allow delete: if isValidId(expenseId) && hasOperationalPermission(ownerUid, 'manage_expenses');
+      }
+
+      // Attendance records (restricted by manage_attendance permission, zero base64 data URIs)
       match /attendance/{attendanceId} {
         allow get: if isValidId(attendanceId) && isAuthorizedUsersDbMember(ownerUid);
         allow list: if isAuthorizedUsersDbMember(ownerUid);
-        allow create, update: if isValidId(attendanceId) && isAuthorizedUsersDbMember(ownerUid) && isValidAttendanceDoc(incoming());
-        allow delete: if isValidId(attendanceId) && isAuthorizedUsersDbMember(ownerUid);
+        allow create, update: if isValidId(attendanceId) && hasOperationalPermission(ownerUid, 'manage_attendance') && isValidAttendanceDoc(incoming());
+        allow delete: if isValidId(attendanceId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Push notifications (strictly restricted to owner and authorized tenant devices)
+      // Tenant-private media assets (selfie absensi terkompresi)
+      match /media_assets/{assetId} {
+        allow get: if isValidId(assetId) && isAuthorizedUsersDbMember(ownerUid);
+        allow list: if isAuthorizedUsersDbMember(ownerUid);
+        allow create: if isValidId(assetId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && hasOperationalPermission(ownerUid, 'manage_attendance')
+          && isValidMediaAssetDoc(incoming())
+          && incoming().id == assetId
+          && incoming().ownerUid == ownerUid;
+        allow update: if isValidId(assetId)
+          && isAuthorizedDeviceOwner(ownerUid)
+          && isValidMediaAssetDoc(incoming())
+          && incoming().id == assetId
+          && incoming().ownerUid == ownerUid;
+        allow delete: if isValidId(assetId) && isAuthorizedDeviceOwner(ownerUid);
+      }
+
+      // Audit logs (create-only by authorized tenant members, readable by owner, never updated/deleted)
+      match /audit_logs/{logId} {
+        allow get: if isValidId(logId) && isAuthorizedDeviceOwner(ownerUid);
+        allow list: if isAuthorizedDeviceOwner(ownerUid);
+        allow create: if isValidId(logId) && isAuthorizedUsersDbMember(ownerUid) && isValidAuditLogDoc(incoming());
+        allow update, delete: if false;
+      }
+
+      // Push notifications (restricted to owner and authorized tenant members)
       match /push_notifications/{notificationId} {
         allow get: if isValidId(notificationId) && isAuthorizedUsersDbMember(ownerUid);
         allow list: if isAuthorizedUsersDbMember(ownerUid);
-        allow create, update: if isValidId(notificationId) && isAuthorizedUsersDbMember(ownerUid) && isValidPushNotificationDoc(incoming());
-        allow delete: if isValidId(notificationId) && isAuthorizedUsersDbMember(ownerUid);
+        allow create: if isValidId(notificationId) && isAuthorizedUsersDbMember(ownerUid) && isValidPushNotificationDoc(incoming());
+        allow update, delete: if isValidId(notificationId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // WhatsApp CRM templates (strictly restricted to owner and authorized tenant devices)
+      // WhatsApp CRM templates (owner-only writes)
       match /templates/{templateId} {
         allow get: if isValidId(templateId) && isAuthorizedUsersDbMember(ownerUid);
         allow list: if isAuthorizedUsersDbMember(ownerUid);
-        allow create, update: if isValidId(templateId) && isAuthorizedUsersDbMember(ownerUid) && isValidTemplateDoc(incoming());
-        allow delete: if isValidId(templateId) && isAuthorizedUsersDbMember(ownerUid);
+        allow create, update: if isValidId(templateId) && isAuthorizedDeviceOwner(ownerUid) && isValidTemplateDoc(incoming());
+        allow delete: if isValidId(templateId) && isAuthorizedDeviceOwner(ownerUid);
       }
     }
   }
