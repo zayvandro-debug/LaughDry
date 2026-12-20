@@ -318,6 +318,49 @@ export class LaundryService {
   }
 
   /**
+   * Fetch deleted orders (status == 'Dihapus') so "Riwayat Transaksi Dihapus"
+   * is always restored and never buried or excluded by active/completed queries.
+   */
+  static async getDeletedOrders(branchId?: string, maxLimit: number = 200): Promise<Order[]> {
+    const parent = getUserIdPath();
+    const path = `${parent}/orders`;
+    const safeLimit = Math.min(Math.max(1, maxLimit), 500);
+    try {
+      const colRef = collection(db, parent, 'orders');
+      let snapshot;
+      try {
+        const constraints: any[] = [];
+        if (branchId) {
+          constraints.push(where('branchId', '==', branchId));
+        }
+        constraints.push(where('status', '==', OrderStatus.DIHAPUS));
+        constraints.push(orderBy('createdAt', 'desc'));
+        constraints.push(limit(safeLimit));
+        snapshot = await getDocs(query(colRef, ...constraints));
+      } catch (err) {
+        console.warn("getDeletedOrders with orderBy failed, falling back to unordered fetch:", err);
+        const fallbackQ = branchId
+          ? query(colRef, where('branchId', '==', branchId), where('status', '==', OrderStatus.DIHAPUS))
+          : query(colRef, where('status', '==', OrderStatus.DIHAPUS));
+        snapshot = await getDocs(fallbackQ);
+      }
+      const orders: Order[] = [];
+      snapshot.forEach((d: any) => {
+        orders.push(d.data() as Order);
+      });
+      orders.sort((a, b) => {
+        const dateA = Date.parse(a.deletedAt || a.updatedAt || a.createdAt || '') || 0;
+        const dateB = Date.parse(b.deletedAt || b.updatedAt || b.createdAt || '') || 0;
+        return dateB - dateA;
+      });
+      return orders.slice(0, safeLimit);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, path);
+      return [];
+    }
+  }
+
+  /**
    * Date-range query for reports (never scans unbounded order history).
    */
   static async getOrdersByDateRange(

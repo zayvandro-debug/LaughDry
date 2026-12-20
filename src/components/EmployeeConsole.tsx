@@ -88,6 +88,11 @@ import {
 import { CURRENT_SCHEMA_VERSION } from '../domain/migration';
 import { FinancialLedgerService, buildJsonDiff } from '../services/financialLedgerService';
 import { auth } from '../lib/firebase';
+import {
+  createReceiptDividerTracker,
+  getSafeDividerColumns,
+  RECEIPT_DEFAULT_ELEMENTS,
+} from '../domain/receiptLayout';
 
 const getPerfumeEmoji = (name: string): string => {
   const norm = (name || '').toLowerCase();
@@ -501,7 +506,10 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   const [showInvoiceChoiceModal, setShowInvoiceChoiceModal] = useState(false);
   const [showThermalReceiptModal, setShowThermalReceiptModal] = useState(false);
   const [receiptTemplateMode, setReceiptTemplateMode] = useState<'full' | 'inti'>('full');
-  const [tempSpacing, setTempSpacing] = useState<number>(8);
+  const [tempSpacing, setTempSpacing] = useState<number>(() => {
+    const initial = LaughDryDatabase.getSettings();
+    return initial?.elementSpacing ?? 4;
+  });
 
   const [showTemplateChoiceModal, setShowTemplateChoiceModal] = useState<boolean>(false);
   const [isAutoPrintEnabled, setIsAutoPrintEnabled] = useState<boolean>(() => {
@@ -543,27 +551,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
   const generateTextReceipt = (invoice: Order, currentSettings: any, cUser: any, printMode: 'full' | 'inti' = 'full') => {
     let t = "";
-    const sep = "--------------------------------\n";
-    
+    const paperSize = Number(currentSettings?.paperSize) === 80 ? 80 : 58;
+    const width = paperSize === 80 ? 48 : 32;
+    const dividerCols = getSafeDividerColumns(paperSize);
+    const sep = centerAlignPrefix("-".repeat(dividerCols), width) + "\n";
+    const divider = createReceiptDividerTracker();
+    const emitDividerBefore = (blockId: string) => {
+      if (divider.shouldEmitBefore(blockId)) t += sep;
+    };
+    const emitDividerAfter = (blockId: string) => {
+      if (divider.shouldEmitAfter(blockId)) t += sep;
+    };
+
     const elements: any[] = (currentSettings.receiptElements?.length > 0)
       ? currentSettings.receiptElements
-      : [
-          { id: 'outlet_name', isVisible: true, isVisibleInti: true, showPrefix: true },
-          { id: 'invoice_number', isVisible: true, isVisibleInti: true, showPrefix: true },
-          { id: 'customer_name', isVisible: true, isVisibleInti: true, showPrefix: true },
-          { id: 'customer_phone', isVisible: true, isVisibleInti: false, showPrefix: true },
-          { id: 'order_date', isVisible: true, isVisibleInti: true, showPrefix: true },
-          { id: 'cashier_info', isVisible: true, isVisibleInti: false, showPrefix: true },
-          { id: 'order_status', isVisible: true, isVisibleInti: false, showPrefix: true },
-          { id: 'estimated_time', isVisible: true, isVisibleInti: false, showPrefix: true },
-          { id: 'perfume_fragrance', isVisible: true, isVisibleInti: false, showPrefix: true },
-          { id: 'item_list', isVisible: true, isVisibleInti: true, showPrefix: true },
-          { id: 'discount_info', isVisible: true, isVisibleInti: true, showPrefix: true },
-          { id: 'total_charge', isVisible: true, isVisibleInti: true, showPrefix: true },
-          { id: 'member_points', isVisible: true, isVisibleInti: false, showPrefix: true },
-          { id: 'footer_terms', isVisible: true, isVisibleInti: false, showPrefix: true },
-          { id: 'whatsapp_template', isVisible: true, isVisibleInti: false, showPrefix: true }
-        ];
+      : RECEIPT_DEFAULT_ELEMENTS;
 
     const isVisible = (el: any) => {
       if (printMode === 'inti') {
@@ -580,43 +582,51 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         case 'outlet_name': {
           const header = (currentSettings.customReceiptHeader || 'LAUGHDRY EXPRESS').toUpperCase();
           header.split('\n').forEach((line: string) => {
-            if (line.trim()) t += centerAlignPrefix(line.trim(), 32) + "\n";
+            if (line.trim()) t += centerAlignPrefix(line.trim(), width) + "\n";
           });
-          if (currentSettings.showBranchPhone) {
-            const phone = currentSettings.branchPhone || "0812-3456-7890";
-            t += centerAlignPrefix(`TELP BRANCH: ${phone}`, 32) + "\n";
+          if (currentSettings.branchAddress?.trim()) {
+            t += centerAlignPrefix(currentSettings.branchAddress.trim(), width) + "\n";
           }
-          t += sep;
+          if (currentSettings.showBranchPhone !== false && currentSettings.branchPhone?.trim()) {
+            t += centerAlignPrefix(`TELP BRANCH: ${currentSettings.branchPhone.trim()}`, width) + "\n";
+          }
+          divider.markContent();
+          emitDividerAfter('outlet_name');
           break;
         }
 
         case 'invoice_number': {
-          t += showPfx ? `Nota : ${invoice.invoiceNumber}\n` : `${invoice.invoiceNumber}\n`;
+          t += showPfx ? `Nota  : ${invoice.invoiceNumber}\n` : `${invoice.invoiceNumber}\n`;
+          divider.markContent();
           break;
         }
 
         case 'customer_name': {
-          t += showPfx ? `Cust : ${invoice.customerName}\n` : `${invoice.customerName}\n`;
+          t += showPfx ? `Cust  : ${invoice.customerName}\n` : `${invoice.customerName}\n`;
+          divider.markContent();
           break;
         }
 
         case 'customer_phone': {
           if (invoice.customerPhone && currentSettings.showCustomerPhoneInReceipt !== false) {
-            t += showPfx ? `Telp : ${invoice.customerPhone}\n` : `${invoice.customerPhone}\n`;
+            t += showPfx ? `Telp  : ${invoice.customerPhone}\n` : `${invoice.customerPhone}\n`;
+            divider.markContent();
           }
           break;
         }
 
         case 'order_date': {
           const dStr = new Date(invoice.createdAt).toLocaleDateString('id-ID');
-          t += showPfx ? `Tgl  : ${dStr}\n` : `${dStr}\n`;
+          t += showPfx ? `Tgl   : ${dStr}\n` : `${dStr}\n`;
+          divider.markContent();
           break;
         }
 
         case 'cashier_info': {
           if (currentSettings.showCashierNameInReceipt !== false) {
             const kasirName = cUser ? cUser.name : (invoice.cashierName || 'Kasir');
-            t += showPfx ? `Kasir: ${kasirName}\n` : `${kasirName}\n`;
+            t += showPfx ? `Kasir : ${kasirName}\n` : `${kasirName}\n`;
+            divider.markContent();
           }
           break;
         }
@@ -630,8 +640,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           if (invoice.status === OrderStatus.SELESAI || invoice.completedAt) {
             const doneDate = invoice.completedAt || invoice.updatedAt || invoice.createdAt;
             const doneStr = new Date(doneDate).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' });
-            t += showPfx ? `Seles: ${doneStr}\n` : `${doneStr}\n`;
+            t += showPfx ? `Selesai: ${doneStr}\n` : `${doneStr}\n`;
           }
+          divider.markContent();
           break;
         }
 
@@ -639,31 +650,33 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           if (currentSettings.showEstimatedCompletion !== false && invoice.estimatedCompletion) {
             const estStr = new Date(invoice.estimatedCompletion).toLocaleDateString('id-ID');
             t += showPfx ? `Estim : ${estStr}\n` : `${estStr}\n`;
+            divider.markContent();
           }
           break;
         }
 
         case 'perfume_fragrance': {
-          if (invoice.perfume) {
-            t += showPfx ? `Parfm: ${invoice.perfume}\n` : `${invoice.perfume}\n`;
+          if (invoice.perfume?.trim()) {
+            t += showPfx ? `Aroma : ${invoice.perfume.trim().toUpperCase()}\n` : `${invoice.perfume.trim().toUpperCase()}\n`;
+            divider.markContent();
           }
           break;
         }
 
         case 'item_list': {
-          t += sep;
+          emitDividerBefore('item_list');
           if (invoice.items && invoice.items.length > 0) {
             invoice.items.forEach((item: any) => {
               t += `${item.serviceName}\n`;
-              const qtyStr = `${item.quantity || item.qty} ${item.unit || 'Kg/Pcs'}`;
-              const priceStr = `Rp ${(item.price || 0).toLocaleString('id-ID')}`;
-              const subStr = `Rp ${(item.subtotal || item.amount || 0).toLocaleString('id-ID')}`;
-              t += justifyRowPrefix(`${qtyStr} x ${priceStr}`, subStr, 32) + "\n";
+              const qtyStr = `${item.billedQty ?? item.quantity ?? item.qty ?? 1} ${item.unit || 'Kg/Pcs'}`;
+              const priceStr = `Rp${toIntRupiah(item.price || 0).toLocaleString('id-ID')}`;
+              const subStr = `Rp${toIntRupiah(item.subtotal || item.amount || 0).toLocaleString('id-ID')}`;
+              t += justifyRowPrefix(`${qtyStr} x ${priceStr}`, subStr, width) + "\n";
             });
           } else {
-            t += justifyRowPrefix(`Layanan Laundry`, `Rp ${(invoice.totalAmount || 0).toLocaleString('id-ID')}`, 32) + "\n";
+            t += justifyRowPrefix(`Layanan Laundry`, `Rp${toIntRupiah(invoice.totalAmount || 0).toLocaleString('id-ID')}`, width) + "\n";
           }
-          t += sep;
+          divider.markContent();
           break;
         }
 
@@ -679,20 +692,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
             if (discLines.length > 0) {
               discLines.forEach((d: any) => {
                 const lbl = String(d.label || 'Diskon').slice(0, 18);
-                t += justifyRowPrefix(lbl, `-Rp ${toIntRupiah(d.amount).toLocaleString('id-ID')}`, 32) + "\n";
+                t += justifyRowPrefix(lbl, `-Rp${toIntRupiah(d.amount).toLocaleString('id-ID')}`, width) + "\n";
               });
               if (discLines.length > 1) {
-                t += justifyRowPrefix("Total Diskon", `-Rp ${totalDisc.toLocaleString('id-ID')}`, 32) + "\n";
+                t += justifyRowPrefix("Total Diskon", `-Rp${totalDisc.toLocaleString('id-ID')}`, width) + "\n";
               }
             } else {
-              t += justifyRowPrefix(invoice.discountNote || "Total Diskon", `-Rp ${totalDisc.toLocaleString('id-ID')}`, 32) + "\n";
+              t += justifyRowPrefix(invoice.discountNote || "Total Diskon", `-Rp${totalDisc.toLocaleString('id-ID')}`, width) + "\n";
             }
+            divider.markContent();
           }
           break;
         }
 
         case 'total_charge': {
-          const isLunasOrDP = invoice.paymentStatus === 'Lunas' || invoice.paymentStatus === 'Bayar DP';
+          emitDividerBefore('total_charge');
           const discLines = Array.isArray(invoice.discounts) && invoice.discounts.length > 0
             ? invoice.discounts.filter((d: any) => toIntRupiah(d?.amount) > 0)
             : [];
@@ -705,52 +719,55 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
             ? toIntRupiah(invoice.subtotal)
             : finalTotal + totalDisc;
           if (totalDisc > 0) {
-            t += justifyRowPrefix("Subtotal", `Rp ${subtotal.toLocaleString('id-ID')}`, 32) + "\n";
+            t += justifyRowPrefix("SUBTOTAL", `Rp${subtotal.toLocaleString('id-ID')}`, width) + "\n";
             if (!hasVisibleDiscountEl) {
               if (discLines.length > 0) {
                 discLines.forEach((d: any) => {
                   const lbl = String(d.label || 'Diskon').slice(0, 18);
-                  t += justifyRowPrefix(lbl, `-Rp ${toIntRupiah(d.amount).toLocaleString('id-ID')}`, 32) + "\n";
+                  t += justifyRowPrefix(lbl, `-Rp${toIntRupiah(d.amount).toLocaleString('id-ID')}`, width) + "\n";
                 });
               } else {
-                t += justifyRowPrefix(invoice.discountNote || "Total Diskon", `-Rp ${totalDisc.toLocaleString('id-ID')}`, 32) + "\n";
+                t += justifyRowPrefix(invoice.discountNote || "Total Diskon", `-Rp${totalDisc.toLocaleString('id-ID')}`, width) + "\n";
               }
             }
           }
-          t += justifyRowPrefix(showPfx ? "TOTAL BIAYA" : "TOTAL", `Rp ${finalTotal.toLocaleString('id-ID')}`, 32) + "\n";
-          if (isLunasOrDP && invoice.paymentMethod) {
-            t += justifyRowPrefix("Metode Bayar", invoice.paymentMethod, 32) + "\n";
-          }
-          t += justifyRowPrefix("Status Bayar", invoice.paymentStatus || 'Belum Lunas', 32) + "\n";
+          t += justifyRowPrefix(showPfx ? "TOTAL BIAYA" : "TOTAL", `Rp${finalTotal.toLocaleString('id-ID')}`, width) + "\n";
+          const dpVal = toIntRupiah(invoice.paidAmount ?? invoice.downPaymentAmount ?? 0);
+          const remaining = Math.max(0, toIntRupiah(invoice.remainingAmount ?? (finalTotal - dpVal)));
+          const paidStateText = invoice.paymentStatus === 'Lunas'
+            ? 'LUNAS (Rp0)'
+            : invoice.paymentStatus === 'Bayar DP'
+              ? `DP (Sisa Rp${remaining.toLocaleString('id-ID')})`
+              : `BILL (Rp${finalTotal.toLocaleString('id-ID')})`;
+          t += justifyRowPrefix(showPfx ? "PAID STATE" : "STATUS", paidStateText, width) + "\n";
           if (invoice.paymentStatus === 'Bayar DP') {
-            const dpVal = toIntRupiah(invoice.paidAmount ?? invoice.downPaymentAmount ?? 0);
-            const remaining = Math.max(0, toIntRupiah(invoice.remainingAmount ?? (finalTotal - dpVal)));
-            t += justifyRowPrefix("Bayar DP", `Rp ${dpVal.toLocaleString('id-ID')}`, 32) + "\n";
-            t += justifyRowPrefix("SISA TAGIHAN", `Rp ${remaining.toLocaleString('id-ID')}`, 32) + "\n";
+            t += justifyRowPrefix("Bayar DP", `Rp${dpVal.toLocaleString('id-ID')}`, width) + "\n";
+            t += justifyRowPrefix("SISA TAGIHAN", `Rp${remaining.toLocaleString('id-ID')}`, width) + "\n";
           }
-          if (currentSettings.showNotesInReceipt !== false && invoice.notes) {
-            t += `Catatan: "${invoice.notes}"\n`;
+          if (currentSettings.showNotesInReceipt !== false && invoice.notes?.trim()) {
+            t += `Notes: "${invoice.notes.trim()}"\n`;
           }
-          t += sep;
+          divider.markContent();
           break;
         }
 
         case 'member_points': {
           if (currentSettings.showPointsInReceipt !== false) {
             const pointsEarned = invoice.pointsEarned ?? Math.floor((invoice.totalAmount || 0) / 10000);
-            t += justifyRowPrefix(showPfx ? "Poin Member" : "", `+${pointsEarned} Poin`, 32) + "\n";
-            t += sep;
+            t += justifyRowPrefix(showPfx ? "POIN MEMBER" : "", `+${pointsEarned} Poin`, width) + "\n";
+            divider.markContent();
           }
           break;
         }
 
         case 'footer_terms': {
           if (currentSettings.showTermsInReceipt !== false) {
-            const footerText = currentSettings.customReceiptFooter || 'TERIMA KASIH ATAS KUNJUNGAN ANDA!\nSIMPAN STRUK INI SEBAGAI PENJAMIN';
+            emitDividerBefore('footer_terms');
+            const footerText = currentSettings.customReceiptFooter || 'TERIMA KASIH ATAS KUNJUNGAN ANDA!\nSIMPAN STRUK INI SEBAGAI BUKTI.';
             footerText.split('\n').forEach((line: string) => {
-              if (line.trim()) t += centerAlignPrefix(line.trim().toUpperCase(), 32) + "\n";
+              if (line.trim()) t += centerAlignPrefix(line.trim().toUpperCase(), width) + "\n";
             });
-            t += sep;
+            divider.markContent();
           }
           break;
         }
@@ -759,6 +776,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           const tmpls = LaughDryDatabase.getTemplates();
           const defaultTmpl = tmpls.find((tm: any) => tm.category === 'nota_layanan') || tmpls[0];
           if (defaultTmpl && defaultTmpl.body) {
+            emitDividerBefore('whatsapp_template');
             const totalDisc = toIntRupiah(invoice.totalDiscount || 0);
             const discountInfo =
               invoice.discounts && invoice.discounts.length > 0
@@ -788,17 +806,23 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
               .replace(/\{\{estimated_completion\}\}/g, estFormatted)
               .replace(/\{\{perfume\}\}/g, invoice.perfume || 'Biasa / Tanpa Parfum')
               .replace(/\{\{tracking_url\}\}/g, trackingUrl);
-            if (showPfx) t += centerAlignPrefix("PESAN WA / CRM", 32) + "\n";
+            if (showPfx) t += centerAlignPrefix("PESAN WA CRM / NOTA", width) + "\n";
             waBody.split('\n').forEach((line: string) => {
               if (line.trim()) t += line.trim() + "\n";
             });
-            t += sep;
+            divider.markContent();
           }
           break;
         }
 
         default: break;
       }
+    }
+
+    if (currentSettings.customReceiptPromo?.trim()) {
+      emitDividerBefore('promo_footer');
+      t += centerAlignPrefix(`PROMO: ${currentSettings.customReceiptPromo.trim()}`, width) + "\n";
+      divider.markContent();
     }
 
     t += "\n\n\n\n";
@@ -817,18 +841,24 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     return left + " ".repeat(spaces) + right;
   };
 
-  const printToBluetoothPrinter = async (receiptText: string) => {
+  const printToBluetoothPrinter = async (_receiptText?: string) => {
     try {
-      const savedAddress = localStorage.getItem('laughdry_printer_address') || settings.bluetoothPrinterAddress;
+      const latestSettings = LaughDryDatabase.getSettings();
+      const savedAddress = localStorage.getItem('laughdry_printer_address') || latestSettings.bluetoothPrinterAddress;
       const savedName = localStorage.getItem('laughdry_printer_name') || "Thermal Printer";
       const savedType = (localStorage.getItem('laughdry_connection_type') as ConnectionType) || 'bluetooth';
-      const savedPaperSize = (parseInt(localStorage.getItem('laughdry_paper_size') || '58') as PaperSize);
+      const configuredPaperSize = Number(latestSettings.paperSize) === 80 ? 80 : 58;
+      const savedPaperSize = (latestSettings.paperSize
+        ? configuredPaperSize
+        : (parseInt(localStorage.getItem('laughdry_paper_size') || '58') === 80 ? 80 : 58)) as PaperSize;
 
       if (!savedAddress && savedType === 'bluetooth') {
         showToast("⚠️ Mohon atur dan hubungkan printer bluetooth terlebih dahulu di pengaturan!");
         setShowBluetoothHelp(true);
         return;
       }
+
+      GlobalPrinterManager.setPaperSize(savedPaperSize);
 
       showToast("📤 Mempersiapkan data cetak ESC/POS...");
       
@@ -847,7 +877,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       }
 
       if (activeInvoice) {
-        await GlobalPrinterManager.printReceipt(activeInvoice, settings, currentUser.name);
+        await GlobalPrinterManager.printReceipt(activeInvoice, latestSettings, currentUser.name, receiptTemplateMode);
       } else {
         await GlobalPrinterManager.testPrint();
       }
@@ -1084,7 +1114,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   const [settings, setSettings] = useState<any>(LaughDryDatabase.getSettings());
 
   useEffect(() => {
-    if (settings?.elementSpacing !== undefined) {
+    if (showThermalReceiptModal) {
+      const fresh = LaughDryDatabase.getSettings();
+      setSettings(fresh);
+      setTempSpacing(fresh?.elementSpacing ?? 4);
+    } else if (settings?.elementSpacing !== undefined) {
       setTempSpacing(settings.elementSpacing);
     }
   }, [settings?.elementSpacing, showThermalReceiptModal]);
@@ -1139,6 +1173,18 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   useEffect(() => {
     setCompletedLimit(50);
   }, [completedSearchQuery, completedSelectedMonth, completedStartDate, completedEndDate, activeMenuTab, selesaiSubView]);
+
+  useEffect(() => {
+    if (activeMenuTab === 'transaksi_selesai' && selesaiSubView === 'deleted') {
+      LaughDryDatabase.loadDeletedOrders(200)
+        .then(() => {
+          setOrders(LaughDryDatabase.getOrders());
+        })
+        .catch((err) => {
+          console.warn('Gagal memuat ulang riwayat transaksi dihapus:', err);
+        });
+    }
+  }, [activeMenuTab, selesaiSubView]);
 
   useEffect(() => {
     return () => {
@@ -7658,10 +7704,16 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   <button
                     type="button"
                     onClick={() => {
-                      const updated = { ...settings, elementSpacing: tempSpacing };
-                      LaughDryDatabase.saveSettings(updated);
-                      setSettings(updated);
-                      showToast("💾 Jarak elemen disimpan sebagai template kustom!");
+                      if (currentUser.role === 'owner' || effectiveRole === 'owner') {
+                        const updated = { ...settings, elementSpacing: tempSpacing };
+                        LaughDryDatabase.saveSettings(updated);
+                        setSettings(updated);
+                        showToast("💾 Jarak elemen disimpan sebagai template owner!");
+                      } else {
+                        localStorage.setItem('laughdry_local_receipt_spacing', String(tempSpacing));
+                        setSettings((prev: any) => ({ ...prev, elementSpacing: tempSpacing }));
+                        showToast("ℹ️ Jarak elemen diterapkan lokal. Template utama diatur dari Dasbor Owner.");
+                      }
                     }}
                     className="bg-sky-500 hover:bg-sky-450 text-slate-950 font-black text-[9px] px-2 py-1 rounded transition whitespace-nowrap active:scale-95"
                   >
@@ -7673,26 +7725,12 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
             {/* Realistic 58mm/80mm POS physical viewport simulation */}
             {(() => {
-              const defaultStyles: {[key: string]: { fontSize: number, alignment: 'left' | 'center' | 'right', isBold: boolean, isVisible: boolean, showPrefix?: boolean, isItalic?: boolean, spacing?: number }} = {
-                outlet_name: { fontSize: 13, alignment: 'center', isBold: true, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                invoice_number: { fontSize: 11, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                customer_name: { fontSize: 13, alignment: 'left', isBold: true, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                customer_phone: { fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                order_date: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                cashier_info: { fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                order_status: { fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                estimated_time: { fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                perfume_fragrance: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                item_list: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                discount_info: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                total_charge: { fontSize: 12, alignment: 'right', isBold: true, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                member_points: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                footer_terms: { fontSize: 9, alignment: 'center', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                whatsapp_template: { fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: true, spacing: 4 }
-              };
+              const defaultStylesMap: Record<string, any> = Object.fromEntries(
+                RECEIPT_DEFAULT_ELEMENTS.map((el) => [el.id, el])
+              );
 
               const getElementStyle = (elementId: string) => {
-                const config = (settings.receiptElements || []).find((el: any) => el.id === elementId) || defaultStyles[elementId] || defaultStyles.invoice_number;
+                const config = (settings.receiptElements || []).find((el: any) => el.id === elementId) || defaultStylesMap[elementId] || defaultStylesMap.invoice_number;
                 const alignClass = config.alignment === 'center' ? 'text-center' : config.alignment === 'right' ? 'text-right' : 'text-left';
                 const weightClass = config.isBold ? 'font-black' : 'font-semibold';
                 const italicClass = config.isItalic ? 'italic' : '';
@@ -7706,14 +7744,15 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     ? (config.isVisible !== false && config.isVisibleInti !== false)
                     : (config.isVisible !== false),
                   showPrefix: config.showPrefix !== false,
-                  spacing: config.spacing !== undefined ? config.spacing : tempSpacing
+                  spacing: config.spacing !== undefined ? config.spacing : (settings.elementSpacing ?? 4)
                 };
               };
 
               const activeElements = settings.receiptElements && settings.receiptElements.length > 0
                 ? settings.receiptElements
-                : Object.keys(defaultStyles).map(id => ({ id, ...defaultStyles[id] }));
+                : RECEIPT_DEFAULT_ELEMENTS;
 
+              const divider = createReceiptDividerTracker();
               const paperWidthClass = settings.paperSize === 80 ? 'max-w-[320px]' : 'max-w-[245px]';
 
               return (
@@ -7746,7 +7785,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     const spacingStyle = elementIdx > 0 ? { marginTop: `${s.spacing}px` } : {};
 
                     switch (elementConfig.id) {
-                      case 'outlet_name':
+                      case 'outlet_name': {
+                        divider.markContent();
+                        const showDividerAfter = divider.shouldEmitAfter('outlet_name');
                         return (
                           <div key={elementConfig.id} style={{ ...spacingStyle }} className="space-y-0.5">
                             <div 
@@ -7757,21 +7798,32 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             >
                               {settings.customReceiptHeader || 'LAUGHDRY EXPRESS'}
                             </div>
-                            {settings.showBranchPhone && (
+                            {settings.branchAddress?.trim() && (
+                              <div 
+                                className="font-semibold text-black text-center text-[8.5px] leading-tight border border-transparent hover:border-black hover:bg-slate-100 p-0.5 rounded cursor-text"
+                                contentEditable={true}
+                                suppressContentEditableWarning={true}
+                              >
+                                {settings.branchAddress.trim()}
+                              </div>
+                            )}
+                            {settings.showBranchPhone !== false && settings.branchPhone?.trim() && (
                               <div 
                                 className="font-bold text-black text-center text-[8.5px] border border-transparent hover:border-black hover:bg-slate-100 p-0.5 rounded cursor-text"
                                 style={{ marginTop: `${tempSpacing / 2}px` }}
                                 contentEditable={true}
                                 suppressContentEditableWarning={true}
                               >
-                                TELP BRANCH: {settings.branchPhone || '0812-3456-7890'}
+                                TELP BRANCH: {settings.branchPhone.trim()}
                               </div>
                             )}
-                            <div className="border-t border-dashed border-black my-1"></div>
+                            {showDividerAfter && <div className="border-t border-dashed border-black my-1"></div>}
                           </div>
                         );
+                      }
 
                       case 'invoice_number':
+                        divider.markContent();
                         return (
                           <div 
                             key={elementConfig.id}
@@ -7785,6 +7837,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                         );
 
                       case 'order_date':
+                        divider.markContent();
                         return (
                           <div 
                             key={elementConfig.id}
@@ -7798,6 +7851,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                         );
 
                       case 'customer_name':
+                        divider.markContent();
                         return (
                           <div 
                             key={elementConfig.id}
@@ -7812,6 +7866,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
                       case 'customer_phone':
                         if (!settings.showCustomerPhoneInReceipt && settings.showCustomerPhoneInReceipt !== undefined) return null;
+                        divider.markContent();
                         return (
                           <div 
                             key={elementConfig.id}
@@ -7826,6 +7881,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
                       case 'cashier_info':
                         if (!settings.showCashierNameInReceipt && settings.showCashierNameInReceipt !== undefined) return null;
+                        divider.markContent();
                         return (
                           <div 
                             key={elementConfig.id}
@@ -7846,6 +7902,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                         const completedTs = (activeInvoice.status === OrderStatus.SELESAI || activeInvoice.completedAt)
                           ? new Date(activeInvoice.completedAt || activeInvoice.updatedAt || activeInvoice.createdAt).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' })
                           : null;
+                        divider.markContent();
                         return (
                           <div 
                             key={elementConfig.id}
@@ -7864,6 +7921,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
                       case 'estimated_time':
                         if (!settings.showEstimatedCompletion || !activeInvoice.estimatedCompletion) return null;
+                        divider.markContent();
                         return (
                           <div 
                             key={elementConfig.id}
@@ -7878,6 +7936,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
                       case 'perfume_fragrance':
                         if (!activeInvoice.perfume) return null;
+                        divider.markContent();
                         return (
                           <div 
                             key={elementConfig.id}
@@ -7890,10 +7949,12 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                           </div>
                         );
 
-                      case 'item_list':
+                      case 'item_list': {
+                        const showDividerBefore = divider.shouldEmitBefore('item_list');
+                        divider.markContent();
                         return (
                           <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
-                            <div className="border-t border-dashed border-black my-1"></div>
+                            {showDividerBefore && <div className="border-t border-dashed border-black my-1"></div>}
                             <div 
                               style={s.style} 
                               className={`space-y-2 border border-transparent hover:border-black hover:bg-slate-100 p-0.5 rounded cursor-text ${s.className}`}
@@ -7921,6 +7982,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             </div>
                           </div>
                         );
+                      }
 
                       case 'discount_info': {
                         const discLines = activeInvoice.discounts && activeInvoice.discounts.length > 0
@@ -7930,6 +7992,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                           ? discLines.reduce((acc, d) => acc + toIntRupiah(d.amount), 0)
                           : toIntRupiah(activeInvoice.totalDiscount || 0);
                         if (totalDisc <= 0) return null;
+                        divider.markContent();
                         return (
                           <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
                             <div
@@ -7964,6 +8027,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       }
 
                       case 'total_charge': {
+                        const showDividerBefore = divider.shouldEmitBefore('total_charge');
+                        divider.markContent();
                         const hasVisibleDiscountEl = activeElements.some((el: any) => el.id === 'discount_info' && getElementStyle('discount_info').isVisible);
                         const totalDisc = (activeInvoice.discounts && activeInvoice.discounts.length > 0)
                           ? activeInvoice.discounts.reduce((acc, d) => acc + toIntRupiah(d.amount), 0)
@@ -7973,7 +8038,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                           : toIntRupiah(activeInvoice.totalAmount) + totalDisc;
                         return (
                           <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
-                            <div className="border-t border-dashed border-black my-1"></div>
+                            {showDividerBefore && <div className="border-t border-dashed border-black my-1"></div>}
                             <div 
                               style={s.style} 
                               className={`space-y-1 text-black border border-transparent hover:border-black hover:bg-slate-100 p-0.5 rounded cursor-text ${s.className}`}
@@ -8028,7 +8093,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                 </div>
                               )}
                               {settings.showNotesInReceipt && activeInvoice.notes && (
-                                <div className="text-black italic text-[8.2px] mt-1 border-t border-black pt-1 text-left">
+                                <div className="text-black italic text-[8.2px] mt-1 border-t border-dotted border-black/40 pt-1 text-left">
                                   Notes: "{activeInvoice.notes}"
                                 </div>
                               )}
@@ -8039,6 +8104,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
                       case 'member_points':
                         if (!settings.showPointsInReceipt) return null;
+                        divider.markContent();
                         return (
                           <div 
                             key={elementConfig.id}
@@ -8058,11 +8124,13 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                           </div>
                         );
 
-                      case 'footer_terms':
+                      case 'footer_terms': {
                         if (!settings.showTermsInReceipt) return null;
+                        const showDividerBefore = divider.shouldEmitBefore('footer_terms');
+                        divider.markContent();
                         return (
                           <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
-                            <div className="border-t border-dashed border-black my-1"></div>
+                            {showDividerBefore && <div className="border-t border-dashed border-black my-1"></div>}
                             <div 
                               style={s.style} 
                               className={`whitespace-pre-line leading-tight text-black border border-transparent hover:border-black hover:bg-slate-100 p-0.5 rounded cursor-text ${s.className}`}
@@ -8076,8 +8144,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             </div>
                           </div>
                         );
+                      }
 
                       case 'whatsapp_template': {
+                        const showDividerBefore = divider.shouldEmitBefore('whatsapp_template');
+                        divider.markContent();
                         const defaultTmpl = (templates && templates.length > 0)
                           ? (templates.find(t => t.category === 'nota_layanan') || templates[0])
                           : null;
@@ -8112,7 +8183,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
                         return (
                           <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
-                            <div className="border-t border-dashed border-black my-1"></div>
+                            {showDividerBefore && <div className="border-t border-dashed border-black my-1"></div>}
                             <div 
                               style={s.style} 
                               className={`p-1.5 border border-dashed border-black/50 rounded cursor-text ${s.className}`}
@@ -8138,81 +8209,83 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   })}
 
                   {/* CUSTOM RECEIPT PROMOTIONAL FOOTER BLOCK */}
-                  {settings.customReceiptPromo && (
-                    <div className="border-t border-dashed border-black mt-2 pt-1.5">
-                      <div 
-                        className="text-center font-black text-[9px] text-black uppercase tracking-wide leading-tight bg-slate-100 p-1.5 rounded border border-dashed border-black cursor-text"
-                        contentEditable={true}
-                        suppressContentEditableWarning={true}
-                      >
-                        📣 PROMO: {settings.customReceiptPromo}
+                  {settings.customReceiptPromo?.trim() && (() => {
+                    const showDividerBefore = divider.shouldEmitBefore('promo_footer');
+                    divider.markContent();
+                    return (
+                      <div className="w-full mt-1.5">
+                        {showDividerBefore && <div className="border-t border-dashed border-black my-1.5"></div>}
+                        <div 
+                          className="text-center font-black text-[9px] text-black uppercase tracking-wide leading-tight bg-slate-100 p-1.5 rounded border border-dashed border-black cursor-text"
+                          contentEditable={true}
+                          suppressContentEditableWarning={true}
+                        >
+                          PROMO: {settings.customReceiptPromo.trim()}
+                        </div>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
 
                   {/* QRIS PAYMENT AUTOPRINT ON RECEIPT */}
-                  {settings.qrisType && settings.qrisType !== 'none' && (
-                    <div className="border-t border-dashed border-black pt-2 flex flex-col items-center mt-2">
-                      <span className="text-[7.5px] font-black text-black tracking-wider">
-                        {settings.qrisType === 'static' ? 'SCAN QRIS STATIS' : 'SCAN QRIS DINAMIS'}
-                      </span>
-                      {settings.qrisMerchantId && (
-                        <span className="text-[6px] text-black font-mono tracking-wider mb-1">
-                          NMID: {settings.qrisMerchantId}
-                        </span>
-                      )}
-                      
-                      <div className="p-1 bg-white border border-black rounded flex flex-col items-center shadow-xs">
-                        {settings.qrisType === 'static' && settings.qrisStaticQrUrl ? (
-                          <CloudImage 
-                            src={settings.qrisStaticQrUrl} 
-                            alt="QRIS Static QR"
-                            className="w-16 h-16 object-contain filter grayscale contrast-200"
-                          />
-                        ) : (
-                          <svg viewBox="0 0 100 100" className="w-16 h-16 text-black bg-white p-0.5">
-                            <rect x="0" y="0" width="10" height="10" fill="currentColor" />
-                            <rect x="2" y="2" width="6" height="6" fill="white" />
-                            <rect x="3" y="3" width="4" height="4" fill="currentColor" />
-                            <rect x="90" y="0" width="10" height="10" fill="currentColor" />
-                            <rect x="92" y="2" width="6" height="6" fill="white" />
-                            <rect x="93" y="3" width="4" height="4" fill="currentColor" />
-                            <rect x="0" y="90" width="10" height="10" fill="currentColor" />
-                            <rect x="2" y="92" width="6" height="6" fill="white" />
-                            <rect x="3" y="93" width="4" height="4" fill="currentColor" />
-                            <rect x="20" y="5" width="15" height="4" fill="currentColor" />
-                            <text x="50" y="25" fill="currentColor" fontSize="8" fontWeight="bold" textAnchor="middle">QRIS</text>
-                            <rect x="15" y="15" width="4" height="20" fill="currentColor" />
-                            <rect x="40" y="30" width="25" height="5" fill="currentColor" />
-                            <rect x="75" y="12" width="8" height="30" fill="currentColor" />
-                            <rect x="22" y="45" width="12" height="12" fill="currentColor" />
-                            <rect x="50" y="40" width="10" height="25" fill="currentColor" />
-                            <rect x="10" y="65" width="25" height="6" fill="currentColor" />
-                            <rect x="45" y="70" width="30" height="8" fill="currentColor" />
-                            <rect x="80" y="60" width="12" height="12" fill="currentColor" />
-                            <rect x="15" y="80" width="15" height="5" fill="currentColor" />
-                            <rect x="90" y="45" width="6" height="20" fill="currentColor" />
-                            <rect x="42" y="42" width="16" height="16" fill="white" rx="1" />
-                            <text x="50" y="53" fill="currentColor" fontSize="7" fontWeight="black" textAnchor="middle">Q</text>
-                          </svg>
-                        )}
+                  {settings.qrisType && settings.qrisType !== 'none' && (() => {
+                    const showDividerBefore = divider.shouldEmitBefore('qris_block');
+                    divider.markContent();
+                    return (
+                      <div className="w-full mt-1.5">
+                        {showDividerBefore && <div className="border-t border-dashed border-black my-1.5"></div>}
+                        <div className="pt-1 flex flex-col items-center">
+                          <span className="text-[7.5px] font-black text-black tracking-wider">
+                            {settings.qrisType === 'static' ? 'SCAN QRIS STATIS' : 'SCAN QRIS DINAMIS'}
+                          </span>
+                          {settings.qrisMerchantId && (
+                            <span className="text-[6px] text-black font-mono tracking-wider mb-1">
+                              NMID: {settings.qrisMerchantId}
+                            </span>
+                          )}
+                          
+                          <div className="p-1 bg-white border border-black rounded flex flex-col items-center shadow-xs">
+                            {settings.qrisType === 'static' && settings.qrisStaticQrUrl ? (
+                              <CloudImage 
+                                src={settings.qrisStaticQrUrl} 
+                                alt="QRIS Static QR"
+                                className="w-16 h-16 object-contain filter grayscale contrast-200"
+                              />
+                            ) : (
+                              <svg viewBox="0 0 100 100" className="w-16 h-16 text-black bg-white p-0.5">
+                                <rect x="0" y="0" width="10" height="10" fill="currentColor" />
+                                <rect x="2" y="2" width="6" height="6" fill="white" />
+                                <rect x="3" y="3" width="4" height="4" fill="currentColor" />
+                                <rect x="90" y="0" width="10" height="10" fill="currentColor" />
+                                <rect x="92" y="2" width="6" height="6" fill="white" />
+                                <rect x="93" y="3" width="4" height="4" fill="currentColor" />
+                                <rect x="0" y="90" width="10" height="10" fill="currentColor" />
+                                <rect x="2" y="92" width="6" height="6" fill="white" />
+                                <rect x="3" y="93" width="4" height="4" fill="currentColor" />
+                                <rect x="20" y="5" width="15" height="4" fill="currentColor" />
+                                <text x="50" y="25" fill="currentColor" fontSize="8" fontWeight="bold" textAnchor="middle">QRIS</text>
+                                <rect x="15" y="15" width="4" height="20" fill="currentColor" />
+                                <rect x="40" y="30" width="25" height="5" fill="currentColor" />
+                                <rect x="75" y="12" width="8" height="30" fill="currentColor" />
+                                <rect x="22" y="45" width="12" height="12" fill="currentColor" />
+                                <rect x="50" y="40" width="10" height="25" fill="currentColor" />
+                                <rect x="10" y="65" width="25" height="6" fill="currentColor" />
+                                <rect x="45" y="70" width="30" height="8" fill="currentColor" />
+                                <rect x="80" y="60" width="12" height="12" fill="currentColor" />
+                                <rect x="15" y="80" width="15" height="5" fill="currentColor" />
+                                <rect x="90" y="45" width="6" height="20" fill="currentColor" />
+                                <rect x="42" y="42" width="16" height="16" fill="white" rx="1" />
+                                <text x="50" y="53" fill="currentColor" fontSize="7" fontWeight="black" textAnchor="middle">Q</text>
+                              </svg>
+                            )}
+                          </div>
+                          
+                          <span className="text-[5.5px] font-extrabold tracking-wider mt-1 text-black uppercase leading-none text-center">
+                            {settings.qrisType === 'static' ? 'Merchant: LAUGHDRY EXPRESS' : 'API DYNAMIC VERIFIED'}
+                          </span>
+                        </div>
                       </div>
-                      
-                      <span className="text-[5.5px] font-extrabold tracking-wider mt-1 text-black uppercase leading-none text-center">
-                        {settings.qrisType === 'static' ? 'Merchant: LAUGHDRY EXPRESS' : 'API DYNAMIC VERIFIED'}
-                      </span>
-                    </div>
-                  )}
-
-                  {/* QR Code tracking */}
-                  <div className="border-t border-dashed border-black pt-2 flex flex-col items-center mt-2">
-                    <span className="text-[6.5px] font-extrabold tracking-wider text-black uppercase">
-                      SCAN NOTA LACAK PESANAN
-                    </span>
-                    <span className="text-[5.5px] text-black font-mono">
-                      {activeInvoice.invoiceNumber}
-                    </span>
-                  </div>
+                    );
+                  })()}
                 </div>
               );
             })()}

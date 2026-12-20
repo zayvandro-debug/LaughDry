@@ -38,6 +38,7 @@ import {
   onSnapshot,
   query,
   where,
+  limit,
   waitForAuthReady,
   type QueryDocumentSnapshot,
 } from '../lib/firebase';
@@ -396,6 +397,39 @@ export class LaughDryDatabase {
     }
   }
 
+  public static async loadDeletedOrders(maxLimit: number = 200): Promise<Order[]> {
+    if (this.isFirebaseQuotaExceeded()) {
+      return this.getOrders().filter((o) => o.status === OrderStatus.DIHAPUS);
+    }
+    const branchId = this.resolveActiveBranchScope();
+    if (this.isBranchScopeMissingForCashier(branchId)) {
+      return [];
+    }
+    try {
+      const deletedRemote = await LaundryService.getDeletedOrders(branchId, maxLimit);
+      const validDeleted = deletedRemote
+        .filter((o) => this.isValidOrder(o))
+        .map((o) => migrateOrderToV2(o));
+      if (validDeleted.length > 0) {
+        const current = this.getOrders();
+        const { saveIds, deleteIds } = this.getPendingIdsForType('order');
+        const merged = mergeRecordsByUpdatedAt(validDeleted, current, saveIds, deleteIds);
+        merged.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+        if (this.hasListChanged(current, merged)) {
+          this.saveKey('orders', merged);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('laughdry_orders_updated'));
+            window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+          }
+        }
+      }
+      return validDeleted;
+    } catch (err) {
+      SyncMonitorService.recordError('sync.deletedOrders', err);
+      return this.getOrders().filter((o) => o.status === OrderStatus.DIHAPUS);
+    }
+  }
+
   public static async loadArchivedOrdersPage(reset: boolean = false, pageSize: number = 50): Promise<{
     loadedCount: number;
     hasMore: boolean;
@@ -704,14 +738,18 @@ export class LaughDryDatabase {
       let syncedOrders: Order[] = [];
       if (!missingBranchScope) {
         try {
-          const [activeOrders, completedPage] = await Promise.all([
+          const [activeOrders, completedPage, deletedOrders] = await Promise.all([
             LaundryService.getActiveOrders(branchScope),
             LaundryService.getCompletedOrdersPage({ branchId: branchScope, pageSize: 50 }),
+            LaundryService.getDeletedOrders(branchScope, 200).catch((err) => {
+              SyncMonitorService.recordError('sync.deletedOrders', err);
+              return [] as Order[];
+            }),
           ]);
           this.completedCursor = completedPage.lastDoc;
           this.completedHasMore = completedPage.hasMore;
 
-          const remoteCombined = [...activeOrders, ...completedPage.orders]
+          const remoteCombined = [...activeOrders, ...completedPage.orders, ...deletedOrders]
             .filter(o => this.isValidOrder(o))
             .map(o => migrateOrderToV2(o));
 
@@ -1515,10 +1553,15 @@ export class LaughDryDatabase {
     }
     return settings;
   }
-  public static saveSettings(data: SystemSettings) {
-    const clean = sanitizeSettingsForFirestore(data);
+  public static saveSettings(data: SystemSettings, options?: { skipQueueSync?: boolean }) {
+    const clean = sanitizeSettingsForFirestore({
+      ...data,
+      updatedAt: new Date().toISOString(),
+    } as SystemSettings);
     this.saveKey('settings', clean);
-    this.queueSync('settings', 'save', 'system', clean);
+    if (!options?.skipQueueSync) {
+      this.queueSync('settings', 'save', 'system', clean);
+    }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('laughdry_settings_updated', { detail: clean }));
       window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
@@ -2158,6 +2201,43 @@ export class LaughDryDatabase {
           this.handleRealtimeError(error, "orders");
         });
         this.unsubscribes.push(unsubOrders);
+
+        // 1b. Realtime listener khusus Riwayat Transaksi Dihapus (bounded limit 200)
+        // agar data terhapus tidak pernah hilang dari UI maupun antar perangkat.
+        const deletedOrdersQuery = cashierBranchScope
+          ? query(
+              collection(db, parent, 'orders'),
+              where('branchId', '==', cashierBranchScope),
+              where('status', '==', OrderStatus.DIHAPUS),
+              limit(200)
+            )
+          : query(
+              collection(db, parent, 'orders'),
+              where('status', '==', OrderStatus.DIHAPUS),
+              limit(200)
+            );
+        const unsubDeletedOrders = this.safeOnSnapshot(deletedOrdersQuery, (snapshot) => {
+          const list: Order[] = [];
+          snapshot.forEach((docSnap: any) => {
+            list.push(migrateOrderToV2(docSnap.data() as Order));
+          });
+          const mockOrderIds = ['ord-1001', 'ord-1002', 'ord-1003', 'ord-1004', 'ord-1005'];
+          const deletedRemote = list.filter(o => !mockOrderIds.includes(o.id) && this.isValidOrder(o));
+          const currentLocal = this.loadKey<Order[]>('orders', []);
+          const { saveIds, deleteIds } = this.getPendingIdsForType('order');
+          const mergedList = mergeRecordsByUpdatedAt(deletedRemote, currentLocal, saveIds, deleteIds)
+            .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+          if (this.hasListChanged(currentLocal, mergedList)) {
+            this.saveKey('orders', mergedList);
+            window.dispatchEvent(new CustomEvent('laughdry_orders_updated'));
+            window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+            window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
+          }
+        }, (error) => {
+          this.handleRealtimeError(error, "deleted_orders");
+        });
+        this.unsubscribes.push(unsubDeletedOrders);
       }
 
       // 2. Listen to customers (merge per-document, jangan timpa pending writes)
@@ -2279,14 +2359,16 @@ export class LaughDryDatabase {
         this.unsubscribes.push(unsubAttendance);
       }
 
-      // 8. Listen to settings
+      // 8. Listen to settings (always merge defaults so receiptElements stay synchronized across Owner & Kasir)
       const unsubSettings = this.safeOnSnapshot(doc(db, parent, 'settings', 'system'), (snapshot) => {
         if (snapshot.exists()) {
-          const s = snapshot.data() as SystemSettings;
+          const rawRemote = snapshot.data() as SystemSettings;
+          const mergedSettings: SystemSettings = { ...INITIAL_SETTINGS, ...rawRemote };
           const currentLocal = this.loadKey<SystemSettings | null>('settings', null);
-          if (JSON.stringify(currentLocal) !== JSON.stringify(s)) {
-            this.saveKey('settings', s);
-            window.dispatchEvent(new CustomEvent('laughdry_settings_updated', { detail: s }));
+          if (JSON.stringify(currentLocal) !== JSON.stringify(mergedSettings)) {
+            this.saveKey('settings', mergedSettings);
+            const normalized = this.getSettings();
+            window.dispatchEvent(new CustomEvent('laughdry_settings_updated', { detail: normalized }));
             window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
             window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
           }

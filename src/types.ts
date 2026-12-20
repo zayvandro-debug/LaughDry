@@ -268,6 +268,9 @@ export interface SystemSettings {
   carrierBagDiscountPercent?: number; // Default: 5
   minKiloanBillingKg?: number; // Default: 3
   bluetoothPrinterAddress: string;
+  paperSize?: 58 | 80;
+  branchName?: string;
+  branchAddress?: string;
   branchPhone?: string;
   showNotesInReceipt?: boolean;
   showPointsInReceipt?: boolean;
@@ -295,6 +298,7 @@ export interface SystemSettings {
   qrisStaticQrUrl?: string;
   vercelTrackingUrl?: string;
   accentColor?: string;
+  updatedAt?: string;
 }
 
 export interface SettingsVersion {

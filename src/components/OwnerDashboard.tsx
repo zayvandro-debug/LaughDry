@@ -16,6 +16,7 @@ import {
 } from '../services/staffAuthService';
 import { migrateLegacyAccountsToFirebaseAuth, MigrationSummary } from '../services/authMigration';
 import { sanitizeUserForStorage, staffEmailForUsername } from '../utils/rbac';
+import { createReceiptDividerTracker, RECEIPT_DEFAULT_ELEMENTS } from '../domain/receiptLayout';
 import {
   TrendingUp,
   TrendingDown,
@@ -409,6 +410,8 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [templates, setTemplates] = useState<WhatsAppTemplate[]>([]);
   const [settings, setSettings] = useState(LaughDryDatabase.getSettings());
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
   const [settingsSaveStatus, setSettingsSaveStatus] = useState<'idle' | 'saving' | 'saved' | 'error'>('saved');
   const [settingsHistory, setSettingsHistory] = useState<SettingsVersion[]>(LaughDryDatabase.getSettingsHistory());
   const [newVersionNote, setNewVersionNote] = useState<string>('');
@@ -2483,9 +2486,14 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
   };
 
   const handleSettingsPatch = (patch: Partial<SystemSettings>) => {
-    const updated = { ...settings, ...patch };
+    const updated = {
+      ...settingsRef.current,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    } as SystemSettings;
+    settingsRef.current = updated;
     setSettingsSaveStatus('saving');
-    LaughDryDatabase.saveSettings(updated);
+    LaughDryDatabase.saveSettings(updated, { skipQueueSync: true });
     setSettings(updated);
 
     LaundryService.saveSettings(updated)
@@ -2494,6 +2502,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
       })
       .catch((err) => {
         console.error("Gagal save settings ke Firestore secara langsung:", err);
+        LaughDryDatabase.queueSync('settings', 'save', 'system', updated);
         setSettingsSaveStatus('error');
       });
   };
@@ -7897,6 +7906,11 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                       };
                     };
 
+                    const divider = createReceiptDividerTracker();
+                    const previewElements = settings.receiptElements && settings.receiptElements.length > 0
+                      ? settings.receiptElements
+                      : RECEIPT_DEFAULT_ELEMENTS;
+
                     return (
                       <div className="space-y-1 science-receipt-text select-none w-full">
                         {/* Header logo (fallback ke logoUrl utama jika header logo kosong) */}
@@ -7911,22 +7925,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                         )}
 
                         {/* Dynamics */}
-                        {(settings.receiptElements || [
-                          { id: 'outlet_name', label: 'Nama Outlet / Cabang', fontSize: 13, alignment: 'center', isBold: true, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'invoice_number', label: 'Nomor Nota Transaksi', fontSize: 11, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'customer_name', label: 'Nama Lengkap Pelanggan', fontSize: 13, alignment: 'left', isBold: true, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'customer_phone', label: 'Nomor HP Pelanggan', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'order_date', label: 'Tanggal Transaksi', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'cashier_info', label: 'Informasi Kasir', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'order_status', label: 'Status Pembayaran', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'estimated_time', label: 'Estimasi Ambil Cucian', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'perfume_fragrance', label: 'Aroma Parfum Terpilih', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'item_list', label: 'Daftar Cucian & Harga', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'discount_info', label: 'Informasi Diskon', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'total_charge', label: 'Total Tagihan Biaya', fontSize: 12, alignment: 'right', isBold: true, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'member_points', label: 'Poin Member', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'footer_terms', label: 'Catatan & Ucapan Terima Kasih', fontSize: 9, alignment: 'center', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 }
-                        ]).map((elementConfig: any, elementIdx: number) => {
+                        {previewElements.map((elementConfig: any, elementIdx: number) => {
                           const s = getElementStyle(elementConfig.id);
                           if (!s.isVisible) return null;
 
@@ -7935,7 +7934,9 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                           const activeClass = active ? 'ring-2 ring-rose-500 bg-rose-50/30' : 'hover:bg-slate-100/80 hover:ring-1 hover:ring-rose-350';
 
                           switch (elementConfig.id) {
-                            case 'outlet_name':
+                            case 'outlet_name': {
+                              divider.markContent();
+                              const showDividerAfter = divider.shouldEmitAfter('outlet_name');
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="space-y-1">
                                   <div 
@@ -7946,15 +7947,23 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                   >
                                     {settings.customReceiptHeader || 'LAUGHDRY EXPRESS'}
                                   </div>
-                                  {settings.showBranchPhone && (
+                                  {settings.branchAddress && (
+                                    <div className="text-slate-600 text-center text-[8px] leading-tight">
+                                      {settings.branchAddress}
+                                    </div>
+                                  )}
+                                  {settings.showBranchPhone !== false && (
                                     <div className="font-bold text-slate-700 text-center text-[8px] mb-1">
                                       TELP BRANCH: {settings.branchPhone || '0812-3456-7890'}
                                     </div>
                                   )}
+                                  {showDividerAfter && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
                                 </div>
                               );
+                            }
 
                             case 'invoice_number':
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -7968,6 +7977,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                               );
 
                             case 'order_date':
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -7981,6 +7991,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                               );
 
                             case 'customer_name':
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -7995,6 +8006,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
 
                             case 'customer_phone':
                               if (!settings.showCustomerPhoneInReceipt) return null;
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8009,6 +8021,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
 
                             case 'cashier_info':
                               if (!settings.showCashierNameInReceipt) return null;
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8022,6 +8035,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                               );
 
                             case 'order_status':
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8036,6 +8050,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
 
                             case 'estimated_time':
                               if (!settings.showEstimatedCompletion) return null;
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8049,6 +8064,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                               );
 
                             case 'perfume_fragrance':
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8061,10 +8077,12 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                 </div>
                               );
 
-                            case 'item_list':
+                            case 'item_list': {
+                              const showDividerBefore = divider.shouldEmitBefore('item_list');
+                              divider.markContent();
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
-                                  <div className="border-t border-dashed border-slate-400 my-2"></div>
+                                  {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
                                   <div 
                                     style={s.style} 
                                     onClick={() => setExpandedElementId('item_list')}
@@ -8090,8 +8108,10 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                   </div>
                                 </div>
                               );
+                            }
 
                             case 'discount_info':
+                              divider.markContent();
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
                                   <div
@@ -8112,10 +8132,12 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                 </div>
                               );
 
-                            case 'total_charge':
+                            case 'total_charge': {
+                              const showDividerBefore = divider.shouldEmitBefore('total_charge');
+                              divider.markContent();
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
-                                  <div className="border-t border-dashed border-slate-400 my-2"></div>
+                                  {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
                                   <div 
                                     onClick={() => setExpandedElementId('total_charge')}
                                     className={`cursor-pointer transition-all duration-150 rounded ${activeClass}`}
@@ -8147,7 +8169,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                         )}
                                       </div>
                                       {settings.showNotesInReceipt && (
-                                        <div className="text-slate-650 italic text-[8.2px] mt-1 border-t border-slate-100 pt-1 text-left">
+                                        <div className="text-slate-650 italic text-[8.2px] mt-1 pt-1 text-left">
                                           Notes: "Wanginya dibanyakin ya kak, trims"
                                         </div>
                                       )}
@@ -8155,9 +8177,11 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                   </div>
                                 </div>
                               );
+                            }
 
                             case 'member_points':
                               if (!settings.showPointsInReceipt) return null;
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8177,11 +8201,13 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                 </div>
                               );
 
-                            case 'footer_terms':
+                            case 'footer_terms': {
                               if (!settings.showTermsInReceipt) return null;
+                              const showDividerBefore = divider.shouldEmitBefore('footer_terms');
+                              divider.markContent();
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
-                                  <div className="border-t border-dashed border-slate-400 my-2"></div>
+                                  {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
                                   <div 
                                     onClick={() => setExpandedElementId('footer_terms')}
                                     className={`cursor-pointer transition-all duration-150 rounded ${activeClass}`}
@@ -8196,11 +8222,14 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                   </div>
                                 </div>
                               );
+                            }
 
-                            case 'whatsapp_template':
+                            case 'whatsapp_template': {
+                              const showDividerBefore = divider.shouldEmitBefore('whatsapp_template');
+                              divider.markContent();
                               return (
                                 <div key={elementConfig.id} style={{ ...s.style, ...spacingStyle }} className="w-full">
-                                  <div className="border-t border-dashed border-slate-400 my-1.5"></div>
+                                  {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
                                   <div 
                                     onClick={() => setExpandedElementId('whatsapp_template')}
                                     className={`cursor-pointer transition-all duration-150 rounded p-1.5 ${s.className} ${activeClass} bg-emerald-50/50 border border-dashed border-emerald-300`}
@@ -8222,42 +8251,44 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                   </div>
                                 </div>
                               );
+                            }
 
                             default:
                               return null;
                           }
                         })}
 
-
-
-
-
                         {/* CUSTOM RECEIPT PROMOTIONAL FOOTER BLOCK */}
-                        {settings.customReceiptPromo && (
-                          <>
-                            <div className="border-t border-dashed border-slate-400 my-2 pt-1.5">
+                        {settings.customReceiptPromo && (() => {
+                          const showDividerBefore = divider.shouldEmitBefore('promo_footer');
+                          divider.markContent();
+                          return (
+                            <div className="w-full">
+                              {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
                               <div className="text-center font-black text-[9px] text-rose-600 uppercase tracking-wide leading-tight bg-rose-50 p-1.5 rounded-lg border border-dashed border-rose-200">
                                 PROMO: {settings.customReceiptPromo}
                               </div>
                             </div>
-                          </>
-                        )}
-
-
+                          );
+                        })()}
 
                         {/* QRIS PAYMENT AUTOPRINT ON RECEIPT */}
-                        {settings.qrisType && settings.qrisType !== 'none' && (
-                          <div className="border-t border-dashed border-slate-400 my-2 pt-2 flex flex-col items-center animate-fade-in">
-                            <span className="text-[7.5px] font-black text-slate-800 tracking-wider">
-                              {settings.qrisType === 'static' ? 'SCAN QRIS STATIS' : 'SCAN QRIS DINAMIS'}
-                            </span>
-                            {settings.qrisMerchantId && (
-                              <span className="text-[6px] text-slate-500 font-mono tracking-wider mb-1">
-                                NMID: {settings.qrisMerchantId}
-                              </span>
-                            )}
-                            
-                            <div className="p-1 bg-white border border-slate-350 rounded flex flex-col items-center shadow-xs">
+                        {settings.qrisType && settings.qrisType !== 'none' && (() => {
+                          const showDividerBefore = divider.shouldEmitBefore('qris_block');
+                          divider.markContent();
+                          return (
+                            <div className="w-full">
+                              {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
+                              <div className="pt-1 flex flex-col items-center animate-fade-in">
+                                <span className="text-[7.5px] font-black text-slate-800 tracking-wider">
+                                  {settings.qrisType === 'static' ? 'SCAN QRIS STATIS' : 'SCAN QRIS DINAMIS'}
+                                </span>
+                                {settings.qrisMerchantId && (
+                                  <span className="text-[6px] text-slate-500 font-mono tracking-wider mb-1">
+                                    NMID: {settings.qrisMerchantId}
+                                  </span>
+                                )}
+                                <div className="p-1 bg-white border border-slate-350 rounded flex flex-col items-center shadow-xs">
                               {settings.qrisType === 'static' && settings.qrisStaticQrUrl ? (
                                 <CloudImage 
                                   src={settings.qrisStaticQrUrl} 
@@ -8301,7 +8332,9 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                               {settings.qrisType === 'static' ? 'Merchant: LAUGHDRY EXPRESS' : 'API DYNAMIC VERIFIED'}
                             </span>
                           </div>
-                        )}
+                            </div>
+                          );
+                        })()}
 
 
                       </div>
@@ -8492,6 +8525,11 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                       };
                     };
 
+                    const divider = createReceiptDividerTracker();
+                    const previewElements = settings.receiptElements && settings.receiptElements.length > 0
+                      ? settings.receiptElements
+                      : RECEIPT_DEFAULT_ELEMENTS;
+
                     return (
                       <div className="space-y-1 science-receipt-text w-full">
                         {/* Header logo (fallback ke logoUrl utama jika header logo kosong) */}
@@ -8506,29 +8544,16 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                         )}
 
                         {/* Dynamics */}
-                        {(settings.receiptElements || [
-                          { id: 'outlet_name', label: 'Nama Outlet / Cabang', fontSize: 13, alignment: 'center', isBold: true, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'invoice_number', label: 'Nomor Nota Transaksi', fontSize: 11, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'customer_name', label: 'Nama Lengkap Pelanggan', fontSize: 13, alignment: 'left', isBold: true, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'customer_phone', label: 'Nomor HP Pelanggan', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'order_date', label: 'Tanggal Transaksi', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'cashier_info', label: 'Informasi Kasir', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'order_status', label: 'Status Pembayaran', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'estimated_time', label: 'Estimasi Ambil Cucian', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'perfume_fragrance', label: 'Aroma Parfum Terpilih', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'item_list', label: 'Daftar Cucian & Harga', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'discount_info', label: 'Informasi Diskon', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'total_charge', label: 'Total Tagihan Biaya', fontSize: 12, alignment: 'right', isBold: true, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'member_points', label: 'Poin Member', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
-                          { id: 'footer_terms', label: 'Catatan & Ucapan Terima Kasih', fontSize: 9, alignment: 'center', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 }
-                        ]).map((elementConfig: any, elementIdx: number) => {
+                        {previewElements.map((elementConfig: any, elementIdx: number) => {
                           const s = getElementStyle(elementConfig.id);
                           if (!s.isVisible) return null;
 
                           const spacingStyle = elementIdx > 0 ? { marginTop: `${s.spacing}px` } : {};
 
                           switch (elementConfig.id) {
-                            case 'outlet_name':
+                            case 'outlet_name': {
+                              divider.markContent();
+                              const showDividerAfter = divider.shouldEmitAfter('outlet_name');
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="space-y-1">
                                   <div 
@@ -8537,15 +8562,23 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                   >
                                     {settings.customReceiptHeader || 'LAUGHDRY EXPRESS'}
                                   </div>
-                                  {settings.showBranchPhone && (
+                                  {settings.branchAddress && (
+                                    <div className="text-slate-600 text-center text-[8px] leading-tight">
+                                      {settings.branchAddress}
+                                    </div>
+                                  )}
+                                  {settings.showBranchPhone !== false && (
                                     <div className="font-bold text-slate-700 text-center text-[8px] mb-1">
                                       TELP BRANCH: {settings.branchPhone || '0812-3456-7890'}
                                     </div>
                                   )}
+                                  {showDividerAfter && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
                                 </div>
                               );
+                            }
 
                             case 'invoice_number':
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8557,6 +8590,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                               );
 
                             case 'order_date':
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8568,6 +8602,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                               );
 
                             case 'customer_name':
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8580,6 +8615,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
 
                             case 'customer_phone':
                               if (!settings.showCustomerPhoneInReceipt) return null;
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8592,6 +8628,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
 
                             case 'cashier_info':
                               if (!settings.showCashierNameInReceipt) return null;
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8603,6 +8640,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                               );
 
                             case 'order_status':
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8615,6 +8653,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
 
                             case 'estimated_time':
                               if (!settings.showEstimatedCompletion) return null;
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8626,6 +8665,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                               );
 
                             case 'perfume_fragrance':
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8636,10 +8676,12 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                 </div>
                               );
 
-                            case 'item_list':
+                            case 'item_list': {
+                              const showDividerBefore = divider.shouldEmitBefore('item_list');
+                              divider.markContent();
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
-                                  <div className="border-t border-dashed border-slate-400 my-2"></div>
+                                  {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
                                   <div 
                                     style={s.style} 
                                     className="p-0.5"
@@ -8663,8 +8705,10 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                   </div>
                                 </div>
                               );
+                            }
 
                             case 'discount_info':
+                              divider.markContent();
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
                                   <div style={s.style} className={`space-y-0.5 text-slate-900 p-0.5 ${s.className}`}>
@@ -8679,10 +8723,12 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                 </div>
                               );
 
-                            case 'total_charge':
+                            case 'total_charge': {
+                              const showDividerBefore = divider.shouldEmitBefore('total_charge');
+                              divider.markContent();
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
-                                  <div className="border-t border-dashed border-slate-400 my-2"></div>
+                                  {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
                                   <div 
                                     style={s.style} 
                                     className="p-0.5"
@@ -8713,7 +8759,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                         )}
                                       </div>
                                       {settings.showNotesInReceipt && (
-                                        <div className="text-slate-650 italic text-[8.2px] mt-1 border-t border-slate-100 pt-1 text-left">
+                                        <div className="text-slate-650 italic text-[8.2px] mt-1 pt-1 text-left">
                                           Notes: "Wanginya dibanyakin ya kak, trims"
                                         </div>
                                       )}
@@ -8721,9 +8767,11 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                   </div>
                                 </div>
                               );
+                            }
 
                             case 'member_points':
                               if (!settings.showPointsInReceipt) return null;
+                              divider.markContent();
                               return (
                                 <div 
                                   key={elementConfig.id}
@@ -8741,11 +8789,13 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                 </div>
                               );
 
-                            case 'footer_terms':
+                            case 'footer_terms': {
                               if (!settings.showTermsInReceipt) return null;
+                              const showDividerBefore = divider.shouldEmitBefore('footer_terms');
+                              divider.markContent();
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
-                                  <div className="border-t border-dashed border-slate-400 my-2"></div>
+                                  {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
                                   <div 
                                     style={s.style} 
                                     className="p-0.5"
@@ -8759,39 +8809,71 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                   </div>
                                 </div>
                               );
+                            }
+
+                            case 'whatsapp_template': {
+                              const showDividerBefore = divider.shouldEmitBefore('whatsapp_template');
+                              divider.markContent();
+                              return (
+                                <div key={elementConfig.id} style={{ ...s.style, ...spacingStyle }} className="w-full">
+                                  {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
+                                  <div className={`rounded p-1.5 ${s.className} bg-emerald-50/50 border border-dashed border-emerald-300`}>
+                                    {s.showPrefix && (
+                                      <div className="text-[8px] font-black uppercase text-emerald-800 mb-0.5 tracking-wider">
+                                        [PESAN WA CRM / NOTA]:
+                                      </div>
+                                    )}
+                                    <div className="text-slate-800 leading-tight whitespace-pre-line text-[8.5px]">
+                                      {(templates && templates.length > 0 ? templates[0].body : 'Halo {{customer_name}}, terima kasih telah mempercayakan cucian Anda di LaughDry! Cek status cucian: {{tracking_url}}')
+                                        .replace(/\{\{customer_name\}\}/g, 'Budi Hartono')
+                                        .replace(/\{\{invoice_number\}\}/g, 'LD-20260604-0012')
+                                        .replace(/\{\{discount_info\}\}/g, 'Diskon Tas 5%: -Rp 3.000')
+                                        .replace(/\{\{total_amount\}\}/g, 'Rp 56.000')
+                                        .replace(/\{\{tracking_url\}\}/g, 'https://laughdry.web.app/track')}
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+                            }
 
                             default:
                               return null;
                           }
                         })}
 
-
-
                         {/* Custom promos */}
-                        {settings.customReceiptPromo && (
-                          <div className="border-t border-dashed border-slate-400 my-2 pt-1.5">
-                            <div className="text-center font-black text-[9px] text-rose-600 uppercase tracking-wide leading-tight bg-rose-50 p-1.5 rounded-lg border border-dashed border-rose-200">
-                              PROMO: {settings.customReceiptPromo}
+                        {settings.customReceiptPromo && (() => {
+                          const showDividerBefore = divider.shouldEmitBefore('promo_footer');
+                          divider.markContent();
+                          return (
+                            <div className="w-full">
+                              {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
+                              <div className="text-center font-black text-[9px] text-rose-600 uppercase tracking-wide leading-tight bg-rose-50 p-1.5 rounded-lg border border-dashed border-rose-200">
+                                PROMO: {settings.customReceiptPromo}
+                              </div>
                             </div>
-                          </div>
-                        )}
-
-
+                          );
+                        })()}
 
                         {/* QRIS section */}
-                        {settings.qrisType && settings.qrisType !== 'none' && (
-                          <div className="border-t border-dashed border-slate-400 my-2 pt-2 flex flex-col items-center">
-                            <span className="text-[7.5px] font-black text-slate-800 tracking-wider">
-                              {settings.qrisType === 'static' ? 'SCAN QRIS STATIS' : 'SCAN QRIS DINAMIS'}
-                            </span>
-                            {settings.qrisMerchantId && (
-                              <span className="text-[6px] text-slate-500 font-mono tracking-wider mb-1 font-bold">
-                                NMID: {settings.qrisMerchantId}
-                              </span>
-                            )}
-                            <div className="p-1 bg-white border border-slate-300 rounded flex flex-col items-center">
-                              {settings.qrisType === 'static' && settings.qrisStaticQrUrl ? (
-                                <CloudImage src={settings.qrisStaticQrUrl} alt="QRIS Static QR" className="w-16 h-16 object-contain" />
+                        {settings.qrisType && settings.qrisType !== 'none' && (() => {
+                          const showDividerBefore = divider.shouldEmitBefore('qris_block');
+                          divider.markContent();
+                          return (
+                            <div className="w-full">
+                              {showDividerBefore && <div className="border-t border-dashed border-slate-400 my-1.5"></div>}
+                              <div className="pt-1 flex flex-col items-center">
+                                <span className="text-[7.5px] font-black text-slate-800 tracking-wider">
+                                  {settings.qrisType === 'static' ? 'SCAN QRIS STATIS' : 'SCAN QRIS DINAMIS'}
+                                </span>
+                                {settings.qrisMerchantId && (
+                                  <span className="text-[6px] text-slate-500 font-mono tracking-wider mb-1 font-bold">
+                                    NMID: {settings.qrisMerchantId}
+                                  </span>
+                                )}
+                                <div className="p-1 bg-white border border-slate-300 rounded flex flex-col items-center">
+                                  {settings.qrisType === 'static' && settings.qrisStaticQrUrl ? (
+                                    <CloudImage src={settings.qrisStaticQrUrl} alt="QRIS Static QR" className="w-16 h-16 object-contain" />
                               ) : (
                                 <svg viewBox="0 0 100 100" className="w-16 h-16 text-slate-900 bg-white p-0.5">
                                   <rect x="0" y="0" width="10" height="10" fill="currentColor" />
@@ -8812,7 +8894,9 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                               )}
                             </div>
                           </div>
-                        )}
+                            </div>
+                          );
+                        })()}
                       </div>
                     );
                   })()}
