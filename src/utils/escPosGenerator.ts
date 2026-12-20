@@ -22,8 +22,10 @@ export interface ReceiptData {
   items: ReceiptItem[];
   paymentMethod: string;
   paymentStatus: string;
+  subtotal?: number;
   totalAmount: number;
   discount?: number;
+  discountLines?: string[];
   tax?: number;
   finalAmount?: number;
   notes?: string;
@@ -170,24 +172,26 @@ export function convertJsonToEscPos(data: ReceiptData): Uint8Array {
 
   // 5. Totals (Right-aligned)
   write(ESC_POS_COMMANDS.ALIGN_LEFT);
-  const totalLabel = "TOTAL AKHIR";
-  const formattedTotal = `Rp${data.totalAmount.toLocaleString('id-ID')}`;
-  
-  write(ESC_POS_COMMANDS.BOLD_ON);
-  writeLine(formatKeyValue(totalLabel, formattedTotal));
-  write(ESC_POS_COMMANDS.BOLD_OFF);
+  if (data.subtotal !== undefined && data.subtotal !== data.totalAmount) {
+    writeLine(formatKeyValue("Subtotal", `Rp${data.subtotal.toLocaleString('id-ID')}`));
+  }
 
-  if (data.discount && data.discount > 0) {
+  if (data.discountLines && data.discountLines.length > 0) {
+    data.discountLines.forEach(line => {
+      writeLine(line.slice(0, 32));
+    });
+  } else if (data.discount && data.discount > 0) {
     writeLine(formatKeyValue("Diskon", `-Rp${data.discount.toLocaleString('id-ID')}`));
   }
   if (data.tax && data.tax > 0) {
     writeLine(formatKeyValue("Pajak", `Rp${data.tax.toLocaleString('id-ID')}`));
   }
-  if (data.finalAmount && data.finalAmount !== data.totalAmount) {
-    write(ESC_POS_COMMANDS.BOLD_ON);
-    writeLine(formatKeyValue("Total Bayar", `Rp${data.finalAmount.toLocaleString('id-ID')}`));
-    write(ESC_POS_COMMANDS.BOLD_OFF);
-  }
+
+  const totalLabel = "TOTAL AKHIR";
+  const effectiveFinal = data.finalAmount !== undefined ? data.finalAmount : data.totalAmount;
+  write(ESC_POS_COMMANDS.BOLD_ON);
+  writeLine(formatKeyValue(totalLabel, `Rp${effectiveFinal.toLocaleString('id-ID')}`));
+  write(ESC_POS_COMMANDS.BOLD_OFF);
 
   // Divider
   writeLine("-".repeat(32));
@@ -233,16 +237,39 @@ export function uint8ArrayToBase64(arr: Uint8Array): string {
  * Maps standard Order model to structured ReceiptData format
  */
 export function mapOrderToReceiptData(order: any, settings: any, cashierName: string): ReceiptData {
-  const items: ReceiptItem[] = (order.items || []).map((item: any) => ({
-    name: item.serviceName || item.name || "Layanan Laundry",
-    qty: item.quantity,
-    price: item.price,
-    subtotal: item.subtotal,
-  }));
+  const items: ReceiptItem[] = (order.items || []).map((item: any) => {
+    const actualQty = item.actualQty !== undefined ? item.actualQty : item.quantity;
+    const billedQty = item.billedQty !== undefined ? item.billedQty : item.quantity;
+    const qtyLabel =
+      actualQty !== billedQty ? `${actualQty}kg (ditagih ${billedQty})` : billedQty;
+    return {
+      name: item.serviceName || item.name || "Layanan Laundry",
+      qty: qtyLabel,
+      price: Math.round(Number(item.price) || 0),
+      subtotal: Math.round(Number(item.subtotal) || 0),
+    };
+  });
 
-  const discount = order.pointsRedeemed ? order.pointsRedeemed * 100 : 0; // standard mapping if any
-  const total = order.totalAmount;
-  const finalAmount = total - discount;
+  const discounts: Array<{ label?: string; type?: string; amount?: number }> = Array.isArray(order.discounts)
+    ? order.discounts
+    : [];
+  const totalDiscount =
+    order.totalDiscount !== undefined
+      ? Math.round(Number(order.totalDiscount) || 0)
+      : discounts.reduce((sum, d) => sum + Math.round(Number(d.amount) || 0), 0);
+  const discountLines = discounts
+    .filter((d) => (Number(d.amount) || 0) > 0)
+    .map((d) =>
+      formatKeyValue(
+        String(d.label || d.type || "Diskon").slice(0, 18),
+        `-Rp${Math.round(Number(d.amount) || 0).toLocaleString('id-ID')}`
+      )
+    );
+  const total = Math.round(Number(order.total ?? order.totalAmount) || 0);
+  const subtotal =
+    order.subtotal !== undefined
+      ? Math.round(Number(order.subtotal) || 0)
+      : total + totalDiscount;
 
   return {
     outletName: settings.customReceiptHeader || "LAUGHDRY EXPRESS",
@@ -262,9 +289,11 @@ export function mapOrderToReceiptData(order: any, settings: any, cashierName: st
     items,
     paymentMethod: order.paymentMethod || "Cash",
     paymentStatus: order.paymentStatus || "Belum Lunas",
+    subtotal,
     totalAmount: total,
-    discount: discount > 0 ? discount : undefined,
-    finalAmount: finalAmount,
+    discount: totalDiscount > 0 ? totalDiscount : undefined,
+    discountLines: discountLines.length > 0 ? discountLines : undefined,
+    finalAmount: total,
     notes: order.notes || undefined,
     footerMessage: settings.customReceiptFooter || undefined,
   };

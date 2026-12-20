@@ -8,7 +8,7 @@ import {
   initializeTestEnvironment,
   RulesTestEnvironment,
 } from '@firebase/rules-unit-testing';
-import { doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, collection } from 'firebase/firestore';
+import { doc, getDoc, getDocs, setDoc, updateDoc, deleteDoc, collection, query, where } from 'firebase/firestore';
 
 const PROJECT_ID = 'laughdry-security-test';
 const OWNER_UID = 'zx5lJzqww8Z3n6pYZO6lsYTeDxD3';
@@ -387,9 +387,9 @@ describe('Firestore Security Rules (Fase 2 + Free-Tier Media Vault)', () => {
   });
 
   // 11-20: Staff / Cashier RBAC
-  it('11. Kasir aktif dengan izin create_order dapat membaca orders, customers, branches, services, dan settings', async () => {
+  it('11. Kasir aktif dengan izin create_order dapat membaca orders (terfilter cabang sendiri), customers, branches, services, dan settings', async () => {
     const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
-    await assertSucceeds(getDocs(collection(db, `users_db/${OWNER_UID}/orders`)));
+    await assertSucceeds(getDocs(query(collection(db, `users_db/${OWNER_UID}/orders`), where('branchId', '==', 'br-1'))));
     await assertSucceeds(getDocs(collection(db, `users_db/${OWNER_UID}/customers`)));
     await assertSucceeds(getDocs(collection(db, `users_db/${OWNER_UID}/branches`)));
     await assertSucceeds(getDocs(collection(db, `users_db/${OWNER_UID}/services`)));
@@ -455,9 +455,9 @@ describe('Firestore Security Rules (Fase 2 + Free-Tier Media Vault)', () => {
     );
   });
 
-  it('17. Kasir DENGAN izin manage_expenses dapat membaca, menulis, & menghapus expenses', async () => {
+  it('17. Kasir DENGAN izin manage_expenses dapat membaca (cabang sendiri), menulis, & menghapus expenses', async () => {
     const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
-    await assertSucceeds(getDocs(collection(db, `users_db/${OWNER_UID}/expenses`)));
+    await assertSucceeds(getDocs(query(collection(db, `users_db/${OWNER_UID}/expenses`), where('branchId', '==', 'br-1'))));
     await assertSucceeds(
       setDoc(doc(db, `users_db/${OWNER_UID}/expenses`, 'exp-2'), {
         id: 'exp-2',
@@ -768,5 +768,573 @@ describe('Firestore Security Rules (Fase 2 + Free-Tier Media Vault)', () => {
     const db = testEnv.unauthenticatedContext().firestore();
     await assertSucceeds(getDoc(doc(db, 'public_branding', BRAND_ASSET_ID)));
     await assertFails(getDocs(collection(db, 'public_branding')));
+  });
+
+  // =========================================================================
+  // 48-74: FASE 1 — INTEGRITAS UANG & ANTI-FRAUD (27 TESTS BARU)
+  // =========================================================================
+
+  it('48. [Counter] Kasir cabang br-1 dapat membuat counter seq=1 untuk br-1', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertSucceeds(
+      setDoc(doc(db, `users_db/${OWNER_UID}/counters`, 'br-1_20261219'), {
+        branchId: 'br-1',
+        dateKey: '20261219',
+        seq: 1,
+        updatedAt: '2026-12-19T01:00:00.000Z',
+      })
+    );
+  });
+
+  it('49. [Counter] Kasir DILARANG membuat counter loncat (seq != 1) atau menurunkan counter', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(
+      setDoc(doc(db, `users_db/${OWNER_UID}/counters`, 'br-1_20261220'), {
+        branchId: 'br-1',
+        dateKey: '20261220',
+        seq: 5,
+        updatedAt: '2026-12-19T01:00:00.000Z',
+      })
+    );
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), `users_db/${OWNER_UID}/counters`, 'br-1_20261221'), {
+        branchId: 'br-1',
+        dateKey: '20261221',
+        seq: 3,
+        updatedAt: '2026-12-19T01:00:00.000Z',
+      });
+    });
+    await assertFails(
+      updateDoc(doc(db, `users_db/${OWNER_UID}/counters`, 'br-1_20261221'), {
+        seq: 2,
+        updatedAt: '2026-12-19T01:05:00.000Z',
+      })
+    );
+    await assertSucceeds(
+      updateDoc(doc(db, `users_db/${OWNER_UID}/counters`, 'br-1_20261221'), {
+        seq: 4,
+        updatedAt: '2026-12-19T01:06:00.000Z',
+      })
+    );
+  });
+
+  it('50. [Counter] Kasir & Owner DILARANG menghapus counter', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), `users_db/${OWNER_UID}/counters`, 'br-1_20261222'), {
+        branchId: 'br-1',
+        dateKey: '20261222',
+        seq: 1,
+        updatedAt: '2026-12-19T01:00:00.000Z',
+      });
+    });
+    await assertFails(deleteDoc(doc(testEnv.authenticatedContext(CASHIER_UID).firestore(), `users_db/${OWNER_UID}/counters`, 'br-1_20261222')));
+    await assertFails(deleteDoc(doc(testEnv.authenticatedContext(OWNER_UID).firestore(), `users_db/${OWNER_UID}/counters`, 'br-1_20261222')));
+  });
+
+  it('51. [Invoice Index] Create-only anti-duplikat: invoice yang sama tidak boleh ditimpa/dihapus', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    const ownerDb = testEnv.authenticatedContext(OWNER_UID).firestore();
+    const ref = doc(db, `users_db/${OWNER_UID}/invoice_index`, 'CB1-261219-0001');
+    await assertSucceeds(
+      setDoc(ref, {
+        invoiceNumber: 'CB1-261219-0001',
+        orderId: 'ord-idx-1',
+        branchId: 'br-1',
+        createdAt: '2026-12-19T01:00:00.000Z',
+      })
+    );
+    await assertFails(
+      setDoc(ref, {
+        invoiceNumber: 'CB1-261219-0001',
+        orderId: 'ord-idx-2',
+        branchId: 'br-1',
+        createdAt: '2026-12-19T01:01:00.000Z',
+      })
+    );
+    await assertFails(deleteDoc(doc(ownerDb, `users_db/${OWNER_UID}/invoice_index`, 'CB1-261219-0001')));
+  });
+
+  it('52. [Branch Isolation] Kasir br-1 DILARANG membaca/list/membuat order cabang br-2', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), `users_db/${OWNER_UID}/orders`, 'ord-br2'), makeValidOrder({ id: 'ord-br2', branchId: 'br-2', invoiceNumber: 'CB2-261219-0001' }));
+    });
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(getDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-br2')));
+    await assertFails(getDocs(query(collection(db, `users_db/${OWNER_UID}/orders`), where('branchId', '==', 'br-2'))));
+    await assertFails(getDocs(collection(db, `users_db/${OWNER_UID}/orders`)));
+    await assertFails(setDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-br2-hack'), makeValidOrder({ id: 'ord-br2-hack', branchId: 'br-2' })));
+  });
+
+  it('53. [Branch Isolation] Kasir dengan izin cross_branch BOLEH membaca order br-2', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const f = ctx.firestore();
+      await setDoc(doc(f, `users_db/${OWNER_UID}/orders`, 'ord-br2-ok'), makeValidOrder({ id: 'ord-br2-ok', branchId: 'br-2', invoiceNumber: 'CB2-261219-0002' }));
+      await setDoc(doc(f, `users_db/${OWNER_UID}/members`, 'cashier-cross'), {
+        authUid: 'cashier-cross',
+        userId: 'usr-cross',
+        username: 'cross',
+        role: 'karyawan',
+        branchId: 'br-1',
+        permissions: ['create_order', 'cross_branch'],
+        active: true,
+      });
+    });
+    const db = testEnv.authenticatedContext('cashier-cross').firestore();
+    await assertSucceeds(getDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-br2-ok')));
+    await assertSucceeds(getDocs(collection(db, `users_db/${OWNER_UID}/orders`)));
+  });
+
+  it('54. [Branch Isolation] Kasir DILARANG memindahkan branchId order dari br-1 ke br-2', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(updateDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-1'), { branchId: 'br-2' }));
+  });
+
+  it('55. [Branch Isolation] Kasir DILARANG membaca/menulis expenses cabang br-2', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      const f = ctx.firestore();
+      await setDoc(doc(f, `users_db/${OWNER_UID}/members`, 'cashier-exp'), {
+        authUid: 'cashier-exp',
+        userId: 'usr-exp',
+        username: 'kasirexp',
+        role: 'karyawan',
+        branchId: 'br-1',
+        permissions: ['manage_expenses', 'view_reports'],
+        active: true,
+      });
+      await setDoc(doc(f, `users_db/${OWNER_UID}/expenses`, 'exp-br2'), {
+        id: 'exp-br2',
+        description: 'Listrik Cabang 2',
+        category: 'Utilitas',
+        amount: 200000,
+        branchId: 'br-2',
+        date: '2026-12-19T00:00:00.000Z',
+        recordedBy: 'Admin',
+      });
+    });
+    const db = testEnv.authenticatedContext('cashier-exp').firestore();
+    await assertFails(getDoc(doc(db, `users_db/${OWNER_UID}/expenses`, 'exp-br2')));
+    await assertFails(
+      setDoc(doc(db, `users_db/${OWNER_UID}/expenses`, 'exp-br2-fake'), {
+        id: 'exp-br2-fake',
+        description: 'Sabun',
+        category: 'Operasional',
+        amount: 50000,
+        branchId: 'br-2',
+        date: '2026-12-19T00:00:00.000Z',
+        recordedBy: 'Kasir',
+      })
+    );
+  });
+
+  it('56. [Order Invariant] TOLAK paidAmount > totalAmount', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(
+      setDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-overpay'), makeValidOrder({
+        id: 'ord-overpay',
+        totalAmount: 20000,
+        paidAmount: 25000,
+        remainingAmount: 0,
+        paymentStatus: 'Lunas',
+      }))
+    );
+  });
+
+  it('57. [Order Invariant] TOLAK remainingAmount != total - paidAmount', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(
+      setDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-badrem'), makeValidOrder({
+        id: 'ord-badrem',
+        totalAmount: 25000,
+        paidAmount: 10000,
+        remainingAmount: 5000,
+        paymentStatus: 'Bayar DP',
+      }))
+    );
+  });
+
+  it('58. [Order Invariant] TOLAK paymentStatus Lunas jika remainingAmount > 0', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(
+      setDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-fakelunas'), makeValidOrder({
+        id: 'ord-fakelunas',
+        totalAmount: 25000,
+        paidAmount: 10000,
+        remainingAmount: 15000,
+        paymentStatus: 'Lunas',
+      }))
+    );
+  });
+
+  it('59. [Order Invariant] TOLAK paymentStatus Belum Lunas jika paidAmount > 0', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(
+      setDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-badunpaid'), makeValidOrder({
+        id: 'ord-badunpaid',
+        totalAmount: 25000,
+        paidAmount: 10000,
+        remainingAmount: 15000,
+        paymentStatus: 'Belum Lunas',
+      }))
+    );
+  });
+
+  it('60. [Order Invariant] TOLAK totalAmount negatif dan paidAmount negatif', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(setDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-neg1'), makeValidOrder({ id: 'ord-neg1', totalAmount: -1000 })));
+    await assertFails(setDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-neg2'), makeValidOrder({ id: 'ord-neg2', totalAmount: 10000, paidAmount: -500, remainingAmount: 10500 })));
+  });
+
+  it('61. [Order Void] Kasir DILARANG langsung menghapus/membatalkan order yang sudah dibayar (paidAmount > 0)', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), `users_db/${OWNER_UID}/orders`, 'ord-paid-1'), makeValidOrder({
+        id: 'ord-paid-1',
+        totalAmount: 30000,
+        paidAmount: 30000,
+        remainingAmount: 0,
+        paymentStatus: 'Lunas',
+      }));
+    });
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(updateDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-paid-1'), { status: 'Dihapus' }));
+    await assertFails(updateDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-paid-1'), { status: 'Dibatalkan' }));
+  });
+
+  it('62. [Order Void] Kasir BOLEH mengajukan pending_void, tetapi DILARANG menyetujui sendiri ke Dibatalkan', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), `users_db/${OWNER_UID}/orders`, 'ord-paid-void'), makeValidOrder({
+        id: 'ord-paid-void',
+        totalAmount: 30000,
+        paidAmount: 30000,
+        remainingAmount: 0,
+        paymentStatus: 'Lunas',
+      }));
+    });
+    const cashierDb = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    const ownerDb = testEnv.authenticatedContext(OWNER_UID).firestore();
+    await assertSucceeds(updateDoc(doc(cashierDb, `users_db/${OWNER_UID}/orders`, 'ord-paid-void'), {
+      status: 'pending_void',
+      voidPreviousStatus: 'Antri',
+      voidReason: 'Salah input berat',
+    }));
+    await assertFails(updateDoc(doc(cashierDb, `users_db/${OWNER_UID}/orders`, 'ord-paid-void'), { status: 'Dibatalkan' }));
+    await assertSucceeds(updateDoc(doc(ownerDb, `users_db/${OWNER_UID}/orders`, 'ord-paid-void'), {
+      status: 'Dibatalkan',
+      paidAmount: 0,
+      remainingAmount: 30000,
+      paymentStatus: 'Belum Lunas',
+    }));
+  });
+
+  it('63. [Order Claim] Kasir BOLEH mengklaim invoice resmi sekali dari nomor provisional offline', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), `users_db/${OWNER_UID}/orders`, 'ord-offline-1'), makeValidOrder({
+        id: 'ord-offline-1',
+        invoiceNumber: 'CB1-261219-AB12-T1',
+        provisionalInvoiceNumber: 'CB1-261219-AB12-T1',
+        officialInvoiceClaimed: false,
+      }));
+    });
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertSucceeds(updateDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-offline-1'), {
+      invoiceNumber: 'CB1-261219-0010',
+      officialInvoiceClaimed: true,
+    }));
+    // Claim kedua kali harus ditolak
+    await assertFails(updateDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-offline-1'), {
+      invoiceNumber: 'CB1-261219-0099',
+      officialInvoiceClaimed: true,
+    }));
+  });
+
+  it('64. [Payments Ledger] Kasir boleh create pembayaran positif atas nama dirinya sendiri', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertSucceeds(
+      setDoc(doc(db, `users_db/${OWNER_UID}/payments`, 'pay-1'), {
+        id: 'pay-1',
+        orderId: 'ord-1',
+        invoiceNumber: 'LD-001',
+        branchId: 'br-1',
+        amount: 25000,
+        method: 'Cash',
+        kind: 'full',
+        paidAt: '2026-12-19T02:00:00.000Z',
+        cashierId: CASHIER_UID,
+        cashierName: 'Kasir 1',
+      })
+    );
+  });
+
+  it('65. [Payments Ledger] Kasir DILARANG membuat refund negatif atau memalsukan cashierId orang lain', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(
+      setDoc(doc(db, `users_db/${OWNER_UID}/payments`, 'pay-neg'), {
+        id: 'pay-neg',
+        orderId: 'ord-1',
+        invoiceNumber: 'LD-001',
+        branchId: 'br-1',
+        amount: -25000,
+        method: 'Cash',
+        kind: 'refund',
+        paidAt: '2026-12-19T02:00:00.000Z',
+        cashierId: CASHIER_UID,
+        cashierName: 'Kasir 1',
+      })
+    );
+    await assertFails(
+      setDoc(doc(db, `users_db/${OWNER_UID}/payments`, 'pay-spoof'), {
+        id: 'pay-spoof',
+        orderId: 'ord-1',
+        invoiceNumber: 'LD-001',
+        branchId: 'br-1',
+        amount: 25000,
+        method: 'Cash',
+        kind: 'full',
+        paidAt: '2026-12-19T02:00:00.000Z',
+        cashierId: OWNER_UID,
+        cashierName: 'Owner Palsu',
+      })
+    );
+  });
+
+  it('66. [Payments Ledger] Owner BOLEH mencatat refund negatif; Baik Owner maupun Kasir DILARANG edit/hapus payments', async () => {
+    const ownerDb = testEnv.authenticatedContext(OWNER_UID).firestore();
+    const cashierDb = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertSucceeds(
+      setDoc(doc(ownerDb, `users_db/${OWNER_UID}/payments`, 'pay-refund-1'), {
+        id: 'pay-refund-1',
+        orderId: 'ord-1',
+        invoiceNumber: 'LD-001',
+        branchId: 'br-1',
+        amount: -10000,
+        method: 'Cash',
+        kind: 'refund',
+        paidAt: '2026-12-19T02:05:00.000Z',
+        cashierId: OWNER_UID,
+        cashierName: 'Owner',
+      })
+    );
+    await assertFails(updateDoc(doc(ownerDb, `users_db/${OWNER_UID}/payments`, 'pay-refund-1'), { amount: -1 }));
+    await assertFails(deleteDoc(doc(ownerDb, `users_db/${OWNER_UID}/payments`, 'pay-refund-1')));
+    await assertFails(deleteDoc(doc(cashierDb, `users_db/${OWNER_UID}/payments`, 'pay-refund-1')));
+  });
+
+  it('67. [Deposit Fraud] Kasir TANPA manage_deposit DILARANG menaikkan saldo deposit pelanggan', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(updateDoc(doc(db, `users_db/${OWNER_UID}/customers`, 'cust-1'), { depositBalance: 500000 }));
+  });
+
+  it('68. [Deposit Fraud] Kasir TANPA manage_deposit DILARANG membuat customer baru dengan depositBalance > 0', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(
+      setDoc(doc(db, `users_db/${OWNER_UID}/customers`, 'cust-fraud'), {
+        id: 'cust-fraud',
+        name: 'Fiktif',
+        phone: '081111111111',
+        depositBalance: 1000000,
+        loyaltyPoints: 0,
+        createdAt: '2026-12-19T00:00:00.000Z',
+      })
+    );
+  });
+
+  it('69. [Deposit Fraud] Kasir DILARANG mengubah nama/nomor HP pelanggan (affectedKeys terkunci)', async () => {
+    const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(updateDoc(doc(db, `users_db/${OWNER_UID}/customers`, 'cust-1'), { phone: '089999999999' }));
+    await assertFails(updateDoc(doc(db, `users_db/${OWNER_UID}/customers`, 'cust-1'), { name: 'Nama Diubah' }));
+    // Tapi mengurangi deposit & update poin/lastActive diperbolehkan
+    await assertSucceeds(updateDoc(doc(db, `users_db/${OWNER_UID}/customers`, 'cust-1'), { depositBalance: 30000, loyaltyPoints: 13 }));
+  });
+
+  it('70. [Deposit Fraud] Kasir DENGAN manage_deposit BOLEH menaikkan saldo deposit; saldo negatif selalu ditolak', async () => {
+    await testEnv.withSecurityRulesDisabled(async (ctx) => {
+      await setDoc(doc(ctx.firestore(), `users_db/${OWNER_UID}/members`, 'cashier-dep'), {
+        authUid: 'cashier-dep',
+        userId: 'usr-dep',
+        username: 'kasirdep',
+        role: 'karyawan',
+        branchId: 'br-1',
+        permissions: ['create_order', 'manage_deposit'],
+        active: true,
+      });
+    });
+    const db = testEnv.authenticatedContext('cashier-dep').firestore();
+    await assertSucceeds(updateDoc(doc(db, `users_db/${OWNER_UID}/customers`, 'cust-1'), { depositBalance: 150000 }));
+    await assertFails(updateDoc(doc(db, `users_db/${OWNER_UID}/customers`, 'cust-1'), { depositBalance: -5000 }));
+  });
+
+  it('71. [Deposit Ledger] Kasir biasa DILARANG menulis mutasi topup/refund; deposit_mutations append-only', async () => {
+    const cashierDb = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    const ownerDb = testEnv.authenticatedContext(OWNER_UID).firestore();
+    await assertFails(
+      setDoc(doc(cashierDb, `users_db/${OWNER_UID}/deposit_mutations`, 'dep-hack'), {
+        id: 'dep-hack',
+        customerId: 'cust-1',
+        customerName: 'Budi',
+        type: 'topup',
+        amount: 500000,
+        date: '2026-12-19T00:00:00.000Z',
+      })
+    );
+    await assertSucceeds(
+      setDoc(doc(cashierDb, `users_db/${OWNER_UID}/deposit_mutations`, 'dep-use-1'), {
+        id: 'dep-use-1',
+        customerId: 'cust-1',
+        customerName: 'Budi',
+        type: 'use',
+        amount: 20000,
+        date: '2026-12-19T00:00:00.000Z',
+      })
+    );
+    await assertFails(updateDoc(doc(ownerDb, `users_db/${OWNER_UID}/deposit_mutations`, 'dep-use-1'), { amount: 1 }));
+    await assertFails(deleteDoc(doc(ownerDb, `users_db/${OWNER_UID}/deposit_mutations`, 'dep-use-1')));
+  });
+
+  it('72. [Loyalty Ledger] Kasir DILARANG menulis reversal/adjustment poin; loyalty_mutations append-only', async () => {
+    const cashierDb = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    const ownerDb = testEnv.authenticatedContext(OWNER_UID).firestore();
+    await assertFails(
+      setDoc(doc(cashierDb, `users_db/${OWNER_UID}/loyalty_mutations`, 'loy-hack'), {
+        id: 'loy-hack',
+        customerId: 'cust-1',
+        customerName: 'Budi',
+        type: 'adjustment',
+        points: 100,
+        date: '2026-12-19T00:00:00.000Z',
+      })
+    );
+    await assertSucceeds(
+      setDoc(doc(cashierDb, `users_db/${OWNER_UID}/loyalty_mutations`, 'loy-earn-1'), {
+        id: 'loy-earn-1',
+        customerId: 'cust-1',
+        customerName: 'Budi',
+        type: 'earn',
+        points: 1,
+        date: '2026-12-19T00:00:00.000Z',
+      })
+    );
+    await assertFails(deleteDoc(doc(ownerDb, `users_db/${OWNER_UID}/loyalty_mutations`, 'loy-earn-1')));
+  });
+
+  it('73. [Audit Actor Lock] Kasir DILARANG memalsukan audit_logs.userId atas nama Owner atau orang lain', async () => {
+    const cashierDb = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertFails(
+      setDoc(doc(cashierDb, `users_db/${OWNER_UID}/audit_logs`, 'log-spoof'), {
+        id: 'log-spoof',
+        userId: 'usr-owner-palsu',
+        userName: 'Owner',
+        role: 'owner',
+        action: 'SYSTEM_RESET',
+        details: 'Spoofed audit log',
+        timestamp: '2026-12-19T03:00:00.000Z',
+      })
+    );
+  });
+
+  it('74. [Audit Diff] Audit log menerima field reason, before, after untuk koreksi transaksi', async () => {
+    const cashierDb = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    await assertSucceeds(
+      setDoc(doc(cashierDb, `users_db/${OWNER_UID}/audit_logs`, 'log-diff'), {
+        id: 'log-diff',
+        userId: CASHIER_UID,
+        userName: 'Kasir 1',
+        role: 'karyawan',
+        action: 'ORDER_CORRECTION',
+        details: 'Koreksi berat timbangan ulang',
+        reason: 'Pelanggan meminta timbang ulang',
+        before: '{"totalAmount":30000}',
+        after: '{"totalAmount":24000}',
+        timestamp: '2026-12-19T03:05:00.000Z',
+      })
+    );
+  });
+
+  it('75. [Fase 2 daily_stats] Kasir dapat membuat/memperbarui daily_stats cabangnya sendiri, ditolak jika beda cabang atau hapus', async () => {
+    const cashierDb = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    const statId = 'br-1_20261219';
+    await assertSucceeds(
+      setDoc(doc(cashierDb, `users_db/${OWNER_UID}/daily_stats`, statId), {
+        id: statId,
+        branchId: 'br-1',
+        dateKey: '20261219',
+        dateIso: '2026-12-19',
+        revenueTotal: 50000,
+        revenueCash: 30000,
+        revenueQris: 20000,
+        revenueTransfer: 0,
+        revenueDeposit: 0,
+        refundTotal: 0,
+        orderCount: 2,
+        voidCount: 0,
+        expenseTotal: 0,
+        updatedAt: '2026-12-19T04:00:00.000Z',
+      })
+    );
+    await assertFails(
+      setDoc(doc(cashierDb, `users_db/${OWNER_UID}/daily_stats`, 'br-2_20261219'), {
+        id: 'br-2_20261219',
+        branchId: 'br-2',
+        dateKey: '20261219',
+        dateIso: '2026-12-19',
+        revenueTotal: 10000,
+        revenueCash: 10000,
+        revenueQris: 0,
+        revenueTransfer: 0,
+        revenueDeposit: 0,
+        refundTotal: 0,
+        orderCount: 1,
+        voidCount: 0,
+        expenseTotal: 0,
+        updatedAt: '2026-12-19T04:00:00.000Z',
+      })
+    );
+    await assertFails(deleteDoc(doc(cashierDb, `users_db/${OWNER_UID}/daily_stats`, statId)));
+  });
+
+  it('76. [Fase 2 daily_stats] Validasi menolak orderCount negatif', async () => {
+    const ownerDb = testEnv.authenticatedContext(OWNER_UID).firestore();
+    await assertFails(
+      setDoc(doc(ownerDb, `users_db/${OWNER_UID}/daily_stats`, 'br-1_20261220'), {
+        id: 'br-1_20261220',
+        branchId: 'br-1',
+        dateKey: '20261220',
+        dateIso: '2026-12-20',
+        revenueTotal: 0,
+        revenueCash: 0,
+        revenueQris: 0,
+        revenueTransfer: 0,
+        revenueDeposit: 0,
+        refundTotal: 0,
+        orderCount: -1,
+        voidCount: 0,
+        expenseTotal: 0,
+        updatedAt: '2026-12-20T04:00:00.000Z',
+      })
+    );
+  });
+
+  it('77. [Fase 2 orders_archive] Hanya Owner yang dapat mengarsipkan/memulihkan, kasir hanya boleh membaca cabangnya sendiri', async () => {
+    const ownerDb = testEnv.authenticatedContext(OWNER_UID).firestore();
+    const cashierDb = testEnv.authenticatedContext(CASHIER_UID).firestore();
+    const archivedOrder = {
+      id: 'ord-arch-1',
+      invoiceNumber: 'CB1-260101-0001',
+      customerId: 'cust-1',
+      customerName: 'Budi',
+      customerPhone: '08123456789',
+      branchId: 'br-1',
+      items: [{ id: 'i1', serviceId: 's1', serviceName: 'Kiloan', price: 8000, quantity: 3, subtotal: 24000 }],
+      totalAmount: 24000,
+      paymentMethod: 'Cash',
+      paymentStatus: 'Lunas',
+      status: 'Selesai',
+      createdAt: '2026-01-01T08:00:00.000Z',
+      updatedAt: '2026-01-02T08:00:00.000Z',
+      archivedAt: '2026-12-19T08:00:00.000Z',
+    };
+    await assertFails(setDoc(doc(cashierDb, `users_db/${OWNER_UID}/orders_archive`, 'ord-arch-1'), archivedOrder));
+    await assertSucceeds(setDoc(doc(ownerDb, `users_db/${OWNER_UID}/orders_archive`, 'ord-arch-1'), archivedOrder));
+    await assertSucceeds(getDoc(doc(cashierDb, `users_db/${OWNER_UID}/orders_archive`, 'ord-arch-1')));
+    await assertFails(deleteDoc(doc(cashierDb, `users_db/${OWNER_UID}/orders_archive`, 'ord-arch-1')));
+    await assertSucceeds(deleteDoc(doc(ownerDb, `users_db/${OWNER_UID}/orders_archive`, 'ord-arch-1')));
   });
 });

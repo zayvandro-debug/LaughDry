@@ -2,8 +2,9 @@ import {StrictMode} from 'react';
 import {createRoot} from 'react-dom/client';
 import App from './App.tsx';
 import './index.css';
+import {SyncMonitorService} from './services/syncMonitorService';
 
-// Log runtime errors explicitly instead of swallowing quota or application errors silently.
+// Log runtime errors explicitly to SyncMonitorService instead of swallowing quota or application errors silently.
 window.addEventListener('error', (e) => {
   const msg = String(e.message || '').toLowerCase();
   const filename = String(e.filename || '').toLowerCase();
@@ -13,10 +14,10 @@ window.addEventListener('error', (e) => {
     msg.includes('loop limit exceeded') ||
     (filename.includes('@vite/client') && msg.includes('websocket'))
   ) {
-    // Browser layout quirk or Vite dev HMR WebSocket disconnect in preview proxy (not an application error)
     e.preventDefault();
     return;
   }
+  SyncMonitorService.recordError('window.error', e.error || e.message || 'Unknown error', e.filename || null);
   console.error('[LaughDry Runtime Error]', e.message || e.error || 'Unknown error', {
     filename: e.filename,
     lineno: e.lineno,
@@ -31,10 +32,10 @@ window.addEventListener('unhandledrejection', (e) => {
     reasonStack.includes('@vite/client') &&
     (reasonMsg.includes('websocket') || reasonMsg.includes('closed without opened'))
   ) {
-    // Vite dev HMR WebSocket is disabled/proxied in AI Studio preview (not an application failure)
     e.preventDefault();
     return;
   }
+  SyncMonitorService.recordError('unhandledrejection', e.reason);
   console.error('[LaughDry Unhandled Rejection]', e.reason);
 });
 

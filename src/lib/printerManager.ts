@@ -56,52 +56,124 @@ async function base64ImageToEscPosRaster(
   targetWidthDots: number = 200
 ): Promise<Uint8Array> {
   return new Promise((resolve) => {
+    let settled = false;
+    const finish = (bytes: Uint8Array) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(bytes);
+    };
+    const timer = setTimeout(() => {
+      console.warn('[PRINTER] Waktu muat logo habis, dilewati.');
+      finish(new Uint8Array(0));
+    }, 5000);
+
     try {
       const img = new Image();
+      if (/^https?:\/\//i.test(base64Src)) {
+        img.crossOrigin = 'anonymous';
+      }
       img.onload = () => {
-        const scale = targetWidthDots / img.width;
-        const w = targetWidthDots;
-        const h = Math.floor(img.height * scale);
-        const canvas = document.createElement('canvas');
-        canvas.width  = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d')!;
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(img, 0, 0, w, h);
-        const { data } = ctx.getImageData(0, 0, w, h);
-        const bytesPerRow = Math.ceil(w / 8);
-        const rasterBytes: number[] = [];
-        for (let row = 0; row < h; row++) {
-          for (let byteIdx = 0; byteIdx < bytesPerRow; byteIdx++) {
-            let byte = 0;
-            for (let bit = 0; bit < 8; bit++) {
-              const px = byteIdx * 8 + bit;
-              if (px < w) {
-                const idx = (row * w + px) * 4;
-                const gray = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-                if (gray < 128) byte |= (0x80 >> bit);
-              }
-            }
-            rasterBytes.push(byte);
+        try {
+          const srcW = img.naturalWidth || img.width;
+          const srcH = img.naturalHeight || img.height;
+          if (!srcW || !srcH) {
+            finish(new Uint8Array(0));
+            return;
           }
+          const scale = targetWidthDots / srcW;
+          const w = targetWidthDots;
+          const h = Math.max(1, Math.floor(srcH * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width  = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            finish(new Uint8Array(0));
+            return;
+          }
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          const { data } = ctx.getImageData(0, 0, w, h);
+          const bytesPerRow = Math.ceil(w / 8);
+          const rasterBytes: number[] = [];
+          for (let row = 0; row < h; row++) {
+            for (let byteIdx = 0; byteIdx < bytesPerRow; byteIdx++) {
+              let byte = 0;
+              for (let bit = 0; bit < 8; bit++) {
+                const px = byteIdx * 8 + bit;
+                if (px < w) {
+                  const idx = (row * w + px) * 4;
+                  const gray = 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
+                  if (gray < 140) byte |= (0x80 >> bit);
+                }
+              }
+              rasterBytes.push(byte);
+            }
+          }
+          const xL = bytesPerRow & 0xFF;
+          const xH = (bytesPerRow >> 8) & 0xFF;
+          const yL = h & 0xFF;
+          const yH = (h >> 8) & 0xFF;
+          finish(new Uint8Array([GS, 0x76, 0x30, 0x00, xL, xH, yL, yH, ...rasterBytes]));
+        } catch (err) {
+          console.warn('[PRINTER] Gagal rasterisasi gambar:', err);
+          finish(new Uint8Array(0));
         }
-        const xL = bytesPerRow & 0xFF;
-        const xH = (bytesPerRow >> 8) & 0xFF;
-        const yL = h & 0xFF;
-        const yH = (h >> 8) & 0xFF;
-        resolve(new Uint8Array([GS, 0x76, 0x30, 0x00, xL, xH, yL, yH, ...rasterBytes]));
       };
       img.onerror = () => {
         console.warn('[PRINTER] Gagal memuat gambar, dilewati.');
-        resolve(new Uint8Array(0));
+        finish(new Uint8Array(0));
       };
       img.src = base64Src;
     } catch (e) {
       console.warn('[PRINTER] Error konversi gambar:', e);
-      resolve(new Uint8Array(0));
+      finish(new Uint8Array(0));
     }
   });
+}
+
+// ─── Helper: normalize discount lines across new & legacy orders ─────────────
+function getOrderDiscountDetails(order: any): {
+  lines: Array<{ label: string; amount: number }>;
+  totalDiscount: number;
+  subtotal: number;
+  finalTotal: number;
+} {
+  const finalTotal = Math.round(Number(order?.total ?? order?.totalAmount ?? 0)) || 0;
+  let lines: Array<{ label: string; amount: number }> = [];
+  if (Array.isArray(order?.discounts) && order.discounts.length > 0) {
+    lines = order.discounts
+      .map((d: any) => ({
+        label: String(d?.label || 'Diskon').trim(),
+        amount: Math.round(Number(d?.amount || 0)) || 0,
+      }))
+      .filter((d: { label: string; amount: number }) => d.amount > 0);
+  } else if (Number(order?.totalDiscount || 0) > 0) {
+    lines = [{
+      label: String(order?.discountNote || 'Diskon').trim() || 'Diskon',
+      amount: Math.round(Number(order.totalDiscount)),
+    }];
+  } else if (Number(order?.pointsRedeemed || 0) > 0) {
+    lines = [{
+      label: 'Diskon Member',
+      amount: Math.round(Number(order.pointsRedeemed) * 100),
+    }];
+  }
+  const sumLines = lines.reduce((acc, d) => acc + d.amount, 0);
+  const totalDiscount = sumLines > 0 ? sumLines : Math.max(0, Math.round(Number(order?.totalDiscount || 0)));
+  const rawSubtotal = Number(order?.subtotal);
+  const subtotal = Number.isFinite(rawSubtotal) && rawSubtotal >= finalTotal
+    ? Math.round(rawSubtotal)
+    : finalTotal + totalDiscount;
+  return { lines, totalDiscount, subtotal, finalTotal };
+}
+
+function formatSafeReceiptDate(raw: any): string {
+  const d = new Date(raw);
+  if (isNaN(d.getTime())) return '-';
+  return d.toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' });
 }
 
 // ─── Default elements (cermin dari OwnerDashboard) ───────────────────────────
@@ -116,6 +188,7 @@ const DEFAULT_RECEIPT_ELEMENTS = [
   { id: 'estimated_time',    fontSize: 9,  alignment: 'left',   isBold: false, isVisible: true, isVisibleInti: true, showPrefix: true },
   { id: 'perfume_fragrance', fontSize: 10, alignment: 'left',   isBold: false, isVisible: true, isVisibleInti: true, showPrefix: true },
   { id: 'item_list',         fontSize: 10, alignment: 'left',   isBold: false, isVisible: true, isVisibleInti: true, showPrefix: true },
+  { id: 'discount_info',     fontSize: 10, alignment: 'left',   isBold: false, isVisible: true, isVisibleInti: true, showPrefix: true },
   { id: 'total_charge',      fontSize: 12, alignment: 'left',   isBold: true,  isVisible: true, isVisibleInti: true, showPrefix: true },
   { id: 'member_points',     fontSize: 10, alignment: 'left',   isBold: false, isVisible: true, isVisibleInti: true, showPrefix: true },
   { id: 'footer_terms',      fontSize: 9,  alignment: 'center', isBold: false, isVisible: true, isVisibleInti: true, showPrefix: true },
@@ -425,13 +498,14 @@ export class PrinterManager {
     // ════════════════════════════════════════════════════════════════════════
     add(gen.init());
 
-    // ── Logo header ──────────────────────────────────────────────────────────
-    if (settings.showHeaderLogoInReceipt && settings.customReceiptHeaderLogoImg) {
+    // ── Logo header (fallback ke logoUrl utama jika logo header struk kosong) ──
+    const headerLogoSrc = (settings.customReceiptHeaderLogoImg || settings.logoUrl || '').trim();
+    if (settings.showHeaderLogoInReceipt !== false && headerLogoSrc) {
       this.addLog('🖼️ Memproses logo...');
       try {
-        const resolvedLogo = await resolveMediaSource(settings.customReceiptHeaderLogoImg);
+        const resolvedLogo = await resolveMediaSource(headerLogoSrc);
         if (resolvedLogo) {
-          const logoW   = gen.getPaperSize() === 80 ? 300 : 200;
+          const logoW = gen.getPaperSize() === 80 ? 300 : 200;
           const logoBytes = await base64ImageToEscPosRaster(resolvedLogo, logoW);
           if (logoBytes.length > 0) {
             add(gen.align('center'));
@@ -439,7 +513,11 @@ export class PrinterManager {
             add(new Uint8Array([LF]));
             add(gen.align('left'));
             this.addLog(`🖼️ Logo OK: ${logoBytes.length} bytes`);
+          } else {
+            this.addLog('⚠️ Raster logo kosong, dilewati.');
           }
+        } else {
+          this.addLog('⚠️ Media logo tidak ditemukan di cache/cloud.');
         }
       } catch { this.addLog('⚠️ Logo gagal, dilanjutkan.'); }
     }
@@ -505,7 +583,7 @@ export class PrinterManager {
 
         // ── TANGGAL ────────────────────────────────────────────────────────
         case 'order_date': {
-          const tgl    = new Date(order.createdAt).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' });
+          const tgl    = formatSafeReceiptDate(order.createdAt);
           const prefix = el.showPrefix !== false ? 'Tgl  : ' : '';
           printEl(id, `${prefix}${tgl}`);
           break;
@@ -553,7 +631,7 @@ export class PrinterManager {
         case 'estimated_time': {
           if (!order.estimatedCompletion) break;
           if (settings.showEstimatedCompletion === false) break;
-          const est    = new Date(order.estimatedCompletion).toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' });
+          const est    = formatSafeReceiptDate(order.estimatedCompletion);
           const prefix = el.showPrefix !== false ? 'Est  : ' : '';
           printEl(id, `${prefix}${est}`);
           break;
@@ -592,25 +670,63 @@ export class PrinterManager {
           break;
         }
 
+        // ── INFORMASI DISKON ───────────────────────────────────────────────
+        case 'discount_info': {
+          const { lines, totalDiscount } = getOrderDiscountDetails(order);
+          if (totalDiscount <= 0) break;
+          applyEl(el);
+          if (el.showPrefix !== false) {
+            add(gen.stringToBytes('RINCIAN DISKON:\n'));
+          }
+          if (lines.length > 0) {
+            lines.forEach((d) => {
+              const label = d.label.length > 18 ? d.label.substring(0, 18) : d.label;
+              add(gen.stringToBytes(justify(label, `-Rp${d.amount.toLocaleString('id-ID')}`) + '\n'));
+            });
+            if (lines.length > 1) {
+              add(gen.stringToBytes(justify('Total Diskon', `-Rp${totalDiscount.toLocaleString('id-ID')}`) + '\n'));
+            }
+          } else {
+            add(gen.stringToBytes(justify('Total Diskon', `-Rp${totalDiscount.toLocaleString('id-ID')}`) + '\n'));
+          }
+          resetEl(el);
+          break;
+        }
+
         // ── TOTAL TAGIHAN ──────────────────────────────────────────────────
         case 'total_charge': {
-          const total    = order.totalAmount || 0;
-          const discount = (order.pointsRedeemed || 0) * 100;
-          const final_   = total - discount;
-          const showPfx  = el.showPrefix !== false;
+          const { lines, totalDiscount, subtotal, finalTotal } = getOrderDiscountDetails(order);
+          const hasDiscountEl = elements.some((item: any) => item.id === 'discount_info') && isVisible('discount_info');
+          const showPfx = el.showPrefix !== false;
+
+          if (totalDiscount > 0) {
+            add(gen.stringToBytes(justify('Subtotal', `Rp${subtotal.toLocaleString('id-ID')}`) + '\n'));
+            // Fallback: print discount lines if discount_info element is absent/hidden in legacy settings
+            if (!hasDiscountEl) {
+              if (lines.length > 0) {
+                lines.forEach((d) => {
+                  const label = d.label.length > 18 ? d.label.substring(0, 18) : d.label;
+                  add(gen.stringToBytes(justify(label, `-Rp${d.amount.toLocaleString('id-ID')}`) + '\n'));
+                });
+              } else {
+                add(gen.stringToBytes(justify('Total Diskon', `-Rp${totalDiscount.toLocaleString('id-ID')}`) + '\n'));
+              }
+            }
+          }
 
           applyEl(el);
-          add(gen.stringToBytes(justify(showPfx ? 'TOTAL BIAYA' : 'TOTAL', `Rp${total.toLocaleString('id-ID')}`) + '\n'));
+          add(gen.stringToBytes(justify(showPfx ? 'TOTAL BIAYA' : 'TOTAL', `Rp${finalTotal.toLocaleString('id-ID')}`) + '\n'));
           resetEl(el);
 
-          if (discount > 0) {
-            add(gen.stringToBytes(justify('Diskon Member', `-Rp${discount.toLocaleString('id-ID')}`) + '\n'));
-          }
-          if (final_ !== total || discount > 0) {
+          if (order.paymentStatus === 'Bayar DP') {
+            const dpVal = Math.round(Number(order.paidAmount ?? order.downPaymentAmount ?? 0));
+            const remaining = Math.max(0, Math.round(Number(order.remainingAmount ?? (finalTotal - dpVal))));
+            add(gen.stringToBytes(justify('Bayar DP', `Rp${dpVal.toLocaleString('id-ID')}`) + '\n'));
             add(gen.bold(true));
-            add(gen.stringToBytes(justify('TOTAL BAYAR', `Rp${final_.toLocaleString('id-ID')}`) + '\n'));
+            add(gen.stringToBytes(justify('SISA TAGIHAN', `Rp${remaining.toLocaleString('id-ID')}`) + '\n'));
             add(gen.bold(false));
           }
+
           add(gen.align('left'));
           add(gen.line());
 
@@ -658,13 +774,41 @@ export class PrinterManager {
           if (tmpl && tmpl.body) {
             const dbCustomer = order.customerName || 'Pelanggan';
             const isLunasOrDP = order.paymentStatus === 'Lunas' || order.paymentStatus === 'Bayar DP';
+            const { lines, totalDiscount, finalTotal } = getOrderDiscountDetails(order);
+            const discountInfoText = totalDiscount > 0
+              ? (lines.length > 0
+                  ? lines.map(d => `${d.label}: -Rp ${d.amount.toLocaleString('id-ID')}`).join(', ')
+                  : `-Rp ${totalDiscount.toLocaleString('id-ID')}`)
+              : 'Tidak ada diskon';
+            const qtyText = (order.items || [])
+              .map((i: any) => `${i.billedQty ?? i.quantity ?? i.qty ?? 1}`)
+              .join(' + ');
+            const paidVal = Math.round(Number(order.paidAmount ?? order.downPaymentAmount ?? 0));
+            const remaining = Math.max(0, Math.round(Number(order.remainingAmount ?? (finalTotal - paidVal))));
+            const paymentDueText = order.paymentStatus === 'Lunas'
+              ? 'Lunas / Rp 0'
+              : order.paymentStatus === 'Bayar DP'
+                ? `Sisa Rp ${remaining.toLocaleString('id-ID')}`
+                : `Rp ${finalTotal.toLocaleString('id-ID')}`;
+            const trackingUrl = LaughDryDatabase.getTrackingUrl(order, order.invoiceNumber);
+
             const waText = tmpl.body
               .replace(/\{\{customer_name\}\}/g, dbCustomer)
               .replace(/\{\{invoice_number\}\}/g, order.invoiceNumber)
-              .replace(/\{\{total_amount\}\}/g, `Rp ${(order.totalAmount || 0).toLocaleString('id-ID')}`)
+              .replace(/\{\{total_amount\}\}/g, `Rp ${finalTotal.toLocaleString('id-ID')}`)
               .replace(/\{\{services_list\}\}/g, (order.items || []).map((i: any) => i.serviceName).join(', '))
+              .replace(/\{\{total_quantity\}\}/g, qtyText)
+              .replace(/\{\{discount_info\}\}/g, discountInfoText)
+              .replace(/\{\{diskon\}\}/g, discountInfoText)
+              .replace(/\{\{total_diskon\}\}/g, totalDiscount > 0 ? `-Rp ${totalDiscount.toLocaleString('id-ID')}` : 'Rp 0')
               .replace(/\{\{payment_method\}\}/g, isLunasOrDP ? (order.paymentMethod || 'Cash') : '-')
-              .replace(/\{\{payment_status\}\}/g, order.paymentStatus || 'Lunas');
+              .replace(/\{\{payment_status\}\}/g, order.paymentStatus || 'Lunas')
+              .replace(/\{\{payment_due\}\}/g, paymentDueText)
+              .replace(/\{\{estimated_completion\}\}/g, formatSafeReceiptDate(order.estimatedCompletion))
+              .replace(/\{\{perfume\}\}/g, order.perfume || 'Biasa / Tanpa Parfum')
+              .replace(/\{\{branch_name\}\}/g, settings.branchName || 'LaughDry POS')
+              .replace(/\{\{branch_address\}\}/g, settings.branchAddress || '')
+              .replace(/\{\{tracking_url\}\}/g, trackingUrl);
 
             applyEl(el);
             if (el.showPrefix !== false) {

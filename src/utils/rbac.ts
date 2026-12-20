@@ -10,6 +10,8 @@ export type StaffPermission =
   | 'view_reports'
   | 'manage_expenses'
   | 'manage_attendance'
+  | 'manage_deposit'
+  | 'cross_branch'
   | 'all';
 
 export type EmployeeTabKey =
@@ -27,6 +29,8 @@ export const STAFF_PERMISSION_LABELS: Record<Exclude<StaffPermission, 'all'>, st
   view_reports: 'Lihat Keuangan/Laporan',
   manage_expenses: 'Tulis Pengeluaran',
   manage_attendance: 'Kelola Absensi',
+  manage_deposit: 'Kelola Top-Up Deposit',
+  cross_branch: 'Akses Lintas Cabang',
 };
 
 export const STAFF_EMAIL_DOMAIN = 'staff.laughdry.app';

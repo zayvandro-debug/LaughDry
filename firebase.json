@@ -2,11 +2,13 @@
   "firestore": [
     {
       "database": "ai-studio-b96f89b8-7c50-4a3e-8789-11726547341b",
-      "rules": "firestore.rules"
+      "rules": "firestore.rules",
+      "indexes": "firestore.indexes.json"
     },
     {
       "database": "(default)",
-      "rules": "firestore.rules"
+      "rules": "firestore.rules",
+      "indexes": "firestore.indexes.json"
     }
   ],
   "emulators": {

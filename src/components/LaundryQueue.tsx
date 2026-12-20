@@ -1,8 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { Clock, CheckCircle, Search, ChevronLeft, ChevronRight } from 'lucide-react';
-import { Order, User, OrderStatus } from '../types';
+import { Order, User, OrderStatus, PaymentMethod } from '../types';
 import { LaughDryDatabase } from '../data/mockDatabase';
+import { FinancialLedgerService } from '../services/financialLedgerService';
+import { deriveOrderPaymentState, toIntRupiah } from '../domain/pricing';
+import { auth } from '../lib/firebase';
 
 interface LaundryQueueProps {
   orders: Order[];
@@ -41,17 +44,78 @@ export const LaundryQueue: React.FC<LaundryQueueProps> = ({
   const [cashPaymentOrder, setCashPaymentOrder] = useState<Order | null>(null);
   const [cashReceivedInput, setCashReceivedInput] = useState<string>('');
   const [qrisPaymentOrder, setQrisPaymentOrder] = useState<Order | null>(null);
-  const [qrisStatus, setQrisStatus] = useState<'pending' | 'success'>('pending');
+  const [qrisReferenceInput, setQrisReferenceInput] = useState<string>('');
+  const [voidModalOrder, setVoidModalOrder] = useState<Order | null>(null);
+  const [voidReasonInput, setVoidReasonInput] = useState<string>('');
 
-  const handlePayOrder = (orderId: string, method: string) => {
+  const handlePayOrder = async (orderId: string, method: PaymentMethod, reference?: string) => {
+    const targetOrder = orders.find(o => o.id === orderId);
+    if (!targetOrder) return;
+
+    const existingPayments = LaughDryDatabase.getOrderPayments(orderId);
+    const curState = deriveOrderPaymentState(targetOrder.total ?? targetOrder.totalAmount, existingPayments);
+    const payableAmount = curState.remainingAmount > 0 ? curState.remainingAmount : toIntRupiah(targetOrder.total ?? targetOrder.totalAmount);
+
+    if (method === 'QRIS' && (!reference || !reference.trim())) {
+      onShowToast('Wajib isi nomor referensi QRIS sebelum menyelesaikan pembayaran!');
+      return;
+    }
+
+    if (payableAmount <= 0) {
+      onShowToast('Order ini sudah lunas.');
+      return;
+    }
+
+    const kind = existingPayments.length > 0 ? 'settlement' : 'full';
+    const payment = await FinancialLedgerService.recordPayment({
+      orderId: targetOrder.id,
+      invoiceNumber: targetOrder.invoiceNumber,
+      branchId: targetOrder.branchId,
+      amount: payableAmount,
+      method,
+      kind,
+      cashierId: auth.currentUser?.uid || currentUser.id,
+      cashierName: currentUser.name,
+      reference: reference?.trim() || '',
+      needsReconciliation: method === 'QRIS',
+      note: method === 'QRIS' ? `Pembayaran QRIS statis ref: ${reference?.trim()} (perlu rekonsiliasi)` : `Pelunasan via ${method} dari Papan Antrean`,
+    });
+
+    if (method === 'Deposit' && targetOrder.customerId) {
+      try {
+        await FinancialLedgerService.applyDepositMutation({
+          customerId: targetOrder.customerId,
+          customerName: targetOrder.customerName,
+          type: 'use',
+          amount: payableAmount,
+          branchId: targetOrder.branchId,
+          orderId: targetOrder.id,
+          invoiceReference: targetOrder.invoiceNumber,
+          cashierId: auth.currentUser?.uid || currentUser.id,
+          note: `Pembayaran order ${targetOrder.invoiceNumber}`,
+        });
+      } catch (err: any) {
+        onShowToast(err?.message || 'Saldo deposit tidak mencukupi!');
+        return;
+      }
+    }
+
+    LaughDryDatabase.appendPayment(payment);
+    const nextState = deriveOrderPaymentState(targetOrder.total ?? targetOrder.totalAmount, [...existingPayments, payment]);
+    const nowIso = new Date().toISOString();
+
     const updated = orders.map(o => {
       if (o.id === orderId) {
         return {
           ...o,
-          paymentStatus: 'Lunas',
-          paymentMethod: method,
-          updatedAt: new Date().toISOString(),
-          paymentDate: new Date().toISOString()
+          paymentStatus: nextState.paymentStatus,
+          paymentMethod: existingPayments.length === 0 ? method : o.paymentMethod,
+          paidAmount: nextState.paidAmount,
+          remainingAmount: nextState.remainingAmount,
+          ...(reference?.trim() ? { qrisReference: reference.trim() } : {}),
+          needsReconciliation: nextState.hasReconciliationPending,
+          updatedAt: nowIso,
+          paymentDate: nowIso,
         };
       }
       return o;
@@ -60,73 +124,71 @@ export const LaundryQueue: React.FC<LaundryQueueProps> = ({
     LaughDryDatabase.saveOrders(updated);
     setOrders(updated);
 
-    const paidOrder = orders.find(o => o.id === orderId);
-    if (paidOrder) {
-      LaughDryDatabase.logActivity(
-        currentUser.id,
-        currentUser.name,
-        currentUser.role,
-        'STATUS_TRANSITION',
-        `Membayar order ${paidOrder.invoiceNumber} sebesar Rp ${paidOrder.totalAmount.toLocaleString()} dengan metode [${method}] langsung dari Papan Antrean`
-      );
-    }
+    LaughDryDatabase.logActivity(
+      auth.currentUser?.uid || currentUser.id,
+      currentUser.name,
+      currentUser.role,
+      'PAYMENT_RECORDED',
+      `Mencatat pembayaran ${kind} ${targetOrder.invoiceNumber} sebesar Rp ${payableAmount.toLocaleString('id-ID')} via [${method}]${reference ? ` (Ref: ${reference.trim()})` : ''}`
+    );
 
-    onShowToast(`Berhasil melunasi pembayaran order via ${method}!`);
+    onShowToast(
+      method === 'QRIS'
+        ? 'Pembayaran QRIS dicatat (masuk antrean rekonsiliasi Owner).'
+        : `Berhasil mencatat pembayaran Rp ${payableAmount.toLocaleString('id-ID')} via ${method}!`
+    );
     setDirectPaymentOrderId(null);
     setCashPaymentOrder(null);
     setQrisPaymentOrder(null);
+    setQrisReferenceInput('');
+    loadDB();
+  };
+
+  const handleRequestVoid = () => {
+    if (!voidModalOrder) return;
+    const reason = voidReasonInput.trim();
+    if (!reason) {
+      onShowToast('Alasan pembatalan/void wajib diisi.');
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const updated = orders.map(o => {
+      if (o.id === voidModalOrder.id) {
+        return {
+          ...o,
+          status: OrderStatus.PENDING_VOID,
+          voidPreviousStatus: o.status,
+          voidReason: reason,
+          voidRequestedAt: nowIso,
+          voidRequestedBy: auth.currentUser?.uid || currentUser.id,
+          voidRequestedByName: currentUser.name,
+          updatedAt: nowIso,
+        };
+      }
+      return o;
+    });
+
+    LaughDryDatabase.saveOrders(updated);
+    setOrders(updated);
+    LaughDryDatabase.logActivity(
+      auth.currentUser?.uid || currentUser.id,
+      currentUser.name,
+      currentUser.role,
+      'VOID_REQUESTED',
+      `Mengajukan pembatalan/void nota ${voidModalOrder.invoiceNumber}. Alasan: ${reason}`
+    );
+    onShowToast(`Pengajuan void ${voidModalOrder.invoiceNumber} dikirim ke Owner untuk persetujuan.`);
+    setVoidModalOrder(null);
+    setVoidReasonInput('');
     loadDB();
   };
 
   const handleDeleteOrder = (orderId: string) => {
-    if (confirm("apakah akan benar dihapus?")) {
-      const orderToDelete = orders.find(o => o.id === orderId);
-      const updated = orders.filter(o => o.id !== orderId);
-      LaughDryDatabase.saveOrders(updated);
-      setOrders(updated);
-
-      if (orderToDelete) {
-        const pDeduct = orderToDelete.pointsEarned !== undefined ? orderToDelete.pointsEarned : 1;
-        const allCustomers = LaughDryDatabase.getCustomers();
-        const updatedCustomers = allCustomers.map(c => {
-          if (c.id === orderToDelete.customerId) {
-            return {
-              ...c,
-              loyaltyPoints: Math.max(0, (c.loyaltyPoints || 0) - pDeduct)
-            };
-          }
-          return c;
-        });
-        LaughDryDatabase.saveCustomers(updatedCustomers);
-      }
-
-      LaughDryDatabase.logActivity(
-        currentUser.id,
-        currentUser.name,
-        currentUser.role,
-        'ORDER_DELETE',
-        `Menghapus orderan id [${orderId}]`
-      );
-      onShowToast("Orderan berhasil dihapus secara permanen!");
-      loadDB();
-    }
-  };
-
-  const handleClearAllActiveQueue = () => {
-    if (confirm("Apakah Anda yakin ingin menghapus semua antrean cucian aktif di cabang ini?")) {
-      const remainingOrders = orders.filter(o => o.branchId !== currentUser.branchId || o.status === OrderStatus.SELESAI || o.status === OrderStatus.DIBATALKAN || o.status === OrderStatus.DIHAPUS);
-      LaughDryDatabase.saveOrders(remainingOrders);
-      setOrders(remainingOrders);
-      LaughDryDatabase.logActivity(
-        currentUser.id,
-        currentUser.name,
-        currentUser.role,
-        'QUEUE_CLEAR_ALL',
-        'Mengosongkan papan antrean kerja aktif cabang'
-      );
-      onShowToast("Papan antrean diclear!");
-      loadDB();
-    }
+    const orderToDelete = orders.find(o => o.id === orderId);
+    if (!orderToDelete) return;
+    setVoidModalOrder(orderToDelete);
+    setVoidReasonInput('');
   };
 
   const branchOrders = orders.filter(o => o.branchId === currentUser.branchId);
@@ -618,10 +680,10 @@ export const LaundryQueue: React.FC<LaundryQueueProps> = ({
             <span className="text-[9px] text-slate-400 font-black uppercase block mb-1">Pilih Saluran Pembayaran:</span>
             <div className="grid grid-cols-2 gap-2 text-xs">
               {[
-                { key: 'Cash', label: '💵 Tunai (Cash)', desc: 'Setor uang tunai' },
-                { key: 'QRIS', label: '📱 QRIS Dinamis', desc: 'Scan barcode QR' },
-                { key: 'Transfer', label: '🏦 Transfer Bank', desc: 'Mutasi rekening' },
-                { key: 'Deposit', label: '💰 Saldo Deposit', desc: 'Potong dari deposit' }
+                { key: 'Cash' as PaymentMethod, label: '💵 Tunai (Cash)', desc: 'Setor uang tunai' },
+                { key: 'QRIS' as PaymentMethod, label: '📱 QRIS Statis', desc: 'Wajib nomor referensi' },
+                { key: 'Transfer' as PaymentMethod, label: '🏦 Transfer Bank', desc: 'Mutasi rekening' },
+                { key: 'Deposit' as PaymentMethod, label: '💰 Saldo Deposit', desc: 'Potong dari deposit' }
               ].map((opt) => (
                 <button
                   key={opt.key}
@@ -635,7 +697,7 @@ export const LaundryQueue: React.FC<LaundryQueueProps> = ({
                       setDirectPaymentOrderId(null);
                     } else if (opt.key === 'QRIS') {
                       setQrisPaymentOrder(targetOrder);
-                      setQrisStatus('pending');
+                      setQrisReferenceInput('');
                       setDirectPaymentOrderId(null);
                     } else {
                       handlePayOrder(directPaymentOrderId, opt.key);
@@ -766,76 +828,108 @@ export const LaundryQueue: React.FC<LaundryQueueProps> = ({
         </div>
       )}
 
-      {/* Modal QRIS Terintegrasi Midtrans Simulator */}
+      {/* Modal QRIS Statis (Wajib Nomor Referensi untuk Rekonsiliasi) */}
       {qrisPaymentOrder && (
         <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fadeIn" id="qris-payment-modal-queue">
           <div className="bg-white rounded-3xl p-6 max-w-sm w-full border border-slate-150 shadow-2xl space-y-4 text-left font-sans animate-scaleIn">
             <div className="text-center space-y-1">
-              <span className="text-[9.5px] bg-sky-50 text-sky-850 px-2.5 py-1 rounded-full font-black uppercase tracking-wider border border-sky-200 inline-block">
-                Midtrans Payment Gateway
+              <span className="text-[9.5px] bg-amber-50 text-amber-800 px-2.5 py-1 rounded-full font-black uppercase tracking-wider border border-amber-200 inline-block">
+                QRIS Statis • Perlu Rekonsiliasi
               </span>
-              <h4 className="font-extrabold text-slate-950 text-sm mt-2">📲 QRIS Dinamis Otomatis</h4>
+              <h4 className="font-extrabold text-slate-950 text-sm mt-2">📲 Konfirmasi Pembayaran QRIS</h4>
               <p className="text-[11px] text-slate-500 font-bold">
                 Invoice: <span className="font-mono text-sky-800">{qrisPaymentOrder.invoiceNumber}</span>
               </p>
             </div>
 
-            {/* Total Billing */}
             <div className="p-3 bg-slate-50 rounded-2xl border border-slate-150 text-center">
-              <span className="text-[9.5px] text-slate-400 font-bold block uppercase tracking-wider">Total Pembayaran</span>
-              <span className="text-emerald-800 font-black text-lg font-mono">Rp {qrisPaymentOrder.totalAmount.toLocaleString('id-ID')}</span>
+              <span className="text-[9.5px] text-slate-400 font-bold block uppercase tracking-wider">Sisa Tagihan</span>
+              <span className="text-emerald-800 font-black text-lg font-mono">
+                Rp {(qrisPaymentOrder.remainingAmount ?? qrisPaymentOrder.totalAmount).toLocaleString('id-ID')}
+              </span>
             </div>
 
-            {/* QR Code Illustration */}
-            <div className="flex flex-col items-center justify-center p-4 bg-slate-50 rounded-2xl border border-slate-150 relative">
-              <div className="w-40 h-40 bg-white p-2 rounded-xl border border-slate-200 flex items-center justify-center relative">
-                {/* Simulated QR Code SVG */}
-                <svg viewBox="0 0 100 100" className="w-full h-full text-slate-800">
-                  <path d="M5,5 h40 v40 h-40 z M15,15 h20 v20 h-20 z" fill="currentColor"/>
-                  <path d="M55,5 h40 v40 h-40 z M65,15 h20 v20 h-20 z" fill="currentColor"/>
-                  <path d="M5,55 h40 v40 h-40 z M15,65 h20 v20 h-20 z" fill="currentColor"/>
-                  <circle cx="50" cy="50" r="14" fill="#0EA5E9" />
-                  <path d="M12,48 h8 v4 h-8 z M22,48 h4 v4 h-4 z M48,12 h4 v8 h-4 z M48,22 h4 v4 h-4 z" fill="currentColor"/>
-                  <path d="M55,55 h10 v10 h-10 z M65,65 h10 v10 h-10 z M75,75 h20 v20 h-20 z M85,55 h10 v10 h-10 z" fill="currentColor"/>
-                  <path d="M55,85 h10 v10 h-10 z M85,75 h10 v10 h-10 z M65,85 h10 v10 h-10 z" fill="currentColor"/>
-                  <text x="50" y="53" fill="white" fontSize="9" fontWeight="black" textAnchor="middle" fontFamily="sans-serif">QRIS</text>
-                </svg>
-              </div>
-              <span className="text-[9px] text-slate-400 font-bold block uppercase mt-2.5 tracking-wider">Silakan Scan pakai GoPay, OVO, ShopeePay, Dana, LinkAja</span>
+            <div className="space-y-1.5">
+              <label className="text-[10px] font-bold text-slate-600 uppercase block">
+                Nomor Referensi / RRN QRIS (Wajib)
+              </label>
+              <input
+                type="text"
+                value={qrisReferenceInput}
+                onChange={(e) => setQrisReferenceInput(e.target.value)}
+                placeholder="Contoh: 123456789012"
+                className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-xs font-mono font-bold text-slate-800 focus:outline-none focus:bg-white focus:border-emerald-500"
+              />
+              <p className="text-[10px] text-slate-500 leading-snug">
+                Pastikan dana telah masuk pada mutasi merchant sebelum menekan konfirmasi. Transaksi akan ditandai <strong>Perlu Rekonsiliasi</strong> di laporan Owner.
+              </p>
             </div>
 
-            {/* Midtrans Status Box */}
-            <div className="p-3 bg-orange-50 border border-orange-150 rounded-2xl text-center space-y-1">
-              <div className="flex items-center justify-center gap-2 text-xs font-bold text-orange-850">
-                <span className="w-2 h-2 rounded-full bg-orange-500 animate-ping"></span>
-                <span>CALLBACK SECURE SANDBOX: MENUNGGU PEMBAYARAN...</span>
-              </div>
-              <span className="text-[10px] text-orange-600 font-mono block">Kode referensi transaksi terverifikasi: md-{qrisPaymentOrder.invoiceNumber}</span>
-            </div>
-
-            {/* Actions */}
             <div className="space-y-2">
               <button
                 type="button"
-                onClick={() => {
-                  // Simulate success immediately
-                  onShowToast("🟢 Callback Midtrans Berhasil diterima! Pembayaran lunas via QRIS.");
-                  handlePayOrder(qrisPaymentOrder.id, 'QRIS');
-                }}
-                className="w-full py-3 bg-emerald-500 hover:bg-emerald-600 text-white font-black text-xs rounded-xl shadow-md transition cursor-pointer text-center flex items-center justify-center gap-1"
+                disabled={!qrisReferenceInput.trim()}
+                onClick={() => handlePayOrder(qrisPaymentOrder.id, 'QRIS', qrisReferenceInput.trim())}
+                className="w-full py-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-40 disabled:cursor-not-allowed text-white font-black text-xs rounded-xl shadow-md transition cursor-pointer text-center"
               >
-                <span>🟢 SIMULASI CALLBACK BAYAR SUKSES (SANDBOX)</span>
+                Catat Pembayaran QRIS
               </button>
 
               <button
                 type="button"
                 onClick={() => {
                   setQrisPaymentOrder(null);
+                  setQrisReferenceInput('');
                   setDirectPaymentOrderId(qrisPaymentOrder.id);
                 }}
-                className="w-full py-2 bg-slate-100 hover:bg-slate-205 text-slate-650 font-bold text-xs rounded-xl transition cursor-pointer text-center"
+                className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-600 font-bold text-xs rounded-xl transition cursor-pointer text-center"
               >
-                Batal Selesaikan Sekarang
+                Kembali
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Ajukan Void / Pembatalan Order */}
+      {voidModalOrder && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50 animate-fadeIn" id="void-request-modal-queue">
+          <div className="bg-white rounded-3xl p-6 max-w-sm w-full border border-slate-150 shadow-2xl space-y-4 text-left font-sans animate-scaleIn">
+            <div>
+              <span className="text-[10px] font-black uppercase text-rose-600 tracking-wider">Persetujuan Owner Diperlukan</span>
+              <h4 className="font-extrabold text-slate-900 text-base mt-0.5">Ajukan Pembatalan / Void</h4>
+              <p className="text-[11px] text-slate-500 mt-1">
+                Nota <strong className="font-mono text-slate-800">{voidModalOrder.invoiceNumber}</strong> akan berstatus <strong className="text-amber-700">Menunggu Void</strong> sampai disetujui oleh Owner.
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label className="text-[10px] font-bold text-slate-600 uppercase">Alasan Pembatalan (Wajib)</label>
+              <textarea
+                value={voidReasonInput}
+                onChange={(e) => setVoidReasonInput(e.target.value)}
+                rows={3}
+                placeholder="Contoh: Salah input berat / pelanggan membatalkan pesanan..."
+                className="w-full bg-slate-50 border border-slate-200 rounded-xl p-2.5 text-xs font-medium text-slate-800 focus:outline-none focus:bg-white focus:border-rose-500"
+              />
+            </div>
+            <div className="flex gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setVoidModalOrder(null);
+                  setVoidReasonInput('');
+                }}
+                className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-xl font-bold text-xs cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={!voidReasonInput.trim()}
+                onClick={handleRequestVoid}
+                className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-40 text-white rounded-xl font-black text-xs cursor-pointer"
+              >
+                Kirim Pengajuan Void
               </button>
             </div>
           </div>

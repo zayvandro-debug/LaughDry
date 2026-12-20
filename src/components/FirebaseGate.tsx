@@ -292,6 +292,10 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
         localStorage.removeItem('laughdry_firebase_disabled');
         localStorage.setItem('laughdry_firebase_uid', result.user.uid);
         sessionStorage.removeItem('laughdry_active_role');
+        sessionStorage.removeItem('laughdry_session_role');
+        sessionStorage.removeItem('laughdry_active_branch_id');
+        sessionStorage.removeItem('laughdry_active_cross_branch');
+        sessionStorage.removeItem('laughdry_active_permissions');
         await registerEmailMapping(result.user);
         setSuccessMsg('Autentikasi akun Gmail berhasil! Mengarahkan ke opsi pengguna (Owner / Kasir)...');
         setTimeout(() => {
@@ -527,6 +531,10 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
         localStorage.removeItem('laughdry_firebase_disabled');
         localStorage.setItem('laughdry_firebase_uid', userCredential.user.uid);
         sessionStorage.removeItem('laughdry_active_role');
+        sessionStorage.removeItem('laughdry_session_role');
+        sessionStorage.removeItem('laughdry_active_branch_id');
+        sessionStorage.removeItem('laughdry_active_cross_branch');
+        sessionStorage.removeItem('laughdry_active_permissions');
         await registerEmailMapping(userCredential.user);
         setSuccessMsg('Autentikasi berhasil! Membuka gerbang LaughDry...');
         setTimeout(() => {

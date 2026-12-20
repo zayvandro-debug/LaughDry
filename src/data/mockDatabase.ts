@@ -18,9 +18,29 @@ import {
   SystemSettings,
   SettingsVersion,
   AttendanceRecord,
+  PaymentRecord,
 } from '../types';
 import { LaundryService } from '../services/laundryService';
-import { db, auth, setFirebaseQuotaExceeded, collection, doc, onSnapshot, waitForAuthReady } from '../lib/firebase';
+import { FinancialLedgerService } from '../services/financialLedgerService';
+import { ArchiveService, ArchivedOrder } from '../services/archiveService';
+import { SyncMonitorService, isQuotaErrorMessage } from '../services/syncMonitorService';
+import {
+  mergeActiveWindowOrders,
+  mergeRecordsByUpdatedAt,
+} from '../domain/syncMerge';
+import { buildLegacyBackfillPayments, CURRENT_SCHEMA_VERSION, migrateOrderToV2 } from '../domain/migration';
+import {
+  db,
+  auth,
+  setFirebaseQuotaExceeded,
+  collection,
+  doc,
+  onSnapshot,
+  query,
+  where,
+  waitForAuthReady,
+  type QueryDocumentSnapshot,
+} from '../lib/firebase';
 import { sanitizeUserListForStorage } from '../utils/rbac';
 import {
   isBase64DataUrl,
@@ -75,6 +95,7 @@ Berikut rincian nota Anda:
 🧺 Layanan: *{{services_list}}*
 ⚖️ Berat / Jumlah: *{{total_quantity}}*
 🌸 Pilihan Aroma: *{{perfume}}*
+🏷️ Diskon: {{discount_info}}
 💰 Total Biaya: *{{total_amount}}*
 💳 Pembayaran: *{{payment_method}}* ({{payment_status}})
 🕒 Estimasi Selesai: *{{estimated_completion}}*
@@ -121,9 +142,15 @@ Promo berlaku hingga akhir bulan ini.`
 const INITIAL_ATTENDANCE: AttendanceRecord[] = [];
 
 const INITIAL_SETTINGS: SystemSettings = {
+  schemaVersion: CURRENT_SCHEMA_VERSION,
+  timezone: 'Asia/Jakarta',
   logoUrl: '',
   pointsMultiplier: 10000, // 1 point per 10,000 IDR
   pointsValue: 100, // 1 point = 100 IDR discount
+  loyaltyStampsPerFreeWash: 10,
+  loyaltyFreeKg: 3,
+  carrierBagDiscountPercent: 5,
+  minKiloanBillingKg: 3,
   bluetoothPrinterAddress: 'CC:3F:1D:9B:D2:4E (Thermal POS-58)',
   branchPhone: '0812-3456-7890',
   vercelTrackingUrl: 'https://laughdry-steel.vercel.app',
@@ -153,6 +180,7 @@ const INITIAL_SETTINGS: SystemSettings = {
     { id: 'estimated_time', label: 'Estimasi Ambil Cucian', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, isVisibleInti: false, spacing: 4 },
     { id: 'perfume_fragrance', label: 'Aroma Parfum Terpilih', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, isVisibleInti: false, spacing: 4 },
     { id: 'item_list', label: 'Daftar Cucian & Harga', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, isVisibleInti: true, spacing: 4 },
+    { id: 'discount_info', label: 'Informasi Diskon', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, isVisibleInti: true, spacing: 4 },
     { id: 'total_charge', label: 'Total Tagihan Biaya', fontSize: 12, alignment: 'right', isBold: true, isVisible: true, showPrefix: true, isItalic: false, isVisibleInti: true, spacing: 4 },
     { id: 'member_points', label: 'Poin Member', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, isVisibleInti: false, spacing: 4 },
     { id: 'footer_terms', label: 'Catatan & Ucapan Terima Kasih', fontSize: 9, alignment: 'center', isBold: false, isVisible: true, showPrefix: true, isItalic: false, isVisibleInti: false, spacing: 4 },
@@ -182,14 +210,230 @@ const INITIAL_SETTINGS_HISTORY: SettingsVersion[] = [
   }
 ];
 
+const IN_MEMORY_COLLECTION_KEYS = new Set<string>([
+  'orders',
+  'customers',
+  'expenses',
+  'attendance',
+  'audit_logs',
+  'archived_orders',
+]);
+
 export class LaughDryDatabase {
+  // In-memory store backed by Firestore persistentLocalCache (never mirrors full collections into localStorage)
+  private static memoryStore = new Map<string, any>();
+  private static completedCursor: QueryDocumentSnapshot | null = null;
+  private static completedHasMore = true;
+  private static completedLoading = false;
+  private static archivedCursor: QueryDocumentSnapshot | null = null;
+  private static archivedHasMore = true;
+  private static archivedLoading = false;
+
   private static loadKey<T>(key: string, defaultValue: T): T {
+    if (IN_MEMORY_COLLECTION_KEYS.has(key)) {
+      if (this.memoryStore.has(key)) {
+        return this.memoryStore.get(key) as T;
+      }
+      // One-time read from legacy localStorage key if present before cleanup
+      if (typeof localStorage !== 'undefined') {
+        const legacyRaw = localStorage.getItem(`laughdry_${key}`);
+        if (legacyRaw) {
+          try {
+            const parsed = JSON.parse(legacyRaw);
+            this.memoryStore.set(key, parsed);
+            return parsed as T;
+          } catch {
+            // ignore corrupted legacy entry
+          }
+        }
+      }
+      return defaultValue;
+    }
+    if (typeof localStorage === 'undefined') return defaultValue;
     const data = localStorage.getItem(`laughdry_${key}`);
     return data ? JSON.parse(data) : defaultValue;
   }
 
   private static saveKey<T>(key: string, value: T): void {
+    if (IN_MEMORY_COLLECTION_KEYS.has(key)) {
+      this.memoryStore.set(key, value);
+      return;
+    }
+    if (typeof localStorage === 'undefined') return;
     localStorage.setItem(`laughdry_${key}`, JSON.stringify(value));
+  }
+
+  private static clearLegacyCollectionLocalStorage(): void {
+    if (typeof localStorage === 'undefined') return;
+    IN_MEMORY_COLLECTION_KEYS.forEach((key) => {
+      try {
+        localStorage.removeItem(`laughdry_${key}`);
+      } catch {
+        // ignore
+      }
+    });
+  }
+
+  private static getPendingIdsForType(type: string): {
+    saveIds: Set<string>;
+    deleteIds: Set<string>;
+  } {
+    const saveIds = new Set<string>();
+    const deleteIds = new Set<string>();
+    for (const p of this.getPendingSyncs()) {
+      if (p.type !== type || !p.payloadId) continue;
+      if (p.action === 'delete') deleteIds.add(p.payloadId);
+      else saveIds.add(p.payloadId);
+    }
+    return { saveIds, deleteIds };
+  }
+
+  public static getCompletedPaginationState(): { hasMore: boolean; isLoading: boolean } {
+    return { hasMore: this.completedHasMore, isLoading: this.completedLoading };
+  }
+
+  public static getArchivedPaginationState(): { hasMore: boolean; isLoading: boolean } {
+    return { hasMore: this.archivedHasMore, isLoading: this.archivedLoading };
+  }
+
+  private static isAuthoritativeCashierSession(): boolean {
+    const authEmail = auth.currentUser?.email?.toLowerCase().trim() || '';
+    if (authEmail.endsWith('@staff.laughdry.app')) return true;
+    if (typeof sessionStorage === 'undefined') return false;
+    const sessionRole = sessionStorage.getItem('laughdry_session_role');
+    if (sessionRole === 'owner') return false;
+    if (sessionRole === 'karyawan') return true;
+    return sessionStorage.getItem('laughdry_active_role') === 'karyawan';
+  }
+
+  private static resolveActivePermissions(): string[] {
+    if (typeof sessionStorage !== 'undefined') {
+      const raw = sessionStorage.getItem('laughdry_active_permissions');
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed)) return parsed.map(String);
+        } catch {
+          // ignore malformed sessionStorage value
+        }
+      }
+    }
+    const users = this.loadKey<User[]>('users', []);
+    const matched = users.find((u) => u.authUid && u.authUid === auth.currentUser?.uid);
+    return Array.isArray(matched?.permissions) ? matched!.permissions : [];
+  }
+
+  private static hasCrossBranchAccess(): boolean {
+    if (!this.isAuthoritativeCashierSession()) return true;
+    if (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('laughdry_active_cross_branch') === 'true') {
+      return true;
+    }
+    const perms = this.resolveActivePermissions();
+    if (perms.includes('cross_branch') || perms.includes('all')) return true;
+    const users = this.loadKey<User[]>('users', []);
+    const matched = users.find((u) => u.authUid && u.authUid === auth.currentUser?.uid);
+    return Boolean(matched?.allowCrossBranch || matched?.permissions?.includes('cross_branch') || matched?.permissions?.includes('all'));
+  }
+
+  private static hasActivePermission(perm: string): boolean {
+    if (!this.isAuthoritativeCashierSession()) return true;
+    const perms = this.resolveActivePermissions();
+    return perms.includes('all') || perms.includes(perm);
+  }
+
+  private static resolveActiveBranchScope(): string | undefined {
+    if (!this.isAuthoritativeCashierSession()) return undefined;
+    if (this.hasCrossBranchAccess()) return undefined;
+    const savedBranchId = typeof sessionStorage !== 'undefined'
+      ? sessionStorage.getItem('laughdry_active_branch_id')?.trim()
+      : '';
+    if (savedBranchId) return savedBranchId;
+    const users = this.loadKey<User[]>('users', []);
+    const matched = users.find((u) => u.authUid && u.authUid === auth.currentUser?.uid);
+    return matched?.branchId?.trim() || undefined;
+  }
+
+  private static isBranchScopeMissingForCashier(branchScope?: string): boolean {
+    return this.isAuthoritativeCashierSession() && !this.hasCrossBranchAccess() && !branchScope;
+  }
+
+  public static async loadMoreCompletedOrders(pageSize: number = 50): Promise<{
+    loadedCount: number;
+    hasMore: boolean;
+  }> {
+    if (this.completedLoading || !this.completedHasMore || this.isFirebaseQuotaExceeded()) {
+      return { loadedCount: 0, hasMore: this.completedHasMore };
+    }
+    const branchId = this.resolveActiveBranchScope();
+    if (this.isBranchScopeMissingForCashier(branchId)) {
+      return { loadedCount: 0, hasMore: false };
+    }
+    this.completedLoading = true;
+    try {
+      const page = await LaundryService.getCompletedOrdersPage({
+        branchId,
+        pageSize,
+        cursor: this.completedCursor,
+      });
+      this.completedCursor = page.lastDoc;
+      this.completedHasMore = page.hasMore;
+
+      if (page.orders.length > 0) {
+        const current = this.getOrders();
+        const { saveIds, deleteIds } = this.getPendingIdsForType('order');
+        const migrated = page.orders.filter((o) => this.isValidOrder(o)).map((o) => migrateOrderToV2(o));
+        const merged = mergeRecordsByUpdatedAt(migrated, current, saveIds, deleteIds);
+        merged.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+        this.saveKey('orders', merged);
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('laughdry_orders_updated'));
+          window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+        }
+      }
+      return { loadedCount: page.orders.length, hasMore: page.hasMore };
+    } finally {
+      this.completedLoading = false;
+    }
+  }
+
+  public static async loadArchivedOrdersPage(reset: boolean = false, pageSize: number = 50): Promise<{
+    loadedCount: number;
+    hasMore: boolean;
+  }> {
+    if (this.archivedLoading || this.isFirebaseQuotaExceeded()) {
+      return { loadedCount: 0, hasMore: this.archivedHasMore };
+    }
+    if (reset) {
+      this.archivedCursor = null;
+      this.archivedHasMore = true;
+    } else if (!this.archivedHasMore) {
+      return { loadedCount: 0, hasMore: false };
+    }
+    const branchId = this.resolveActiveBranchScope();
+    if (this.isBranchScopeMissingForCashier(branchId)) {
+      return { loadedCount: 0, hasMore: false };
+    }
+    this.archivedLoading = true;
+    try {
+      const page = await ArchiveService.getArchivedOrdersPage({
+        branchId,
+        pageSize,
+        cursor: this.archivedCursor,
+      });
+      this.archivedCursor = page.lastDoc;
+      this.archivedHasMore = page.hasMore;
+      const existing = reset ? [] : this.getArchivedOrders();
+      const merged = mergeRecordsByUpdatedAt(page.orders as Order[], existing);
+      merged.sort((a, b) =>
+        Date.parse(((b as ArchivedOrder).archivedAt || b.updatedAt || b.createdAt || '')) -
+        Date.parse(((a as ArchivedOrder).archivedAt || a.updatedAt || a.createdAt || ''))
+      );
+      this.saveKey('archived_orders', merged);
+      this.debouncedDispatch('laughdry_archived_orders_updated');
+      return { loadedCount: page.orders.length, hasMore: page.hasMore };
+    } finally {
+      this.archivedLoading = false;
+    }
   }
 
   /**
@@ -353,11 +597,19 @@ export class LaughDryDatabase {
 
     const sharedDbId = localStorage.getItem('laughdry_shared_database_id')?.trim() || '';
     const tenantOwnerUid = sharedDbId || uid;
-    const activeRole = typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('laughdry_active_role') : null;
-    const isLikelyOwner = activeRole !== 'karyawan' && Boolean(auth.currentUser);
+    const isCashierSession = this.isAuthoritativeCashierSession();
+    const isLikelyOwner = !isCashierSession && Boolean(auth.currentUser);
 
+    SyncMonitorService.setSyncing(true);
     try {
       localStorage.setItem('laughdry_skip_demo_seeds', 'true');
+
+      // WAJIB: Flush antrean lokal SEBELUM sinkronisasi agar pending write tidak pernah tertimpa!
+      try {
+        await this.processPendingSyncs();
+      } catch (flushErr) {
+        SyncMonitorService.recordError('sync.flushPendingBeforeSync', flushErr);
+      }
 
       // 0. Users (Owner & Kasir - always sanitized without plaintext passwords)
       try {
@@ -365,7 +617,7 @@ export class LaughDryDatabase {
         const validUsers = sanitizeUserListForStorage(firestoreUsers.filter(u => this.isValidUser(u)));
         if (validUsers.length > 0) {
           this.saveKey('users', validUsers);
-        } else {
+        } else if (isLikelyOwner) {
           const localUsers = sanitizeUserListForStorage(this.getUsers().filter(u => this.isValidUser(u)));
           const finalUsers = localUsers.length > 0 ? localUsers : INITIAL_USERS;
           this.saveKey('users', finalUsers);
@@ -374,11 +626,11 @@ export class LaughDryDatabase {
               await LaundryService.saveFirestoreUser(u);
             }
           } catch (e) {
-            console.warn("Could not save initial users to Firestore:", e);
+            SyncMonitorService.recordError('sync.users.seed', e);
           }
         }
       } catch (err) {
-        console.warn("Failed syncing users step:", err);
+        SyncMonitorService.recordError('sync.users', err);
       }
 
       // 1. Branches
@@ -387,7 +639,7 @@ export class LaughDryDatabase {
         const validBranches = firestoreBranches.filter(b => this.isValidBranch(b));
         if (validBranches.length > 0) {
           this.saveKey('branches', validBranches);
-        } else {
+        } else if (isLikelyOwner) {
           const localBranches = this.getBranches().filter(b => this.isValidBranch(b));
           const finalBranches = localBranches.length > 0 ? localBranches : INITIAL_BRANCHES;
           this.saveKey('branches', finalBranches);
@@ -396,11 +648,11 @@ export class LaughDryDatabase {
               await LaundryService.saveBranch(b);
             }
           } catch (e) {
-            console.warn("Could not save initial branches to Firestore:", e);
+            SyncMonitorService.recordError('sync.branches.seed', e);
           }
         }
       } catch (err) {
-        console.warn("Failed syncing branches step:", err);
+        SyncMonitorService.recordError('sync.branches', err);
       }
 
       // 2. Services
@@ -409,7 +661,7 @@ export class LaughDryDatabase {
         const validServices = firestoreServices.filter(s => this.isValidService(s));
         if (validServices.length > 0) {
           this.saveKey('services', validServices);
-        } else {
+        } else if (isLikelyOwner) {
           const localServices = this.getServices().filter(s => this.isValidService(s));
           const finalServices = localServices.length > 0 ? localServices : INITIAL_SERVICES;
           this.saveKey('services', finalServices);
@@ -418,38 +670,114 @@ export class LaughDryDatabase {
               await LaundryService.saveService(s);
             }
           } catch (e) {
-            console.warn("Could not save initial services to Firestore:", e);
+            SyncMonitorService.recordError('sync.services.seed', e);
           }
         }
       } catch (err) {
-        console.warn("Failed syncing services step:", err);
+        SyncMonitorService.recordError('sync.services', err);
       }
 
-      // 3. Customers
+      // 3. Customers (merge per-document by updatedAt/lastActive; never lose pending writes)
       try {
         const customers = await LaundryService.getCustomers();
         const validCustomers = customers.filter(c => this.isValidCustomer(c));
-        this.saveKey('customers', validCustomers);
+        const { saveIds, deleteIds } = this.getPendingIdsForType('customer');
+        const mergedCustomers = mergeRecordsByUpdatedAt(
+          validCustomers,
+          this.getCustomers(),
+          saveIds,
+          deleteIds
+        );
+        this.saveKey('customers', mergedCustomers);
       } catch (err) {
-        console.warn("Failed syncing customers step:", err);
+        SyncMonitorService.recordError('sync.customers', err);
       }
 
-      // 4. Orders
-      try {
-        const orders = await LaundryService.getOrders();
-        const validOrders = orders.filter(o => this.isValidOrder(o));
-        this.saveKey('orders', validOrders);
-      } catch (err) {
-        console.warn("Failed syncing orders step:", err);
+      // 4. Orders — Query berjendela: order aktif + halaman pertama riwayat selesai (limit 50)
+      const branchScope = this.resolveActiveBranchScope();
+      const missingBranchScope = this.isBranchScopeMissingForCashier(branchScope);
+      const canReadExpenses =
+        !isCashierSession ||
+        this.hasActivePermission('manage_expenses') ||
+        this.hasActivePermission('view_reports');
+
+      let syncedOrders: Order[] = [];
+      if (!missingBranchScope) {
+        try {
+          const [activeOrders, completedPage] = await Promise.all([
+            LaundryService.getActiveOrders(branchScope),
+            LaundryService.getCompletedOrdersPage({ branchId: branchScope, pageSize: 50 }),
+          ]);
+          this.completedCursor = completedPage.lastDoc;
+          this.completedHasMore = completedPage.hasMore;
+
+          const remoteCombined = [...activeOrders, ...completedPage.orders]
+            .filter(o => this.isValidOrder(o))
+            .map(o => migrateOrderToV2(o));
+
+          const { saveIds, deleteIds } = this.getPendingIdsForType('order');
+          const mergedOrders = mergeRecordsByUpdatedAt(
+            remoteCombined,
+            this.getOrders(),
+            saveIds,
+            deleteIds
+          ).sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+
+          syncedOrders = mergedOrders;
+          this.saveKey('orders', mergedOrders);
+        } catch (err) {
+          SyncMonitorService.recordError('sync.orders', err);
+        }
       }
 
-      // 5. Expenses
+      // 4b. Financial ledgers (payments branch-scoped, deposit_mutations, loyalty_mutations)
+      if (!missingBranchScope) {
+        try {
+          const firestorePayments = await FinancialLedgerService.getPayments(branchScope);
+          const localPayments = this.getPayments();
+          const pMap = new Map<string, PaymentRecord>();
+          localPayments.forEach(p => pMap.set(p.id, p));
+          firestorePayments.forEach(p => pMap.set(p.id, p));
+          let mergedPayments = Array.from(pMap.values());
+          const backfilled = buildLegacyBackfillPayments(syncedOrders, mergedPayments);
+          if (backfilled.length > 0) {
+            mergedPayments = [...backfilled, ...mergedPayments];
+          }
+          mergedPayments.sort((a, b) => new Date(b.paidAt).getTime() - new Date(a.paidAt).getTime());
+          this.saveKey('payments', mergedPayments);
+        } catch (err) {
+          SyncMonitorService.recordError('sync.payments', err);
+        }
+      }
       try {
-        const expenses = await LaundryService.getExpenses();
-        const validExpenses = expenses.filter(e => this.isValidExpense(e));
-        this.saveKey('expenses', validExpenses);
+        const depMuts = await FinancialLedgerService.getDepositMutations();
+        if (depMuts.length > 0) this.saveKey('deposits', depMuts);
       } catch (err) {
-        console.warn("Failed syncing expenses step:", err);
+        SyncMonitorService.recordError('sync.deposits', err);
+      }
+      try {
+        const loyMuts = await FinancialLedgerService.getLoyaltyMutations();
+        if (loyMuts.length > 0) this.saveKey('loyalty', loyMuts);
+      } catch (err) {
+        SyncMonitorService.recordError('sync.loyalty', err);
+      }
+
+      // 5. Expenses (branch-scoped & restricted to manage_expenses / view_reports)
+      if (canReadExpenses && !missingBranchScope) {
+        try {
+          const expenses = await LaundryService.getExpenses(branchScope);
+          const validExpenses = expenses.filter(e => this.isValidExpense(e));
+          const { saveIds, deleteIds } = this.getPendingIdsForType('expense');
+          const mergedExpenses = mergeRecordsByUpdatedAt(
+            validExpenses,
+            this.getExpenses(),
+            saveIds,
+            deleteIds
+          );
+          this.saveKey('expenses', mergedExpenses);
+        } catch (err) {
+          SyncMonitorService.recordError('sync.expenses', err);
+        }
       }
 
       // 6. Settings (never persist raw base64 data URLs to Firestore; auto-migrate legacy ones for owner)
@@ -490,13 +818,15 @@ export class LaughDryDatabase {
         console.warn("Failed syncing settings step:", err);
       }
 
-      // 7. Attendance
-      try {
-        const attendance = await LaundryService.getAttendanceRecords();
-        const validAttendance = attendance.filter(a => this.isValidAttendance(a));
-        this.saveKey('attendance', validAttendance);
-      } catch (err) {
-        console.warn("Failed syncing attendance step:", err);
+      // 7. Attendance (branch-scoped for cashiers)
+      if (!missingBranchScope) {
+        try {
+          const attendance = await LaundryService.getAttendanceRecords(branchScope);
+          const validAttendance = attendance.filter(a => this.isValidAttendance(a));
+          this.saveKey('attendance', validAttendance);
+        } catch (err) {
+          console.warn("Failed syncing attendance step:", err);
+        }
       }
 
       // 8. Perfumes (parfume collection)
@@ -505,7 +835,7 @@ export class LaughDryDatabase {
         const validPerfumes = firestorePerfumes.filter(p => this.isValidPerfume(p));
         if (validPerfumes.length > 0) {
           this.saveKey('perfumes', validPerfumes);
-        } else {
+        } else if (isLikelyOwner) {
           const localPerfumes = this.getPerfumes().filter(p => this.isValidPerfume(p));
           const finalPerfumes = localPerfumes.length > 0 ? localPerfumes : [
             { id: 'pf-1', name: 'Floral', description: 'Keharuman bunga akasia anggun yang indah', isActive: true, icon: '🌸' },
@@ -531,7 +861,7 @@ export class LaughDryDatabase {
         const firestoreTemplates = await LaundryService.getTemplates();
         if (firestoreTemplates.length > 0) {
           this.saveKey('templates', firestoreTemplates);
-        } else {
+        } else if (isLikelyOwner) {
           // If Firestore has no templates, sync the local ones up to Firestore
           const localTemplates = this.getTemplates();
           await LaundryService.saveTemplates(localTemplates);
@@ -558,9 +888,16 @@ export class LaughDryDatabase {
         }
       }
 
+      // Bersihkan salinan lama koleksi penuh dari localStorage setelah cache Firestore terhidrasi
+      if (this.getPendingSyncs().length === 0) {
+        this.clearLegacyCollectionLocalStorage();
+      }
       window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
     } catch (e) {
+      SyncMonitorService.recordError('syncFromFirestore', e);
       console.error("Gagal sinkronasi awal Firestore:", e);
+    } finally {
+      SyncMonitorService.setSyncing(false);
     }
   }
 
@@ -616,6 +953,127 @@ export class LaughDryDatabase {
     });
   }
 
+  private static isPermissionDeniedError(err: any): boolean {
+    const code = String(err?.code || '').toLowerCase();
+    const msg = String(err?.message || '').toLowerCase();
+    return (
+      code === 'permission-denied' ||
+      msg.includes('permission-denied') ||
+      msg.includes('missing or insufficient permissions')
+    );
+  }
+
+  private static getCurrentTenantOwnerUid(): string {
+    const shared = typeof localStorage !== 'undefined' ? localStorage.getItem('laughdry_shared_database_id')?.trim() : '';
+    if (shared) return shared;
+    return auth.currentUser?.uid || (typeof localStorage !== 'undefined' ? localStorage.getItem('laughdry_firebase_uid')?.trim() : '') || '';
+  }
+
+  private static isPendingSyncAllowedForCurrentSession(item: any): boolean {
+    if (!item || !item.type) return false;
+    const currentOwnerUid = this.getCurrentTenantOwnerUid();
+    if (item.ownerUid && currentOwnerUid && item.ownerUid !== currentOwnerUid) {
+      return false;
+    }
+    const isCashier = this.isAuthoritativeCashierSession();
+    if (!isCashier) return true;
+
+    // Owner-only collections must not be flushed by a cashier session
+    if (['branch', 'service', 'settings', 'user', 'parfume'].includes(item.type)) {
+      return false;
+    }
+
+    const branchScope = this.resolveActiveBranchScope();
+    const itemBranchId = item.branchId || item.payload?.branchId || '';
+
+    if (item.type === 'order') {
+      if (item.action === 'delete') return false;
+      if (!this.hasActivePermission('create_order')) return false;
+      if (branchScope && itemBranchId && itemBranchId !== branchScope) return false;
+      return true;
+    }
+
+    if (item.type === 'expense') {
+      if (!this.hasActivePermission('manage_expenses')) return false;
+      if (branchScope && itemBranchId && itemBranchId !== branchScope) return false;
+      return true;
+    }
+
+    if (item.type === 'attendance') {
+      if (branchScope && itemBranchId && itemBranchId !== branchScope) return false;
+      return true;
+    }
+
+    return true;
+  }
+
+  private static enqueuePendingItem(
+    type: string,
+    action: 'save' | 'delete',
+    payloadId: string,
+    payload: any
+  ): void {
+    const pending = this.getPendingSyncs();
+    const filtered = pending.filter(item => !(item.type === type && item.payloadId === payloadId && item.action === action));
+    const newItem = {
+      id: `sync-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
+      type,
+      action,
+      payloadId,
+      payload,
+      ownerUid: this.getCurrentTenantOwnerUid(),
+      branchId: payload?.branchId || this.resolveActiveBranchScope() || undefined,
+      actorRole: this.isAuthoritativeCashierSession() ? 'karyawan' : 'owner',
+      timestamp: Date.now(),
+    };
+    const nextPending = [...filtered, newItem];
+    this.saveKey('pending_syncs', nextPending);
+    SyncMonitorService.setPendingQueueCount(nextPending.length);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('laughdry_sync_queue_updated'));
+    }
+  }
+
+  private static recordBlockedSync(item: any, reason: string): void {
+    const existing = this.loadKey<any[]>('blocked_syncs', []);
+    const filtered = existing.filter(
+      (b) => !(b.type === item.type && b.payloadId === item.payloadId && b.action === item.action)
+    );
+    const updated = [
+      ...filtered,
+      {
+        ...item,
+        blockedAt: new Date().toISOString(),
+        blockedReason: reason.slice(0, 300),
+      },
+    ].slice(-50);
+    this.saveKey('blocked_syncs', updated);
+  }
+
+  public static requeueBlockedSyncsForOwner(): number {
+    if (this.isAuthoritativeCashierSession()) return 0;
+    const blocked = this.loadKey<any[]>('blocked_syncs', []);
+    if (blocked.length === 0) return 0;
+    const currentOwnerUid = this.getCurrentTenantOwnerUid();
+    const toRetry: any[] = [];
+    const stillBlocked: any[] = [];
+    for (const item of blocked) {
+      if (!item.ownerUid || !currentOwnerUid || item.ownerUid === currentOwnerUid) {
+        const { blockedAt: _a, blockedReason: _r, ...clean } = item;
+        toRetry.push(clean);
+      } else {
+        stillBlocked.push(item);
+      }
+    }
+    if (toRetry.length > 0) {
+      const pending = this.getPendingSyncs();
+      this.saveKey('pending_syncs', [...pending, ...toRetry]);
+      this.saveKey('blocked_syncs', stillBlocked);
+      SyncMonitorService.setPendingQueueCount(pending.length + toRetry.length);
+    }
+    return toRetry.length;
+  }
+
   // Save helper that tries to execute Firestore write, or queues it if offline or failed
   public static async queueSync(
     type: 'order' | 'customer' | 'expense' | 'attendance' | 'branch' | 'service' | 'settings' | 'user' | 'parfume',
@@ -627,57 +1085,46 @@ export class LaughDryDatabase {
       return;
     }
 
-    // [FIX RACE CONDITION] Tunggu Firebase Auth selesai restore session sebelum cek uid.
-    // Tanpa ini, auth.currentUser masih null saat page baru load meskipun user sudah login,
-    // menyebabkan semua write di-skip dan data tidak tersimpan ke Firestore.
     await waitForAuthReady();
 
-    // [FIX] Cek auth.currentUser langsung, bukan hanya localStorage
     const uid = auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid');
     if (!uid || uid === 'default') {
-      const pending = this.getPendingSyncs();
-      const filtered = pending.filter(item => !(item.type === type && item.payloadId === payloadId && item.action === action));
-      const newItem = {
-        id: `sync-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
-        type,
-        action,
-        payloadId,
-        payload,
-        timestamp: Date.now()
-      };
-      this.saveKey('pending_syncs', [...filtered, newItem]);
-      if (typeof window !== 'undefined') {
-        window.dispatchEvent(new CustomEvent('laughdry_sync_queue_updated'));
-      }
+      this.enqueuePendingItem(type, action, payloadId, payload);
       return;
     }
+
+    const candidateItem = {
+      type,
+      action,
+      payloadId,
+      payload,
+      ownerUid: this.getCurrentTenantOwnerUid(),
+      branchId: payload?.branchId || this.resolveActiveBranchScope() || undefined,
+    };
+
+    if (!this.isPendingSyncAllowedForCurrentSession(candidateItem)) {
+      console.warn(`[queueSync] Menunda ${type} (${payloadId}) karena sesi saat ini tidak memiliki izin.`);
+      return;
+    }
+
     try {
       if (navigator.onLine) {
         await this.executeSync(type, action, payloadId, payload);
         return; // Synchronized successfully
       }
-    } catch (err) {
+    } catch (err: any) {
+      if (this.isPermissionDeniedError(err)) {
+        console.warn(`[queueSync] Akses ditolak untuk ${type} (${payloadId}), dipindahkan ke karantina sinkronisasi agar tidak berulang.`);
+        this.recordBlockedSync(
+          { ...candidateItem, actorRole: this.isAuthoritativeCashierSession() ? 'karyawan' : 'owner', timestamp: Date.now() },
+          err?.message || 'permission-denied'
+        );
+        return;
+      }
       console.warn(`Direct write failed for ${type} ${payloadId}, queuing for offline sync...`, err);
     }
-    
-    const pending = this.getPendingSyncs();
-    const filtered = pending.filter(item => !(item.type === type && item.payloadId === payloadId && item.action === action));
-    
-    const newItem = {
-      id: `sync-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`,
-      type,
-      action,
-      payloadId,
-      payload,
-      timestamp: Date.now()
-    };
-    
-    this.saveKey('pending_syncs', [...filtered, newItem]);
-    
-    // Fire off custom event for notification or ui update
-    if (typeof window !== 'undefined') {
-      window.dispatchEvent(new CustomEvent('laughdry_sync_queue_updated'));
-    }
+
+    this.enqueuePendingItem(type, action, payloadId, payload);
   }
 
   private static async executeSync(
@@ -731,10 +1178,25 @@ export class LaughDryDatabase {
     let successCount = 0;
     
     for (const item of pending) {
+      // Skip items belonging to a different owner/branch or requiring owner privileges
+      // without deleting them so they can still sync when the authorized user signs in.
+      if (!this.isPendingSyncAllowedForCurrentSession(item)) {
+        remaining.push(item);
+        continue;
+      }
+
       try {
         await this.executeSync(item.type, item.action, item.payloadId, item.payload);
         successCount++;
       } catch (err: any) {
+        if (this.isPermissionDeniedError(err)) {
+          console.warn(
+            `[processPendingSyncs] Item ${item.type} (${item.payloadId}) ditolak izin (permission-denied), dipindahkan ke karantina agar tidak mengulang terus.`
+          );
+          this.recordBlockedSync(item, err?.message || 'permission-denied');
+          continue;
+        }
+
         console.error(`Failed to sync pending ${item.type} (${item.payloadId})`, err);
         remaining.push(item);
 
@@ -756,6 +1218,7 @@ export class LaughDryDatabase {
     
     this.saveKey('pending_syncs', remaining);
     this.isSyncingPending = false;
+    SyncMonitorService.setPendingQueueCount(remaining.length);
     
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('laughdry_sync_queue_updated'));
@@ -821,35 +1284,37 @@ export class LaughDryDatabase {
     });
     this.saveKey('customers', validatedData); 
     
-    // Auto-update phone & name on existing orders if customer info has changed!
-    // PERBAIKAN: Memperbarui nomor telepon pelanggan secara global pada semua riwayat transaksi aktif saat admin mengedit data pelanggan di CRM
+    // Auto-update phone & name ONLY on accessible active orders so cashiers never trigger cross-branch permission errors
+    const isCashierSession = this.isAuthoritativeCashierSession();
+    const canCascadeOrders = !isCashierSession || this.hasActivePermission('create_order');
+    const cashierBranchScope = this.resolveActiveBranchScope();
+
     let ordersUpdated = false;
     const currentOrders = this.getOrders();
-    const updatedOrders = currentOrders.map(order => {
-      const matchCustomer = data.find(c => c.id === order.customerId);
-      if (matchCustomer) {
-        const isTransactionActive = order.status !== OrderStatus.SELESAI && order.status !== OrderStatus.DIBATALKAN && order.status !== OrderStatus.DIHAPUS;
-        if (isTransactionActive && order.customerPhone !== matchCustomer.phone) {
-          ordersUpdated = true;
-          return {
-            ...order,
-            customerPhone: matchCustomer.phone,
-            customerName: matchCustomer.name,
-            updatedAt: new Date().toISOString()
-          };
-        } else if (order.customerName !== matchCustomer.name || order.customerPhone !== matchCustomer.phone) {
-          // Tetap lakukan sinkronisasi standar untuk data name/phone non-aktif jika ada perubahan demi konsistensi data
-          ordersUpdated = true;
-          return {
-            ...order,
-            customerPhone: matchCustomer.phone,
-            customerName: matchCustomer.name,
-            updatedAt: new Date().toISOString()
-          };
-        }
-      }
-      return order;
-    });
+    const updatedOrders = canCascadeOrders
+      ? currentOrders.map(order => {
+          if (order.status === OrderStatus.DIBATALKAN || order.status === OrderStatus.DIHAPUS) {
+            return order;
+          }
+          if (cashierBranchScope && order.branchId && order.branchId !== cashierBranchScope) {
+            return order;
+          }
+          const matchCustomer = data.find(c => c.id === order.customerId);
+          if (matchCustomer) {
+            const isTransactionActive = order.status !== OrderStatus.SELESAI;
+            if (isTransactionActive && (order.customerPhone !== matchCustomer.phone || order.customerName !== matchCustomer.name)) {
+              ordersUpdated = true;
+              return {
+                ...order,
+                customerPhone: matchCustomer.phone,
+                customerName: matchCustomer.name,
+                updatedAt: new Date().toISOString()
+              };
+            }
+          }
+          return order;
+        })
+      : currentOrders;
 
     if (ordersUpdated) {
       // Save updated orders so they synchronise automatically to Firestore too!
@@ -939,6 +1404,28 @@ export class LaughDryDatabase {
   public static getLoyalty(): LoyaltyPointMutation[] { return this.loadKey('loyalty', INITIAL_LOYALTY); }
   public static saveLoyalty(data: LoyaltyPointMutation[]) { this.saveKey('loyalty', data); }
 
+  public static getPayments(): PaymentRecord[] {
+    return this.loadKey<PaymentRecord[]>('payments', []);
+  }
+  public static savePayments(data: PaymentRecord[]) {
+    const sorted = [...(data || [])].sort(
+      (a, b) => new Date(b.paidAt || 0).getTime() - new Date(a.paidAt || 0).getTime()
+    );
+    this.saveKey('payments', sorted);
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('laughdry_payments_updated'));
+      window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+    }
+  }
+  public static appendPayment(payment: PaymentRecord) {
+    const existing = this.getPayments();
+    if (existing.some((p) => p.id === payment.id)) return;
+    this.savePayments([payment, ...existing]);
+  }
+  public static getOrderPayments(orderId: string): PaymentRecord[] {
+    return this.getPayments().filter((p) => p.orderId === orderId);
+  }
+
   public static getAuditLogs(): AuditLog[] { return this.loadKey('audit_logs', INITIAL_AUDIT); }
   public static saveAuditLogs(data: AuditLog[]) { 
     this.saveKey('audit_logs', data); 
@@ -1001,10 +1488,28 @@ export class LaughDryDatabase {
     if (!settings.receiptElements || settings.receiptElements.length === 0 || !hasNewEl) {
       settings.receiptElements = INITIAL_SETTINGS.receiptElements;
       this.saveKey('settings', settings);
-    } else if (settings.receiptElements && !settings.receiptElements.some(el => el.id === 'whatsapp_template')) {
-      const waEl = INITIAL_SETTINGS.receiptElements?.find(el => el.id === 'whatsapp_template');
-      if (waEl) {
-        settings.receiptElements.push(waEl);
+    } else {
+      let migrated = false;
+      if (!settings.receiptElements.some(el => el.id === 'discount_info')) {
+        const discountEl = INITIAL_SETTINGS.receiptElements?.find(el => el.id === 'discount_info');
+        if (discountEl) {
+          const totalIdx = settings.receiptElements.findIndex(el => el.id === 'total_charge');
+          if (totalIdx >= 0) {
+            settings.receiptElements.splice(totalIdx, 0, { ...discountEl });
+          } else {
+            settings.receiptElements.push({ ...discountEl });
+          }
+          migrated = true;
+        }
+      }
+      if (!settings.receiptElements.some(el => el.id === 'whatsapp_template')) {
+        const waEl = INITIAL_SETTINGS.receiptElements?.find(el => el.id === 'whatsapp_template');
+        if (waEl) {
+          settings.receiptElements.push({ ...waEl });
+          migrated = true;
+        }
+      }
+      if (migrated) {
         this.saveKey('settings', settings);
       }
     }
@@ -1028,16 +1533,27 @@ export class LaughDryDatabase {
   }
 
   // Transaction Wrappers
-  public static logActivity(userId: string, userName: string, role: string, action: string, details: string) {
+  public static logActivity(
+    userId: string,
+    userName: string,
+    role: string,
+    action: string,
+    details: string,
+    meta?: { reason?: string; before?: string; after?: string }
+  ) {
     const logs = this.getAuditLogs();
+    const resolvedUid = auth.currentUser?.uid || userId || 'system';
     const newLog: AuditLog = {
       id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      userId: userId || auth.currentUser?.uid || 'system',
-      userName: userName || 'Operator',
-      role: role || 'karyawan',
-      action,
-      details,
-      timestamp: new Date().toISOString()
+      userId: resolvedUid,
+      userName: (userName || 'Operator').slice(0, 120),
+      role: (role || 'karyawan').slice(0, 60),
+      action: (action || 'UNKNOWN').slice(0, 100),
+      details: (details || '').slice(0, 1000),
+      timestamp: new Date().toISOString(),
+      ...(meta?.reason ? { reason: meta.reason.slice(0, 500) } : {}),
+      ...(meta?.before ? { before: meta.before.slice(0, 4000) } : {}),
+      ...(meta?.after ? { after: meta.after.slice(0, 4000) } : {}),
     };
     this.saveAuditLogs([newLog, ...logs]);
 
@@ -1119,6 +1635,47 @@ export class LaughDryDatabase {
     this.debouncedDispatch('laughdry_archived_orders_updated');
   }
 
+  public static async archiveCompletedOrdersToFirestore(
+    olderThanDays: number = 30,
+    branchId?: string
+  ): Promise<{ archivedCount: number; remainingCount: number }> {
+    const res = await ArchiveService.archiveOrdersOlderThan(olderThanDays, branchId);
+    if (res.archivedCount > 0) {
+      const archivedSet = new Set(res.archivedIds);
+      const remaining = this.getOrders().filter((o) => !archivedSet.has(o.id));
+      this.saveKey('orders', remaining);
+      this.debouncedDispatch('laughdry_orders_updated');
+      await this.loadArchivedOrdersPage(true, 50);
+      this.logActivity(
+        auth.currentUser?.uid || 'usr-1',
+        'Owner',
+        'owner',
+        'DATA_ARCHIVE',
+        `Mengarsipkan ${res.archivedCount} pesanan selesai/batal berusia > ${olderThanDays} hari ke koleksi Firestore orders_archive.`
+      );
+      return { archivedCount: res.archivedCount, remainingCount: remaining.length };
+    }
+    return { archivedCount: 0, remainingCount: this.getOrders().length };
+  }
+
+  public static async restoreArchivedOrderFromFirestore(orderId: string): Promise<boolean> {
+    const restored = await ArchiveService.restoreArchivedOrder(orderId);
+    if (!restored) return false;
+    const archived = this.getArchivedOrders().filter((o) => o.id !== orderId);
+    this.saveArchivedOrders(archived);
+    const currentOrders = this.getOrders().filter((o) => o.id !== orderId);
+    this.saveKey('orders', [restored, ...currentOrders]);
+    this.debouncedDispatch('laughdry_orders_updated');
+    this.logActivity(
+      auth.currentUser?.uid || 'usr-1',
+      'Owner',
+      'owner',
+      'ORDER_RESTORE',
+      `Memulihkan pesanan [${restored.invoiceNumber}] dari orders_archive ke orders aktif.`
+    );
+    return true;
+  }
+
   public static archiveCompletedOrders(olderThanDays: number = 30): { archivedCount: number; remainingCount: number } {
     const orders = this.getOrders();
     const cutoffDate = new Date();
@@ -1145,7 +1702,11 @@ export class LaughDryDatabase {
       const existingIds = new Set(existingArchived.map(a => a.id));
       const newArchived = [...existingArchived, ...toArchive.filter(a => !existingIds.has(a.id))];
       this.saveArchivedOrders(newArchived);
-      this.saveOrders(toKeep);
+      this.saveKey('orders', toKeep);
+      this.debouncedDispatch('laughdry_orders_updated');
+      ArchiveService.archiveOrdersOlderThan(olderThanDays).catch((err) => {
+        SyncMonitorService.recordError('archive.background', err);
+      });
       this.logActivity('usr-1', 'Owner', 'owner', 'DATA_ARCHIVE', `Mengarsipkan ${toArchive.length} pesanan selesai/batal yang berusia > ${olderThanDays} hari.`);
     }
 
@@ -1162,6 +1723,9 @@ export class LaughDryDatabase {
 
     const orders = this.getOrders();
     this.saveOrders([orderToRestore, ...orders]);
+    ArchiveService.restoreArchivedOrder(orderId).catch((err) => {
+      SyncMonitorService.recordError('archive.restore', err);
+    });
     this.logActivity('usr-1', 'Owner', 'owner', 'ORDER_RESTORE', `Memulihkan pesanan [${orderToRestore.invoiceNumber}] dari arsip ke daftar aktif.`);
     return true;
   }
@@ -1500,9 +2064,8 @@ export class LaughDryDatabase {
     }
     try {
       return onSnapshot(query, onNext, (error) => {
-        const errMsg = (error?.message || '').toLowerCase();
-        if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
-          setFirebaseQuotaExceeded();
+        if (isQuotaErrorMessage(error)) {
+          setFirebaseQuotaExceeded(error?.message);
         }
         onError(error);
       });
@@ -1513,11 +2076,9 @@ export class LaughDryDatabase {
   }
 
   private static handleRealtimeError(error: any, moduleName: string) {
-    console.error(`Realtime listener error - ${moduleName}:`, error);
-    const errMsg = (error?.message || '').toLowerCase();
-    if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
-      setFirebaseQuotaExceeded();
-      console.warn(`Stopping all realtime listeners due to Firebase daily quota exhaustion detected in ${moduleName}.`);
+    SyncMonitorService.recordError(`listener.${moduleName}`, error);
+    if (isQuotaErrorMessage(error)) {
+      setFirebaseQuotaExceeded(error?.message, moduleName);
       this.stopRealtimeListeners();
       window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
     }
@@ -1546,57 +2107,73 @@ export class LaughDryDatabase {
     }
     const parent = `users_db/${uid}`;
 
-    try {
-      // 1. Listen to orders
-      const unsubOrders = this.safeOnSnapshot(collection(db, parent, 'orders'), (snapshot) => {
-        const list: Order[] = [];
-        snapshot.forEach(doc => {
-          list.push(doc.data() as Order);
-        });
-        const mockOrderIds = ['ord-1001', 'ord-1002', 'ord-1003', 'ord-1004', 'ord-1005'];
-        const firestoreOrders = list.filter(o => !mockOrderIds.includes(o.id));
-        
-        // [FIX] Merge Firestore orders dengan local orders yang belum tersync.
-        // Jangan replace seluruh list — itu akan menghapus order baru yang disimpan lokal
-        // tapi belum sempat ditulis ke Firestore (race condition antara queueSync async
-        // dan realtime snapshot yang datang lebih cepat dari write selesai).
-        const currentLocal = this.loadKey<Order[]>('orders', []);
-        const firestoreIds = new Set(firestoreOrders.map(o => o.id));
-        // Simpan order lokal yang belum ada di Firestore (pending write)
-        const pendingSyncIds = new Set(
-          this.getPendingSyncs()
-            .filter(s => s.type === 'order' && s.action === 'save')
-            .map(s => s.payloadId)
-        );
-        const localOnlyOrders = currentLocal.filter(o => 
-          !firestoreIds.has(o.id) && !mockOrderIds.includes(o.id)
-        );
-        // Gabung: Firestore orders (source of truth) + local-only orders (belum tersync)
-        const mergedList = [...firestoreOrders, ...localOnlyOrders];
-        
-        if (this.hasListChanged(currentLocal, mergedList)) {
-          this.saveKey('orders', mergedList);
-          window.dispatchEvent(new CustomEvent('laughdry_orders_updated'));
-          window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
-          window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
-        }
-      }, (error) => {
-        this.handleRealtimeError(error, "orders");
-      });
-      this.unsubscribes.push(unsubOrders);
+    // Determine authoritative branch scope & permissions for cashiers
+    const isCashierSession = this.isAuthoritativeCashierSession();
+    const cashierBranchScope = this.resolveActiveBranchScope() || '';
+    const missingBranchScope = this.isBranchScopeMissingForCashier(cashierBranchScope);
+    const canReadExpenses =
+      !isCashierSession ||
+      this.hasActivePermission('manage_expenses') ||
+      this.hasActivePermission('view_reports');
 
-      // 2. Listen to customers
+    const branchScopedQuery = (colName: string) => {
+      const colRef = collection(db, parent, colName);
+      return cashierBranchScope ? query(colRef, where('branchId', '==', cashierBranchScope)) : colRef;
+    };
+
+    try {
+      // 1. Windowed listener: HANYA pesanan aktif (bukan Selesai/Dibatalkan/Dihapus)
+      // Riwayat selesai dimuat lewat pagination (limit 50 + cursor), bukan diunduh semua!
+      if (!missingBranchScope) {
+        const terminalStatuses = [OrderStatus.SELESAI, OrderStatus.DIBATALKAN, OrderStatus.DIHAPUS];
+        const activeOrdersQuery = cashierBranchScope
+          ? query(
+              collection(db, parent, 'orders'),
+              where('branchId', '==', cashierBranchScope),
+              where('status', 'not-in', terminalStatuses)
+            )
+          : query(
+              collection(db, parent, 'orders'),
+              where('status', 'not-in', terminalStatuses)
+            );
+
+        const unsubOrders = this.safeOnSnapshot(activeOrdersQuery, (snapshot) => {
+          const list: Order[] = [];
+          snapshot.forEach((docSnap: any) => {
+            list.push(migrateOrderToV2(docSnap.data() as Order));
+          });
+          const mockOrderIds = ['ord-1001', 'ord-1002', 'ord-1003', 'ord-1004', 'ord-1005'];
+          const activeRemote = list.filter(o => !mockOrderIds.includes(o.id));
+          const currentLocal = this.loadKey<Order[]>('orders', []);
+          const { saveIds, deleteIds } = this.getPendingIdsForType('order');
+          const mergedList = mergeActiveWindowOrders(activeRemote, currentLocal, saveIds, deleteIds);
+
+          if (this.hasListChanged(currentLocal, mergedList)) {
+            this.saveKey('orders', mergedList);
+            window.dispatchEvent(new CustomEvent('laughdry_orders_updated'));
+            window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+            window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
+          }
+        }, (error) => {
+          this.handleRealtimeError(error, "orders");
+        });
+        this.unsubscribes.push(unsubOrders);
+      }
+
+      // 2. Listen to customers (merge per-document, jangan timpa pending writes)
       const unsubCustomers = this.safeOnSnapshot(collection(db, parent, 'customers'), (snapshot) => {
         const list: Customer[] = [];
-        snapshot.forEach(doc => {
-          list.push(doc.data() as Customer);
+        snapshot.forEach((docSnap: any) => {
+          list.push(docSnap.data() as Customer);
         });
         const mockCustomerIds = ['cust-1', 'cust-2', 'cust-3', 'cust-4', 'cust-5', 'cust-6', 'cust-7'];
         const cleanList = list.filter(c => !mockCustomerIds.includes(c.id));
 
         const currentLocal = this.loadKey<Customer[]>('customers', []);
-        if (this.hasListChanged(currentLocal, cleanList)) {
-          this.saveKey('customers', cleanList);
+        const { saveIds, deleteIds } = this.getPendingIdsForType('customer');
+        const mergedCustomers = mergeRecordsByUpdatedAt(cleanList, currentLocal, saveIds, deleteIds);
+        if (this.hasListChanged(currentLocal, mergedCustomers)) {
+          this.saveKey('customers', mergedCustomers);
           window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
           window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
         }
@@ -1605,25 +2182,29 @@ export class LaughDryDatabase {
       });
       this.unsubscribes.push(unsubCustomers);
 
-      // 3. Listen to expenses
-      const unsubExpenses = this.safeOnSnapshot(collection(db, parent, 'expenses'), (snapshot) => {
-        const list: Expense[] = [];
-        snapshot.forEach(doc => {
-          list.push(doc.data() as Expense);
-        });
-        const mockExpenseIds = ['exp-1', 'exp-2', 'exp-3', 'exp-4', 'exp-5', 'exp-6', 'exp-7'];
-        const cleanList = list.filter(e => !mockExpenseIds.includes(e.id));
+      // 3. Listen to expenses (only when permitted and branch-scoped)
+      if (canReadExpenses && !missingBranchScope) {
+        const unsubExpenses = this.safeOnSnapshot(branchScopedQuery('expenses'), (snapshot) => {
+          const list: Expense[] = [];
+          snapshot.forEach((docSnap: any) => {
+            list.push(docSnap.data() as Expense);
+          });
+          const mockExpenseIds = ['exp-1', 'exp-2', 'exp-3', 'exp-4', 'exp-5', 'exp-6', 'exp-7'];
+          const cleanList = list.filter(e => !mockExpenseIds.includes(e.id));
 
-        const currentLocal = this.loadKey<Expense[]>('expenses', []);
-        if (JSON.stringify(currentLocal) !== JSON.stringify(cleanList)) {
-          this.saveKey('expenses', cleanList);
-          window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
-          window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
-        }
-      }, (error) => {
-        this.handleRealtimeError(error, "expenses");
-      });
-      this.unsubscribes.push(unsubExpenses);
+          const currentLocal = this.loadKey<Expense[]>('expenses', []);
+          const { saveIds, deleteIds } = this.getPendingIdsForType('expense');
+          const mergedExpenses = mergeRecordsByUpdatedAt(cleanList, currentLocal, saveIds, deleteIds);
+          if (JSON.stringify(currentLocal) !== JSON.stringify(mergedExpenses)) {
+            this.saveKey('expenses', mergedExpenses);
+            window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+            window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
+          }
+        }, (error) => {
+          this.handleRealtimeError(error, "expenses");
+        });
+        this.unsubscribes.push(unsubExpenses);
+      }
 
       // 4. Listen to branches
       const unsubBranches = this.safeOnSnapshot(collection(db, parent, 'branches'), (snapshot) => {
@@ -1677,24 +2258,26 @@ export class LaughDryDatabase {
       });
       this.unsubscribes.push(unsubUsers);
 
-      // 7. Listen to attendance
-      const unsubAttendance = this.safeOnSnapshot(collection(db, parent, 'attendance'), (snapshot) => {
-        const list: AttendanceRecord[] = [];
-        snapshot.forEach(doc => {
-          list.push(doc.data() as AttendanceRecord);
+      // 7. Listen to attendance (branch-scoped for cashiers)
+      if (!missingBranchScope) {
+        const unsubAttendance = this.safeOnSnapshot(branchScopedQuery('attendance'), (snapshot) => {
+          const list: AttendanceRecord[] = [];
+          snapshot.forEach(doc => {
+            list.push(doc.data() as AttendanceRecord);
+          });
+          // Always sort descending by checkIn date in real-time
+          list.sort((a, b) => new Date(b.checkIn).getTime() - new Date(a.checkIn).getTime());
+          const currentLocal = this.loadKey<AttendanceRecord[]>('attendance', []);
+          if (JSON.stringify(currentLocal) !== JSON.stringify(list)) {
+            this.saveKey('attendance', list);
+            window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+            window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
+          }
+        }, (error) => {
+          this.handleRealtimeError(error, "attendance");
         });
-        // Always sort descending by checkIn date in real-time
-        list.sort((a, b) => new Date(b.checkIn).getTime() - new Date(a.checkIn).getTime());
-        const currentLocal = this.loadKey<AttendanceRecord[]>('attendance', []);
-        if (JSON.stringify(currentLocal) !== JSON.stringify(list)) {
-          this.saveKey('attendance', list);
-          window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
-          window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
-        }
-      }, (error) => {
-        this.handleRealtimeError(error, "attendance");
-      });
-      this.unsubscribes.push(unsubAttendance);
+        this.unsubscribes.push(unsubAttendance);
+      }
 
       // 8. Listen to settings
       const unsubSettings = this.safeOnSnapshot(doc(db, parent, 'settings', 'system'), (snapshot) => {
@@ -1748,6 +2331,58 @@ export class LaughDryDatabase {
         this.handleRealtimeError(error, "templates");
       });
       this.unsubscribes.push(unsubTemplates);
+
+      // 11. Listen to payments ledger (append-only financial truth, branch-scoped for cashiers)
+      if (!missingBranchScope) {
+        const unsubPayments = this.safeOnSnapshot(branchScopedQuery('payments'), (snapshot) => {
+          const list: PaymentRecord[] = [];
+          snapshot.forEach(d => list.push(d.data() as PaymentRecord));
+          list.sort((a, b) => new Date(b.paidAt || 0).getTime() - new Date(a.paidAt || 0).getTime());
+          const currentLocal = this.loadKey<PaymentRecord[]>('payments', []);
+          const pMap = new Map<string, PaymentRecord>();
+          currentLocal.forEach(p => { if (p.id.startsWith('pay-legacy-')) pMap.set(p.id, p); });
+          list.forEach(p => pMap.set(p.id, p));
+          const merged = Array.from(pMap.values()).sort((a, b) => new Date(b.paidAt || 0).getTime() - new Date(a.paidAt || 0).getTime());
+          if (JSON.stringify(currentLocal) !== JSON.stringify(merged)) {
+            this.saveKey('payments', merged);
+            window.dispatchEvent(new CustomEvent('laughdry_payments_updated'));
+            window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+          }
+        }, (error) => {
+          this.handleRealtimeError(error, "payments");
+        });
+        this.unsubscribes.push(unsubPayments);
+      }
+
+      // 12. Listen to deposit_mutations ledger
+      const unsubDepMuts = this.safeOnSnapshot(collection(db, parent, 'deposit_mutations'), (snapshot) => {
+        const list: DepositMutation[] = [];
+        snapshot.forEach(d => list.push(d.data() as DepositMutation));
+        list.sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
+        const currentLocal = this.loadKey<DepositMutation[]>('deposits', []);
+        if (list.length > 0 && JSON.stringify(currentLocal) !== JSON.stringify(list)) {
+          this.saveKey('deposits', list);
+          window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+        }
+      }, (error) => {
+        this.handleRealtimeError(error, "deposit_mutations");
+      });
+      this.unsubscribes.push(unsubDepMuts);
+
+      // 13. Listen to loyalty_mutations ledger
+      const unsubLoyMuts = this.safeOnSnapshot(collection(db, parent, 'loyalty_mutations'), (snapshot) => {
+        const list: LoyaltyPointMutation[] = [];
+        snapshot.forEach(d => list.push(d.data() as LoyaltyPointMutation));
+        list.sort((a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime());
+        const currentLocal = this.loadKey<LoyaltyPointMutation[]>('loyalty', []);
+        if (list.length > 0 && JSON.stringify(currentLocal) !== JSON.stringify(list)) {
+          this.saveKey('loyalty', list);
+          window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+        }
+      }, (error) => {
+        this.handleRealtimeError(error, "loyalty_mutations");
+      });
+      this.unsubscribes.push(unsubLoyMuts);
 
     } catch (e) {
       console.error("Error starting realtime listeners:", e);

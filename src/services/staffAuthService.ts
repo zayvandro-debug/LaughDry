@@ -300,6 +300,18 @@ export async function signInCashierWithUsername(params: {
     throw new Error('Akun ini tidak terdaftar sebagai kasir aktif di toko ini. Hubungi Owner Anda.');
   }
 
+  if (typeof sessionStorage !== 'undefined' && authResult.staffUser) {
+    const perms = Array.isArray(authResult.permissions) && authResult.permissions.length > 0
+      ? authResult.permissions
+      : (authResult.staffUser.permissions || []);
+    const crossBranch = perms.includes('cross_branch') || perms.includes('all') || Boolean(authResult.staffUser.allowCrossBranch);
+    sessionStorage.setItem('laughdry_session_role', 'karyawan');
+    sessionStorage.setItem('laughdry_active_role', 'karyawan');
+    sessionStorage.setItem('laughdry_active_branch_id', authResult.staffUser.branchId || '');
+    sessionStorage.setItem('laughdry_active_cross_branch', crossBranch ? 'true' : 'false');
+    sessionStorage.setItem('laughdry_active_permissions', JSON.stringify(perms));
+  }
+
   return { firebaseUser: cred.user, authResult };
 }
 

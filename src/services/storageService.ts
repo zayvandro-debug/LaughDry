@@ -10,10 +10,69 @@ export type BrandMediaKind = 'logo' | 'receipt_header' | 'receipt_logo' | 'qris_
 
 const FSMEDIA_PUBLIC_PREFIX = 'fsmedia://public/';
 const FSMEDIA_TENANT_PREFIX = 'fsmedia://tenant/';
+const MEDIA_CACHE_PREFIX = 'laughdry_media_cache_';
 
-// Memory + session cache for resolved fsmedia:// URLs
+// Memory + persistent localStorage cache for resolved fsmedia:// URLs
 const resolvedMediaCache = new Map<string, string>();
 const inflightResolutions = new Map<string, Promise<string | null>>();
+
+function getLocalMediaCacheKey(uri: string): string {
+  return `${MEDIA_CACHE_PREFIX}${uri.trim()}`;
+}
+
+function readLocalMediaCache(uri: string): string | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const val = localStorage.getItem(getLocalMediaCacheKey(uri));
+    return val && val.startsWith('data:image/') ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeLocalMediaCache(uri: string, dataUrl: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(getLocalMediaCacheKey(uri), dataUrl);
+  } catch {
+    // Ignore storage quota errors on smaller WebViews; memory cache still works
+  }
+}
+
+function removeLocalMediaCache(uri?: string): void {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    if (uri) {
+      localStorage.removeItem(getLocalMediaCacheKey(uri));
+      return;
+    }
+    const toDelete: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(MEDIA_CACHE_PREFIX)) {
+        toDelete.push(k);
+      }
+    }
+    toDelete.forEach((k) => localStorage.removeItem(k));
+  } catch {
+    // ignore
+  }
+}
+
+function notifyMediaUpdated(mediaUri?: string): void {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent('laughdry_media_updated', { detail: { mediaUri } }));
+}
+
+function normalizeDataUrl(raw: string, fallbackMime: string): { dataUrl: string; mimeType: string } {
+  const match = raw.match(/^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([\s\S]+)$/i);
+  if (!match) {
+    return { dataUrl: raw.trim(), mimeType: fallbackMime };
+  }
+  const mime = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const cleanPayload = match[2].replace(/\s+/g, '');
+  return { dataUrl: `data:${mime};base64,${cleanPayload}`, mimeType: mime };
+}
 
 export function isBase64DataUrl(src?: string | null): boolean {
   if (!src || typeof src !== 'string') return false;
@@ -82,9 +141,14 @@ export function parseFirestoreMediaRef(
 export function invalidateMediaCache(uri?: string): void {
   if (!uri) {
     resolvedMediaCache.clear();
+    removeLocalMediaCache();
+    notifyMediaUpdated();
     return;
   }
-  resolvedMediaCache.delete(uri.trim());
+  const trimmed = uri.trim();
+  resolvedMediaCache.delete(trimmed);
+  removeLocalMediaCache(trimmed);
+  notifyMediaUpdated(trimmed);
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -99,9 +163,33 @@ function readFileAsDataUrl(file: File): Promise<string> {
 function loadImageElement(src: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.crossOrigin = 'anonymous';
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new Error('Gagal memuat gambar untuk kompresi.'));
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error('Waktu muat gambar habis.'));
+      }
+    }, 10000);
+    // Only set crossOrigin for http(s) URLs; setting it on data:/blob: URIs breaks some Android WebViews
+    if (/^https?:\/\//i.test(src)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (!img.naturalWidth && !img.width) {
+        reject(new Error('Dimensi gambar tidak valid.'));
+        return;
+      }
+      resolve(img);
+    };
+    img.onerror = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(new Error('Gagal memuat gambar untuk kompresi.'));
+    };
     img.src = src;
   });
 }
@@ -184,10 +272,11 @@ export async function compressImageToDataUrl(
     }
   }
 
+  const normalized = normalizeDataUrl(result, chosenMime);
   return {
-    dataUrl: result,
-    mimeType: chosenMime,
-    byteLength: result.length,
+    dataUrl: normalized.dataUrl,
+    mimeType: normalized.mimeType,
+    byteLength: normalized.dataUrl.length,
   };
 }
 
@@ -223,7 +312,9 @@ export async function uploadBrandMedia(
 
   const maxDim = kind === 'qris_static' ? 600 : 420;
   const maxBytes = kind === 'qris_static' ? 360 * 1024 : 260 * 1024;
-  const preferredMime = kind === 'qris_static' ? 'image/jpeg' : 'image/webp';
+  // Use JPEG with white background for all brand/receipt media so logos render reliably
+  // on Android WebView and convert cleanly to 1-bit ESC/POS thermal bitmaps (no black alpha).
+  const preferredMime = 'image/jpeg';
 
   const { dataUrl, mimeType, byteLength } = await compressImageToDataUrl(input, {
     maxDimension: maxDim,
@@ -241,6 +332,8 @@ export async function uploadBrandMedia(
 
   if (import.meta.env.DEV && typeof localStorage !== 'undefined' && localStorage.getItem('laughdry_firebase_disabled') === 'true') {
     resolvedMediaCache.set(mediaUri, dataUrl);
+    writeLocalMediaCache(mediaUri, dataUrl);
+    notifyMediaUpdated(mediaUri);
     return { mediaUri, previewDataUrl: dataUrl };
   }
 
@@ -262,6 +355,8 @@ export async function uploadBrandMedia(
   );
 
   resolvedMediaCache.set(mediaUri, dataUrl);
+  writeLocalMediaCache(mediaUri, dataUrl);
+  notifyMediaUpdated(mediaUri);
   return { mediaUri, previewDataUrl: dataUrl };
 }
 
@@ -319,7 +414,10 @@ export async function uploadAttendanceSelfie(
  * Resolve any media URI (fsmedia://public/..., fsmedia://tenant/..., https://..., static import, data:...)
  * into a browser-renderable <img src>.
  */
-export async function resolveMediaSource(src?: string | null): Promise<string | null> {
+export async function resolveMediaSource(
+  src?: string | null,
+  forceRefresh: boolean = false
+): Promise<string | null> {
   if (!src || typeof src !== 'string') return null;
   const trimmed = src.trim();
   if (!trimmed) return null;
@@ -328,8 +426,16 @@ export async function resolveMediaSource(src?: string | null): Promise<string | 
     return trimmed;
   }
 
-  const cached = resolvedMediaCache.get(trimmed);
-  if (cached) return cached;
+  if (!forceRefresh) {
+    const cached = resolvedMediaCache.get(trimmed);
+    if (cached) return cached;
+
+    const localCached = readLocalMediaCache(trimmed);
+    if (localCached) {
+      resolvedMediaCache.set(trimmed, localCached);
+      return localCached;
+    }
+  }
 
   const existingInflight = inflightResolutions.get(trimmed);
   if (existingInflight) return existingInflight;
@@ -338,7 +444,9 @@ export async function resolveMediaSource(src?: string | null): Promise<string | 
     try {
       const parsed = parseFirestoreMediaRef(trimmed);
       if (!parsed) return null;
-      if (isFirebaseQuotaExceeded()) return null;
+      if (isFirebaseQuotaExceeded()) {
+        return readLocalMediaCache(trimmed);
+      }
 
       const docRef =
         parsed.scope === 'public'
@@ -351,13 +459,14 @@ export async function resolveMediaSource(src?: string | null): Promise<string | 
         const resolved = typeof data?.dataUrl === 'string' ? data.dataUrl : null;
         if (resolved) {
           resolvedMediaCache.set(trimmed, resolved);
+          writeLocalMediaCache(trimmed, resolved);
           return resolved;
         }
       }
-      return null;
+      return readLocalMediaCache(trimmed);
     } catch (err) {
       console.warn('[mediaVault] Gagal memuat media:', trimmed, err);
-      return null;
+      return readLocalMediaCache(trimmed);
     } finally {
       inflightResolutions.delete(trimmed);
     }

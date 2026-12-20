@@ -15,12 +15,17 @@ import {
   query,
   where,
   orderBy,
-  onSnapshot
+  limit,
+  startAfter,
+  onSnapshot,
+  type QueryDocumentSnapshot
 } from '../lib/firebase';
 import { deleteField } from 'firebase/firestore';
 import { Order, OrderStatus, Customer, Service, Expense, Branch, SystemSettings, AttendanceRecord, User, PushNotification, WhatsAppTemplate, AuditLog } from '../types';
 import { sanitizeUserForStorage } from '../utils/rbac';
 import { sanitizeMediaFieldForFirestore, sanitizeSettingsForFirestore } from './storageService';
+import { DailyStatsService } from './dailyStatsService';
+import { toIntRupiah } from '../domain/pricing';
 
 function getUserIdPath(): string {
   const sharedDbId = localStorage.getItem('laughdry_shared_database_id');
@@ -31,6 +36,146 @@ function getUserIdPath(): string {
   return `users_db/${uid}`;
 }
 
+function normalizeOrderForFirestore(order: Order): Record<string, any> {
+  const nowIso = new Date().toISOString();
+  const totalVal = Math.max(0, toIntRupiah((order as any).total ?? order.totalAmount ?? 0));
+  const rawPaid = order.paidAmount !== undefined && order.paidAmount !== null
+    ? Math.max(0, toIntRupiah(order.paidAmount))
+    : undefined;
+
+  let paymentStatus: 'Lunas' | 'Belum Lunas' | 'Bayar DP' =
+    order.paymentStatus === 'Lunas' || order.paymentStatus === 'Bayar DP' || order.paymentStatus === 'Belum Lunas'
+      ? order.paymentStatus
+      : 'Belum Lunas';
+
+  let paidAmount: number;
+  let remainingAmount: number;
+
+  if (paymentStatus === 'Belum Lunas') {
+    paidAmount = 0;
+    remainingAmount = totalVal;
+  } else if (paymentStatus === 'Lunas') {
+    if (rawPaid !== undefined && rawPaid > 0 && rawPaid < totalVal) {
+      // Never forge a full payment when total increased after edit; downgrade accurately to Bayar DP
+      paymentStatus = 'Bayar DP';
+      paidAmount = rawPaid;
+      remainingAmount = totalVal - paidAmount;
+    } else {
+      paidAmount = totalVal;
+      remainingAmount = 0;
+    }
+  } else {
+    paidAmount = Math.min(totalVal, rawPaid ?? 0);
+    remainingAmount = totalVal - paidAmount;
+    if (paidAmount === 0) {
+      paymentStatus = 'Belum Lunas';
+    } else if (remainingAmount === 0) {
+      paymentStatus = 'Lunas';
+    }
+  }
+
+  const rawItems = Array.isArray(order.items) && order.items.length > 0
+    ? order.items
+    : (Array.isArray((order as any).services) ? (order as any).services : []);
+
+  const createdAtStr =
+    typeof order.createdAt === 'string' && order.createdAt.trim().length > 0
+      ? order.createdAt.trim().slice(0, 64)
+      : nowIso;
+  const updatedAtStr = nowIso.slice(0, 64);
+
+  const normalized: Record<string, any> = {
+    ...order,
+    id: String(order.id || '').trim().slice(0, 128),
+    invoiceNumber: String(order.invoiceNumber || '').trim().slice(0, 80),
+    customerId: String(order.customerId || '').trim().slice(0, 128),
+    customerName: String(order.customerName || '').trim().slice(0, 150),
+    customerPhone: String(order.customerPhone || '').trim().slice(0, 40),
+    items: rawItems.slice(0, 100),
+    total: totalVal,
+    totalAmount: totalVal,
+    paidAmount,
+    remainingAmount,
+    paymentMethod: String(order.paymentMethod || 'Cash').trim().slice(0, 40),
+    paymentStatus,
+    status: String(order.status || OrderStatus.ANTRI).trim().slice(0, 60),
+    createdAt: createdAtStr,
+    updatedAt: updatedAtStr,
+  };
+
+  if (normalized.subtotal !== undefined && normalized.subtotal !== null) {
+    normalized.subtotal = Math.max(0, toIntRupiah(normalized.subtotal));
+  }
+  if (normalized.totalDiscount !== undefined && normalized.totalDiscount !== null) {
+    normalized.totalDiscount = Math.max(0, toIntRupiah(normalized.totalDiscount));
+  }
+  if (normalized.branchId !== undefined && normalized.branchId !== null) {
+    normalized.branchId = String(normalized.branchId).trim().slice(0, 128);
+  }
+  if (normalized.trackingToken !== undefined && normalized.trackingToken !== null) {
+    const tok = String(normalized.trackingToken).trim();
+    if (!/^[a-zA-Z0-9_-]{24,64}$/.test(tok)) {
+      delete normalized.trackingToken;
+    } else {
+      normalized.trackingToken = tok;
+    }
+  }
+  if (normalized.handoverMethod !== undefined && normalized.handoverMethod !== null) {
+    if (normalized.handoverMethod !== 'Diambil Langsung' && normalized.handoverMethod !== 'Antar-Jemput') {
+      delete normalized.handoverMethod;
+    }
+  }
+  if (normalized.feedback !== undefined && normalized.feedback !== null) {
+    normalized.feedback = String(normalized.feedback).slice(0, 300);
+  }
+  if (normalized.rating !== undefined && normalized.rating !== null) {
+    const r = Number(normalized.rating);
+    if (!Number.isFinite(r) || r < 1 || r > 5) {
+      delete normalized.rating;
+    } else {
+      normalized.rating = Math.min(5, Math.max(1, r));
+    }
+  }
+  if (normalized.deleteReason !== undefined && normalized.deleteReason !== null) {
+    normalized.deleteReason = String(normalized.deleteReason).slice(0, 500);
+  }
+  if (normalized.voidReason !== undefined && normalized.voidReason !== null) {
+    normalized.voidReason = String(normalized.voidReason).slice(0, 500);
+  }
+  if (normalized.qrisReference !== undefined && normalized.qrisReference !== null) {
+    normalized.qrisReference = String(normalized.qrisReference).slice(0, 100);
+  }
+  if (normalized.completedAt !== undefined && normalized.completedAt !== null) {
+    normalized.completedAt = String(normalized.completedAt).slice(0, 64);
+  }
+  if (normalized.handoverAt !== undefined && normalized.handoverAt !== null) {
+    normalized.handoverAt = String(normalized.handoverAt).slice(0, 64);
+  }
+  if (normalized.deletedAt !== undefined && normalized.deletedAt !== null) {
+    normalized.deletedAt = String(normalized.deletedAt).slice(0, 64);
+  }
+  if (normalized.restoredAt !== undefined && normalized.restoredAt !== null) {
+    normalized.restoredAt = String(normalized.restoredAt).slice(0, 64);
+  }
+  if (normalized.handoverBy !== undefined && normalized.handoverBy !== null) {
+    normalized.handoverBy = String(normalized.handoverBy).slice(0, 150);
+  }
+  if (normalized.deletedBy !== undefined && normalized.deletedBy !== null) {
+    normalized.deletedBy = String(normalized.deletedBy).slice(0, 150);
+  }
+  if (normalized.restoredBy !== undefined && normalized.restoredBy !== null) {
+    normalized.restoredBy = String(normalized.restoredBy).slice(0, 150);
+  }
+  if (normalized.deletedFromStatus !== undefined && normalized.deletedFromStatus !== null) {
+    normalized.deletedFromStatus = String(normalized.deletedFromStatus).slice(0, 60);
+  }
+  if (normalized.voidPreviousStatus !== undefined && normalized.voidPreviousStatus !== null) {
+    normalized.voidPreviousStatus = String(normalized.voidPreviousStatus).slice(0, 60);
+  }
+
+  return sanitizeFirestoreData(normalized);
+}
+
 export class LaundryService {
   /**
    * Add a new order or update an existing one in Firestore
@@ -39,10 +184,11 @@ export class LaundryService {
     const parent = getUserIdPath();
     const path = `${parent}/orders/${order.id}`;
     try {
-      const sanitizedData = sanitizeFirestoreData({
-        ...order,
-        updatedAt: new Date().toISOString()
-      });
+      const sanitizedData = normalizeOrderForFirestore(order);
+      if (!Array.isArray(sanitizedData.items) || sanitizedData.items.length === 0) {
+        console.warn(`[LaundryService.addOrder] Melewati order ${order.id} tanpa rincian item.`);
+        return;
+      }
       await setDoc(doc(db, parent, 'orders', order.id), sanitizedData);
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
@@ -71,17 +217,20 @@ export class LaundryService {
   /**
    * Fetch orders from Firestore
    */
-  static async getOrders(): Promise<Order[]> {
+  static async getOrders(branchId?: string): Promise<Order[]> {
     const parent = getUserIdPath();
     const path = `${parent}/orders`;
     try {
+      const colRef = collection(db, parent, 'orders');
       let snapshot;
       try {
-        const q = query(collection(db, parent, 'orders'), orderBy('createdAt', 'desc'));
+        const q = branchId
+          ? query(colRef, where('branchId', '==', branchId), orderBy('createdAt', 'desc'))
+          : query(colRef, orderBy('createdAt', 'desc'));
         snapshot = await getDocs(q);
       } catch (err) {
         console.warn("getOrders with orderBy failed, falling back to unordered fetch:", err);
-        snapshot = await getDocs(collection(db, parent, 'orders'));
+        snapshot = await getDocs(branchId ? query(colRef, where('branchId', '==', branchId)) : colRef);
       }
       const orders: Order[] = [];
       snapshot.forEach((doc) => {
@@ -94,6 +243,132 @@ export class LaundryService {
         return dateB - dateA;
       });
       return orders;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, path);
+      return [];
+    }
+  }
+
+  /**
+   * Fetch ONLY active (non-terminal) orders from Firestore.
+   */
+  static async getActiveOrders(branchId?: string): Promise<Order[]> {
+    const parent = getUserIdPath();
+    const path = `${parent}/orders`;
+    try {
+      const colRef = collection(db, parent, 'orders');
+      const terminalStatuses = [OrderStatus.SELESAI, OrderStatus.DIBATALKAN, OrderStatus.DIHAPUS];
+      const q = branchId
+        ? query(colRef, where('branchId', '==', branchId), where('status', 'not-in', terminalStatuses))
+        : query(colRef, where('status', 'not-in', terminalStatuses));
+      const snapshot = await getDocs(q);
+      const orders: Order[] = [];
+      snapshot.forEach((d: any) => orders.push(d.data() as Order));
+      orders.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+      return orders;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, path);
+      return [];
+    }
+  }
+
+  /**
+   * Cursor-paginated query for completed/cancelled order history (default limit 50).
+   */
+  static async getCompletedOrdersPage(options?: {
+    branchId?: string;
+    pageSize?: number;
+    cursor?: QueryDocumentSnapshot | null;
+  }): Promise<{
+    orders: Order[];
+    lastDoc: QueryDocumentSnapshot | null;
+    hasMore: boolean;
+  }> {
+    const parent = getUserIdPath();
+    const path = `${parent}/orders`;
+    const pageSize = Math.min(Math.max(1, options?.pageSize || 50), 100);
+    try {
+      const colRef = collection(db, parent, 'orders');
+      const constraints: any[] = [];
+      if (options?.branchId) {
+        constraints.push(where('branchId', '==', options.branchId));
+      }
+      constraints.push(where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN]));
+      constraints.push(orderBy('createdAt', 'desc'));
+      if (options?.cursor) {
+        constraints.push(startAfter(options.cursor));
+      }
+      constraints.push(limit(pageSize));
+      const snapshot = await getDocs(query(colRef, ...constraints));
+      const orders: Order[] = [];
+      let lastDoc: QueryDocumentSnapshot | null = null;
+      snapshot.forEach((d: QueryDocumentSnapshot) => {
+        orders.push(d.data() as Order);
+        lastDoc = d;
+      });
+      return {
+        orders,
+        lastDoc,
+        hasMore: orders.length === pageSize,
+      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, path);
+      return { orders: [], lastDoc: null, hasMore: false };
+    }
+  }
+
+  /**
+   * Date-range query for reports (never scans unbounded order history).
+   */
+  static async getOrdersByDateRange(
+    startIso: string,
+    endIso: string,
+    branchId?: string
+  ): Promise<Order[]> {
+    const parent = getUserIdPath();
+    const path = `${parent}/orders`;
+    try {
+      const colRef = collection(db, parent, 'orders');
+      const constraints: any[] = [];
+      if (branchId) {
+        constraints.push(where('branchId', '==', branchId));
+      }
+      constraints.push(where('createdAt', '>=', startIso));
+      constraints.push(where('createdAt', '<=', endIso));
+      constraints.push(orderBy('createdAt', 'desc'));
+      const snapshot = await getDocs(query(colRef, ...constraints));
+      const orders: Order[] = [];
+      snapshot.forEach((d: any) => orders.push(d.data() as Order));
+      return orders;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, path);
+      return [];
+    }
+  }
+
+  /**
+   * Date-range query for expenses in reports.
+   */
+  static async getExpensesByDateRange(
+    startIso: string,
+    endIso: string,
+    branchId?: string
+  ): Promise<Expense[]> {
+    const parent = getUserIdPath();
+    const path = `${parent}/expenses`;
+    try {
+      const colRef = collection(db, parent, 'expenses');
+      const constraints: any[] = [];
+      if (branchId) {
+        constraints.push(where('branchId', '==', branchId));
+      }
+      constraints.push(where('date', '>=', startIso));
+      constraints.push(where('date', '<=', endIso));
+      constraints.push(orderBy('date', 'desc'));
+      const snapshot = await getDocs(query(colRef, ...constraints));
+      const expenses: Expense[] = [];
+      snapshot.forEach((d: any) => expenses.push(d.data() as Expense));
+      return expenses;
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, path);
       return [];
@@ -219,11 +494,13 @@ export class LaundryService {
   /**
    * Fetch expenses from Firestore
    */
-  static async getExpenses(): Promise<Expense[]> {
+  static async getExpenses(branchId?: string): Promise<Expense[]> {
     const parent = getUserIdPath();
     const path = `${parent}/expenses`;
     try {
-      const snapshot = await getDocs(collection(db, parent, 'expenses'));
+      const colRef = collection(db, parent, 'expenses');
+      const q = branchId ? query(colRef, where('branchId', '==', branchId)) : colRef;
+      const snapshot = await getDocs(q);
       const expenses: Expense[] = [];
       snapshot.forEach((doc) => {
         expenses.push(doc.data() as Expense);
@@ -236,26 +513,51 @@ export class LaundryService {
   }
 
   /**
-   * Save an expense to Firestore
+   * Save an expense to Firestore and atomically adjust daily_stats/{branchId_YYYYMMDD}.
    */
   static async saveExpense(expense: Expense): Promise<void> {
     const parent = getUserIdPath();
     const path = `${parent}/expenses/${expense.id}`;
     try {
-      await setDoc(doc(db, parent, 'expenses', expense.id), sanitizeFirestoreData(expense));
+      const ref = doc(db, parent, 'expenses', expense.id);
+      const prevSnap = await getDoc(ref);
+      const prev = prevSnap.exists() ? (prevSnap.data() as Expense) : null;
+      await setDoc(ref, sanitizeFirestoreData(expense));
+
+      const newAmt = toIntRupiah(expense.amount);
+      if (prev) {
+        const prevAmt = toIntRupiah(prev.amount);
+        if (prev.branchId === expense.branchId && prev.date === expense.date) {
+          const diff = newAmt - prevAmt;
+          if (diff !== 0) {
+            await DailyStatsService.applyExpenseDelta(expense.branchId, expense.date, diff);
+          }
+        } else {
+          await DailyStatsService.applyExpenseDelta(prev.branchId, prev.date, -prevAmt);
+          await DailyStatsService.applyExpenseDelta(expense.branchId, expense.date, newAmt);
+        }
+      } else {
+        await DailyStatsService.applyExpenseDelta(expense.branchId, expense.date, newAmt);
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
   }
 
   /**
-   * Delete an expense from Firestore
+   * Delete an expense from Firestore and subtract it from daily_stats/{branchId_YYYYMMDD}.
    */
   static async deleteExpense(expenseId: string): Promise<void> {
     const parent = getUserIdPath();
     const path = `${parent}/expenses/${expenseId}`;
     try {
-      await deleteDoc(doc(db, parent, 'expenses', expenseId));
+      const ref = doc(db, parent, 'expenses', expenseId);
+      const prevSnap = await getDoc(ref);
+      await deleteDoc(ref);
+      if (prevSnap.exists()) {
+        const prev = prevSnap.data() as Expense;
+        await DailyStatsService.applyExpenseDelta(prev.branchId, prev.date, -toIntRupiah(prev.amount));
+      }
     } catch (error) {
       handleFirestoreError(error, OperationType.DELETE, path);
     }
@@ -381,11 +683,13 @@ export class LaundryService {
   /**
    * Fetch all attendance records from Firestore
    */
-  static async getAttendanceRecords(): Promise<AttendanceRecord[]> {
+  static async getAttendanceRecords(branchId?: string): Promise<AttendanceRecord[]> {
     const parent = getUserIdPath();
     const path = `${parent}/attendance`;
     try {
-      const snapshot = await getDocs(collection(db, parent, 'attendance'));
+      const colRef = collection(db, parent, 'attendance');
+      const q = branchId ? query(colRef, where('branchId', '==', branchId)) : colRef;
+      const snapshot = await getDocs(q);
       const records: AttendanceRecord[] = [];
       snapshot.forEach((doc) => {
         records.push(doc.data() as AttendanceRecord);

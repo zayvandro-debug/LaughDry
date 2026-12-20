@@ -23,7 +23,7 @@ import {
 import { motion, AnimatePresence } from 'motion/react';
 import { Capacitor } from '@capacitor/core';
 import { onAuthStateChanged, signOut, User as FirebaseUser } from 'firebase/auth';
-import { auth, db, isFirebaseQuotaExceeded, setFirebaseQuotaExceeded, doc, setDoc } from './lib/firebase';
+import { auth, db, isFirebaseQuotaExceeded, setFirebaseQuotaExceeded, retryFirebaseConnection, doc, setDoc } from './lib/firebase';
 import FirebaseGate from './components/FirebaseGate';
 import OwnerDashboard from './components/OwnerDashboard';
 import EmployeeConsole from './components/EmployeeConsole';
@@ -37,6 +37,7 @@ import { fetchSessionAuthorization, SessionAuthorizationResult } from './service
 import { migrateLegacyAccountsToFirebaseAuth } from './services/authMigration';
 import { uploadBrandMedia } from './services/storageService';
 import { ensureOwnEmailMapping } from './services/tenantAccessService';
+import { SyncMonitorService } from './services/syncMonitorService';
 import { AppRole, sanitizeUserForStorage } from './utils/rbac';
 import type { User as AppUser } from './types';
 
@@ -244,12 +245,28 @@ export default function App() {
 
               // Cashiers are strictly locked to POS Kasir regardless of any tampered sessionStorage/localStorage
               if (authRes.role === 'karyawan') {
+                const staffPerms = Array.isArray(authRes.permissions) && authRes.permissions.length > 0
+                  ? authRes.permissions
+                  : (authRes.staffUser?.permissions || []);
+                const hasCrossBranch =
+                  staffPerms.includes('cross_branch') ||
+                  staffPerms.includes('all') ||
+                  Boolean(authRes.staffUser?.allowCrossBranch);
                 localStorage.setItem('laughdry_shared_database_id', authRes.tenantOwnerUid);
+                sessionStorage.setItem('laughdry_session_role', 'karyawan');
                 sessionStorage.setItem('laughdry_active_role', 'karyawan');
+                sessionStorage.setItem('laughdry_active_branch_id', authRes.staffUser?.branchId || '');
+                sessionStorage.setItem('laughdry_active_cross_branch', hasCrossBranch ? 'true' : 'false');
+                sessionStorage.setItem('laughdry_active_permissions', JSON.stringify(staffPerms));
                 setSelectedRole('karyawan');
                 setActiveConsole((prev) => (prev === 'pelanggan' && isCustomerOnly ? 'pelanggan' : 'karyawan'));
               } else {
+                sessionStorage.setItem('laughdry_session_role', 'owner');
+                sessionStorage.removeItem('laughdry_active_branch_id');
+                sessionStorage.removeItem('laughdry_active_cross_branch');
+                sessionStorage.removeItem('laughdry_active_permissions');
                 await ensureOwnEmailMapping(user);
+                LaughDryDatabase.requeueBlockedSyncsForOwner();
               }
 
               const customName = localStorage.getItem('laughdry_owner_name_registered');
@@ -286,6 +303,10 @@ export default function App() {
           localStorage.removeItem('laughdry_owner_logged_in');
           localStorage.removeItem('laughdry_logged_in_cashier');
           sessionStorage.removeItem('laughdry_active_role');
+          sessionStorage.removeItem('laughdry_session_role');
+          sessionStorage.removeItem('laughdry_active_branch_id');
+          sessionStorage.removeItem('laughdry_active_cross_branch');
+          sessionStorage.removeItem('laughdry_active_permissions');
           LaughDryDatabase.stopRealtimeListeners();
           setIsSyncing(false);
           setIsAuthLoading(false);
@@ -309,22 +330,34 @@ export default function App() {
   // Sync background offline-first transactions, subscribe to settings changes & online status
   useEffect(() => {
     const updateCount = () => {
-      setPendingSyncCount(LaughDryDatabase.getPendingSyncs().length);
+      const count = LaughDryDatabase.getPendingSyncs().length;
+      setPendingSyncCount(count);
       setIsOnline(navigator.onLine);
+      SyncMonitorService.setPendingQueueCount(count);
+      SyncMonitorService.setOnline(navigator.onLine);
     };
 
     updateCount();
+
+    const isSyncReady = () => {
+      if (!navigator.onLine || !auth.currentUser) return false;
+      return Boolean(sessionStorage.getItem('laughdry_session_role'));
+    };
 
     // Event listener for online status to flush pending syncs automatically
     const handleOnline = async () => {
       console.log("Device is online, triggering pending offline sync...");
       setIsOnline(true);
-      await LaughDryDatabase.processPendingSyncs();
-      updateCount();
+      SyncMonitorService.setOnline(true);
+      if (isSyncReady()) {
+        await LaughDryDatabase.processPendingSyncs();
+        updateCount();
+      }
     };
 
     const handleOffline = () => {
       setIsOnline(false);
+      SyncMonitorService.setOnline(false);
       updateCount();
     };
 
@@ -355,9 +388,17 @@ export default function App() {
     };
     window.addEventListener('laughdry_settings_updated', handleSettingsUpdate);
 
+    const handleVisibilityChange = async () => {
+      if (document.visibilityState === 'visible' && isSyncReady()) {
+        await LaughDryDatabase.processPendingSyncs();
+        updateCount();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+
     // Periodically run pending queues check every 12 seconds
     const interval = setInterval(async () => {
-      if (navigator.onLine) {
+      if (isSyncReady()) {
         await LaughDryDatabase.processPendingSyncs();
         updateCount();
       }
@@ -370,6 +411,7 @@ export default function App() {
       window.removeEventListener('laughdry_logo_changed', handleLogoChangedEvent);
       window.removeEventListener('laughdry_logo_scale_changed', handleScaleChangedEvent);
       window.removeEventListener('laughdry_settings_updated', handleSettingsUpdate);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       clearInterval(interval);
     };
   }, []);
@@ -500,7 +542,7 @@ export default function App() {
             <div className="flex items-center gap-1.5 md:gap-3">
               <div className="w-[50px] h-[50px] md:w-[60px] md:h-[60px] rounded-lg md:rounded-xl overflow-hidden shadow-lg bg-slate-900 border border-slate-800 shrink-0 p-0.5 animate-scaleIn">
                 <CloudImage
-                  src={settings.customReceiptHeaderLogoImg && !settings.customReceiptHeaderLogoImg.includes('unsplash.com') ? settings.customReceiptHeaderLogoImg : logoImg}
+                  src={(settings.customReceiptHeaderLogoImg || settings.logoUrl) && !(settings.customReceiptHeaderLogoImg || settings.logoUrl || '').includes('unsplash.com') ? (settings.customReceiptHeaderLogoImg || settings.logoUrl) : logoImg}
                   fallbackSrc={logoImg}
                   alt="Logo Outlet"
                   className="w-full h-full object-contain rounded-lg"
@@ -686,23 +728,6 @@ export default function App() {
         }
       `}</style>
 
-      {/* Permanen Offline Banner - Sticky Warning Alert */}
-      {!isOnline && (
-        <div className="bg-red-600 text-white px-4 py-3 text-center text-xs font-black tracking-wider flex items-center justify-center gap-3 sticky top-0 z-[100] shadow-md animate-pulse">
-          <span className="text-sm">⚠️</span>
-          <span>KONEKSI INTERNET ANDA TERPUTUS (MODE OFFLINE AKTIF)</span>
-          <span className="hidden md:inline font-normal opacity-90">&mdash; Transaksi tetap disimpan lokal dan akan disinkronisasikan otomatis ketika internet online kembali.</span>
-          {pendingSyncCount > 0 ? (
-            <span className="bg-white text-red-650 px-2 py-0.5 rounded-full font-black text-[10px] shadow-sm select-none">
-              {pendingSyncCount} Pesanan Menunggu Sync
-            </span>
-          ) : (
-            <span className="bg-white/20 text-white px-2 py-0.5 rounded-full font-bold text-[9.5px]">
-              Semua Tersimpan Aman
-            </span>
-          )}
-        </div>
-      )}
           {/* Universal Workspace Header bar */}
       {isCustomerOnly ? (
         <header className="bg-[#0F172A] text-white border-b border-slate-800 sticky top-0 z-40 px-4 md:px-8 py-2 md:py-4 shadow-sm select-none">
@@ -710,7 +735,7 @@ export default function App() {
             <div className="flex items-center gap-1.5 md:gap-3">
               <div className="w-[50px] h-[50px] md:w-[60px] md:h-[60px] rounded-lg md:rounded-xl overflow-hidden shadow-lg bg-slate-900 border border-slate-800 shrink-0 p-0.5">
                 <CloudImage
-                  src={settings.customReceiptHeaderLogoImg && !settings.customReceiptHeaderLogoImg.includes('unsplash.com') ? settings.customReceiptHeaderLogoImg : logoImg}
+                  src={(settings.customReceiptHeaderLogoImg || settings.logoUrl) && !(settings.customReceiptHeaderLogoImg || settings.logoUrl || '').includes('unsplash.com') ? (settings.customReceiptHeaderLogoImg || settings.logoUrl) : logoImg}
                   fallbackSrc={logoImg}
                   alt="Logo Outlet"
                   className="w-full h-full object-contain rounded-lg"
@@ -764,7 +789,7 @@ export default function App() {
                 title={authoritativeRole === 'owner' ? 'Klik untuk mengubah logo header & struk' : 'Logo Outlet'}
               >
                 <CloudImage
-                  src={settings.customReceiptHeaderLogoImg && !settings.customReceiptHeaderLogoImg.includes('unsplash.com') ? settings.customReceiptHeaderLogoImg : logoImg}
+                  src={(settings.customReceiptHeaderLogoImg || settings.logoUrl) && !(settings.customReceiptHeaderLogoImg || settings.logoUrl || '').includes('unsplash.com') ? (settings.customReceiptHeaderLogoImg || settings.logoUrl) : logoImg}
                   fallbackSrc={logoImg}
                   alt="Logo"
                   className="w-full h-full object-contain rounded-lg transition-transform duration-200"
@@ -786,15 +811,8 @@ export default function App() {
               </div>
             </div>
 
-            {/* Real-time system log details */}
+            {/* Real-time header controls */}
             <div className="flex items-center gap-1.5 md:gap-5 text-xs text-slate-400">
-
-              <div className="hidden lg:flex items-center gap-1.5 font-mono">
-                <span className={`w-2 h-2 rounded-full ${isSyncing ? 'bg-amber-400 animate-pulse' : 'bg-green-400'}`}></span>
-                <span className="text-[11px] font-bold uppercase text-slate-200">
-                  {isSyncing ? 'Firestore: Menyelaraskan...' : 'Firestore: Aktif & Sinkron'}
-                </span>
-              </div>
 
               <div className="flex items-center gap-1 bg-slate-800 px-2 py-1 md:px-3 md:py-1.5 rounded-lg md:rounded-xl border border-slate-700/50">
                 <Clock className="w-3 h-3 md:w-3.5 md:h-3.5 text-sky-400" />
@@ -1076,6 +1094,10 @@ export default function App() {
                   localStorage.removeItem('laughdry_owner_name_registered');
                   localStorage.removeItem('laughdry_firebase_quota_exceeded_timestamp');
                   sessionStorage.removeItem('laughdry_active_role');
+                  sessionStorage.removeItem('laughdry_session_role');
+                  sessionStorage.removeItem('laughdry_active_branch_id');
+                  sessionStorage.removeItem('laughdry_active_cross_branch');
+                  sessionStorage.removeItem('laughdry_active_permissions');
                   LaughDryDatabase.resetToSeed();
                   setShowSignOutConfirmModal(false);
                   window.location.reload();

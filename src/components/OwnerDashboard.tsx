@@ -59,7 +59,12 @@ import { auth, db, doc, getDoc, isOfflineSentinelUid } from '../lib/firebase';
 import { Network, Link2, Unlink, Copy } from 'lucide-react';
 import { LaughDryDatabase } from '../data/mockDatabase';
 import { LaundryService } from '../services/laundryService';
-import { Service, Expense, Branch, Order, OrderStatus, AuditLog, WhatsAppTemplate, Customer, SettingsVersion, User, SystemSettings } from '../types';
+import { FinancialLedgerService } from '../services/financialLedgerService';
+import { DailyStatsService } from '../services/dailyStatsService';
+import { ArchiveService } from '../services/archiveService';
+import type { DailyStatsRecord } from '../domain/syncMerge';
+import { toIntRupiah } from '../domain/pricing';
+import { Service, Expense, Branch, Order, OrderStatus, AuditLog, WhatsAppTemplate, Customer, SettingsVersion, User, SystemSettings, PaymentRecord } from '../types';
 import { CloudImage } from './CloudImage';
 import { BrandMediaKind, uploadBrandMedia } from '../services/storageService';
 import {
@@ -374,6 +379,9 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
   const [services, setServices] = useState<Service[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
+  const [payments, setPayments] = useState<PaymentRecord[]>(() => LaughDryDatabase.getPayments());
+  const [reportAccountingBasis, setReportAccountingBasis] = useState<'cash' | 'accrual'>('cash');
+  const [processingVoidOrderId, setProcessingVoidOrderId] = useState<string | null>(null);
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [ownerCustomerSearch, setOwnerCustomerSearch] = useState<string>('');
   const [ownerCustomerSortBy, setOwnerCustomerSortBy] = useState<'A-Z' | 'Z-A' | 'poin'>('A-Z');
@@ -496,10 +504,15 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
   const [opexSortDir, setOpexSortDir] = useState<'desc' | 'asc'>('desc');
   const [attendancePage, setAttendancePage] = useState<number>(1);
 
-  // Archiving & Cleanup states
+  // Archiving & Cleanup states (Firestore orders_archive + daily_stats)
   const [archiveOlderDays, setArchiveOlderDays] = useState<number>(30);
   const [archivedOrdersList, setArchivedOrdersList] = useState<Order[]>(() => LaughDryDatabase.getArchivedOrders());
   const [showArchivedOrdersModal, setShowArchivedOrdersModal] = useState<boolean>(false);
+  const [isArchivingCloud, setIsArchivingCloud] = useState<boolean>(false);
+  const [isLoadingArchived, setIsLoadingArchived] = useState<boolean>(false);
+  const [archivedHasMore, setArchivedHasMore] = useState<boolean>(true);
+  const [dailyStatsRows, setDailyStatsRows] = useState<DailyStatsRecord[]>([]);
+  const [isBackfillingDailyStats, setIsBackfillingDailyStats] = useState<boolean>(false);
   const [storageStats, setStorageStats] = useState(() => LaughDryDatabase.getStorageMetrics());
 
   // Factory Reset 2-Step states
@@ -787,6 +800,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
     window.addEventListener('laughdry_db_synced', handleDbUpdate);
     window.addEventListener('laughdry_data_changed', handleDbUpdate);
     window.addEventListener('laughdry_orders_updated', handleDbUpdate);
+    window.addEventListener('laughdry_payments_updated', handleDbUpdate);
     window.addEventListener('laughdry_audit_updated', handleDbUpdate);
     window.addEventListener('laughdry_attendance_updated', handleDbUpdate);
     window.addEventListener('laughdry_settings_updated', handleDbUpdate);
@@ -799,6 +813,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
       window.removeEventListener('laughdry_db_synced', handleDbUpdate);
       window.removeEventListener('laughdry_data_changed', handleDbUpdate);
       window.removeEventListener('laughdry_orders_updated', handleDbUpdate);
+      window.removeEventListener('laughdry_payments_updated', handleDbUpdate);
       window.removeEventListener('laughdry_audit_updated', handleDbUpdate);
       window.removeEventListener('laughdry_attendance_updated', handleDbUpdate);
       window.removeEventListener('laughdry_settings_updated', handleDbUpdate);
@@ -812,6 +827,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
     setServices(LaughDryDatabase.getServices());
     setExpenses(LaughDryDatabase.getExpenses());
     setOrders(LaughDryDatabase.getOrders());
+    setPayments(LaughDryDatabase.getPayments());
     setCustomers(LaughDryDatabase.getCustomers());
     const dbUsers = LaughDryDatabase.getUsers();
     setUsers(dbUsers);
@@ -873,8 +889,14 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
     try {
       const ownerUid = getTenantOwnerUid();
       const { mediaUri } = await uploadBrandMedia(kind, file, ownerUid || undefined);
-      handleSettingsChange(String(settingField), mediaUri);
-      triggerToast('✅ Gambar terkompresi berhasil disimpan aman di Cloud Firestore!');
+      const patch: Partial<SystemSettings> = { [settingField]: mediaUri } as Partial<SystemSettings>;
+      if (settingField === 'customReceiptHeaderLogoImg') {
+        patch.showHeaderLogoInReceipt = true;
+      } else if (settingField === 'logoUrl' && !settings.customReceiptHeaderLogoImg) {
+        patch.showHeaderLogoInReceipt = true;
+      }
+      handleSettingsPatch(patch);
+      triggerToast('✅ Gambar terkompresi berhasil disimpan aman di Cloud Firestore & siap dicetak di struk!');
     } catch (err: any) {
       console.error('Upload media gagal:', err);
       triggerToast(`❌ ${err?.message || 'Gagal mengunggah gambar.'}`);
@@ -2139,7 +2161,13 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
           const freshArchived = LaughDryDatabase.getArchivedOrders();
           setArchivedOrdersList(freshArchived);
           setStorageStats(LaughDryDatabase.getStorageMetrics());
-          triggerToast(`✅ ${result.message}`);
+          ArchiveService.importOrdersToArchive(freshArchived)
+            .then(({ importedCount }) => {
+              triggerToast(`✅ ${result.message} (${importedCount} tersimpan ke orders_archive Cloud)`);
+            })
+            .catch((cloudErr) => {
+              triggerToast(`⚠️ Impor lokal berhasil, namun gagal unggah ke orders_archive: ${cloudErr?.message || cloudErr}`);
+            });
         } else {
           triggerToast(`⚠️ Gagal mengimpor arsip: ${result.message}`);
         }
@@ -2454,8 +2482,8 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
     }
   };
 
-  const handleSettingsChange = (field: string, val: any) => {
-    const updated = { ...settings, [field]: val };
+  const handleSettingsPatch = (patch: Partial<SystemSettings>) => {
+    const updated = { ...settings, ...patch };
     setSettingsSaveStatus('saving');
     LaughDryDatabase.saveSettings(updated);
     setSettings(updated);
@@ -2468,6 +2496,10 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
         console.error("Gagal save settings ke Firestore secara langsung:", err);
         setSettingsSaveStatus('error');
       });
+  };
+
+  const handleSettingsChange = (field: string, val: any) => {
+    handleSettingsPatch({ [field]: val } as Partial<SystemSettings>);
   };
 
   const handleExpenseSortChange = (field: 'date' | 'amount' | 'category') => {
@@ -2725,30 +2757,77 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
     });
   }, [selectedPaymentMethodDetails, filteredOrders, paymentStartDate, paymentEndDate]);
 
-  // Real-time Monthly Financial Summary Data
+  // Muat agregat harian dari daily_stats/{branchId_YYYYMMDD} agar dasbor tidak memindai seluruh order
+  useEffect(() => {
+    let active = true;
+    const branchFilter = selectedBranch === 'all' ? undefined : selectedBranch;
+    DailyStatsService.getRange(monthlyReportStartDate, monthlyReportEndDate, branchFilter)
+      .then((rows) => {
+        if (active) setDailyStatsRows(rows);
+      })
+      .catch((err) => {
+        console.warn('[OwnerDashboard] Gagal memuat daily_stats, gunakan fallback rentang lokal:', err);
+      });
+    return () => {
+      active = false;
+    };
+  }, [monthlyReportStartDate, monthlyReportEndDate, selectedBranch]);
+
+  // Real-time Monthly Financial Summary Data (utamakan agregat daily_stats, fallback data rentang lokal)
   const monthlyRevenueData = React.useMemo(() => {
     const data = [];
     const start = new Date(monthlyReportStartDate + 'T00:00:00');
     const end = new Date(monthlyReportEndDate + 'T23:59:59');
-    
-    // We can iterate day-by-day
+
+    // Indeks daily_stats per YYYY-MM-DD (jumlahkan lintas cabang jika selectedBranch === 'all')
+    const statsByDate = new Map<string, { revenue: number; transactions: number }>();
+    dailyStatsRows.forEach((s) => {
+      if (selectedBranch !== 'all' && s.branchId !== selectedBranch) return;
+      const cur = statsByDate.get(s.dateIso) || { revenue: 0, transactions: 0 };
+      statsByDate.set(s.dateIso, {
+        revenue: cur.revenue + toIntRupiah(s.revenueTotal),
+        transactions: cur.transactions + Math.max(0, Math.round(s.orderCount - s.voidCount)),
+      });
+    });
+
+    const scopedPayments = payments.filter(p =>
+      selectedBranch === 'all' ? true : p.branchId === selectedBranch
+    );
+
     const current = new Date(start);
     while (current <= end) {
       const year = current.getFullYear();
       const month = (current.getMonth() + 1).toString().padStart(2, '0');
       const day = current.getDate().toString().padStart(2, '0');
       const datePrefix = `${year}-${month}-${day}`;
-      
-      const dailyRevenue = filteredOrders
-        .filter(o => {
-          const oDate = o.paymentDate || o.createdAt;
-          return getOrderLocalDate(oDate) === datePrefix && o.paymentStatus === 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS;
-        })
-        .reduce((sum, o) => sum + o.totalAmount, 0);
 
-      const dailyTrxCount = filteredOrders
-        .filter(o => getOrderLocalDate(o.createdAt) === datePrefix && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS)
-        .length;
+      const preAgg = statsByDate.get(datePrefix);
+      const dailyRevenue =
+        reportAccountingBasis === 'cash' && preAgg
+          ? preAgg.revenue
+          : reportAccountingBasis === 'cash'
+          ? scopedPayments
+              .filter(p => getOrderLocalDate(p.paidAt) === datePrefix)
+              .reduce((sum, p) => sum + toIntRupiah(p.amount), 0)
+          : filteredOrders
+              .filter(o =>
+                getOrderLocalDate(o.createdAt) === datePrefix &&
+                o.status !== OrderStatus.DIBATALKAN &&
+                o.status !== OrderStatus.DIHAPUS &&
+                o.status !== OrderStatus.PENDING_VOID
+              )
+              .reduce((sum, o) => sum + toIntRupiah(o.total ?? o.totalAmount), 0);
+
+      const dailyTrxCount = preAgg
+        ? preAgg.transactions
+        : filteredOrders
+            .filter(o =>
+              getOrderLocalDate(o.createdAt) === datePrefix &&
+              o.status !== OrderStatus.DIBATALKAN &&
+              o.status !== OrderStatus.DIHAPUS &&
+              o.status !== OrderStatus.PENDING_VOID
+            )
+            .length;
 
       data.push({
         day: `${day}/${month}`,
@@ -2760,7 +2839,111 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
       current.setDate(current.getDate() + 1);
     }
     return data;
-  }, [monthlyReportStartDate, monthlyReportEndDate, filteredOrders]);
+  }, [monthlyReportStartDate, monthlyReportEndDate, dailyStatsRows, filteredOrders, payments, selectedBranch, reportAccountingBasis]);
+
+  const pendingVoidOrders = React.useMemo(() => {
+    return filteredOrders.filter(o => o.status === OrderStatus.PENDING_VOID);
+  }, [filteredOrders]);
+
+  const unreconciledQrisOrders = React.useMemo(() => {
+    return filteredOrders.filter(o => o.needsReconciliation && o.status !== OrderStatus.DIHAPUS);
+  }, [filteredOrders]);
+
+  const handleApproveVoid = async (order: Order) => {
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Hanya Owner yang dapat menyetujui void & refund.');
+      return;
+    }
+    setProcessingVoidOrderId(order.id);
+    try {
+      const ownerUid = auth.currentUser?.uid || 'owner';
+      const ownerName = getOwnerName();
+      const ownerRecord: User = users.find(u => u.role === 'owner') || {
+        id: ownerUid,
+        name: ownerName,
+        role: 'owner',
+        email: auth.currentUser?.email || '',
+        username: 'owner',
+        branchId: order.branchId || 'br-1',
+      };
+      const existingOrderPayments = LaughDryDatabase.getOrderPayments(order.id);
+      const { updatedOrder, refundPayments } = await FinancialLedgerService.approveVoidAtomic(
+        order,
+        ownerRecord,
+        existingOrderPayments
+      );
+      refundPayments.forEach(rp => LaughDryDatabase.appendPayment(rp));
+      const latestOrders = LaughDryDatabase.getOrders().map(o =>
+        o.id === order.id ? updatedOrder : o
+      );
+      LaughDryDatabase.saveOrders(latestOrders);
+      setOrders(latestOrders);
+      loadDatabaseState();
+      triggerToast(`✅ Void ${order.invoiceNumber} disetujui & ${refundPayments.length} entri refund tercatat di ledger.`);
+    } catch (err: any) {
+      console.error('[handleApproveVoid] Gagal menyetujui void:', err);
+      triggerToast(`❌ Gagal memproses void: ${err?.message || 'Coba ulangi.'}`);
+    } finally {
+      setProcessingVoidOrderId(null);
+    }
+  };
+
+  const handleRejectVoid = (order: Order) => {
+    if (!isAuthorizedOwner) {
+      triggerToast('⛔ Hanya Owner yang dapat menolak pengajuan void.');
+      return;
+    }
+    const nowIso = new Date().toISOString();
+    const restoreStatus = (order.voidPreviousStatus as OrderStatus) || OrderStatus.ANTRI;
+    const latestOrders = LaughDryDatabase.getOrders().map(o =>
+      o.id === order.id
+        ? {
+            ...o,
+            status: restoreStatus,
+            voidRejectedAt: nowIso,
+            voidRejectedBy: getOwnerName(),
+            updatedAt: nowIso,
+          }
+        : o
+    );
+    LaughDryDatabase.saveOrders(latestOrders);
+    setOrders(latestOrders);
+    LaughDryDatabase.logActivity(
+      auth.currentUser?.uid || 'owner',
+      getOwnerName(),
+      'owner',
+      'VOID_REJECTED',
+      `Menolak pengajuan void ${order.invoiceNumber} dan mengembalikan status ke ${restoreStatus}.`
+    );
+    loadDatabaseState();
+    triggerToast(`↩️ Pengajuan void ${order.invoiceNumber} ditolak. Status dikembalikan ke ${restoreStatus}.`);
+  };
+
+  const handleMarkQrisReconciled = (order: Order) => {
+    const nowIso = new Date().toISOString();
+    const ownerName = getOwnerName();
+    const latestOrders = LaughDryDatabase.getOrders().map(o =>
+      o.id === order.id
+        ? {
+            ...o,
+            needsReconciliation: false,
+            reconciledAt: nowIso,
+            reconciledBy: ownerName,
+            updatedAt: nowIso,
+          }
+        : o
+    );
+    LaughDryDatabase.saveOrders(latestOrders);
+    setOrders(latestOrders);
+    LaughDryDatabase.logActivity(
+      auth.currentUser?.uid || 'owner',
+      ownerName,
+      'owner',
+      'QRIS_RECONCILED',
+      `Memverifikasi mutasi QRIS statis untuk nota ${order.invoiceNumber}${order.qrisReference ? ` (Ref: ${order.qrisReference})` : ''}.`
+    );
+    triggerToast(`✅ Mutasi QRIS ${order.invoiceNumber} ditandai sudah direkonsiliasi.`);
+  };
 
   const monthlyReportStats = React.useMemo(() => {
     let totalRevenue = 0;
@@ -4235,6 +4418,125 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                 </div>
               </div>
 
+              {/* Toggle Basis Akuntansi (Basis Kas vs Basis Akrual) */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2">
+                <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setReportAccountingBasis('cash')}
+                    className={`px-3 py-1.5 rounded-lg text-[10px] font-black transition cursor-pointer ${
+                      reportAccountingBasis === 'cash'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Basis Kas (Uang Masuk/Refund)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReportAccountingBasis('accrual')}
+                    className={`px-3 py-1.5 rounded-lg text-[10px] font-black transition cursor-pointer ${
+                      reportAccountingBasis === 'accrual'
+                        ? 'bg-sky-600 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Basis Akrual (Total Order)
+                  </button>
+                </div>
+                <span className="text-[10px] font-bold text-slate-500">
+                  {reportAccountingBasis === 'cash'
+                    ? 'Sumber: Ledger payments (termasuk DP, pelunasan, & refund negatif)'
+                    : 'Sumber: Nilai total order aktif (tidak termasuk dibatalkan/dihapus/pending void)'}
+                </span>
+              </div>
+
+              {/* Panel Persetujuan Void & Rekonsiliasi QRIS Statis */}
+              {(pendingVoidOrders.length > 0 || unreconciledQrisOrders.length > 0) && (
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pb-2">
+                  {pendingVoidOrders.length > 0 && (
+                    <div className="p-4 bg-rose-50 border border-rose-200 rounded-2xl space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <h5 className="text-xs font-black text-rose-900 uppercase">
+                          Persetujuan Void / Refund ({pendingVoidOrders.length})
+                        </h5>
+                        <span className="text-[9.5px] font-bold bg-rose-200 text-rose-900 px-2 py-0.5 rounded-full">
+                          Perlu Tindakan Owner
+                        </span>
+                      </div>
+                      <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                        {pendingVoidOrders.map(ord => (
+                          <div key={ord.id} className="bg-white border border-rose-200 rounded-xl p-3 space-y-1.5">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="font-mono font-black text-slate-900">{ord.invoiceNumber}</span>
+                              <span className="font-mono font-black text-rose-700">
+                                Rp {toIntRupiah(ord.paidAmount || 0).toLocaleString('id-ID')}
+                              </span>
+                            </div>
+                            <p className="text-[10.5px] text-slate-700 font-semibold">
+                              Pelanggan: {ord.customerName} • Diminta: {ord.voidRequestedByName || 'Kasir'}
+                            </p>
+                            <p className="text-[10.5px] text-rose-800 bg-rose-50 px-2 py-1 rounded-lg">
+                              Alasan: {ord.voidReason || '-'}
+                            </p>
+                            <div className="flex gap-2 pt-1">
+                              <button
+                                type="button"
+                                disabled={processingVoidOrderId === ord.id}
+                                onClick={() => handleApproveVoid(ord)}
+                                className="flex-1 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white rounded-lg text-[10px] font-black cursor-pointer"
+                              >
+                                {processingVoidOrderId === ord.id ? 'Memproses...' : 'Setujui Void & Refund'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={processingVoidOrderId === ord.id}
+                                onClick={() => handleRejectVoid(ord)}
+                                className="flex-1 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-[10px] font-bold cursor-pointer"
+                              >
+                                Tolak &amp; Kembalikan
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {unreconciledQrisOrders.length > 0 && (
+                    <div className="p-4 bg-amber-50 border border-amber-200 rounded-2xl space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <h5 className="text-xs font-black text-amber-900 uppercase">
+                          Rekonsiliasi QRIS Statis ({unreconciledQrisOrders.length})
+                        </h5>
+                        <span className="text-[9.5px] font-bold bg-amber-200 text-amber-900 px-2 py-0.5 rounded-full">
+                          Cek Mutasi Merchant
+                        </span>
+                      </div>
+                      <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                        {unreconciledQrisOrders.map(ord => (
+                          <div key={ord.id} className="bg-white border border-amber-200 rounded-xl p-3 flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-mono font-black text-xs text-slate-900">{ord.invoiceNumber}</div>
+                              <div className="text-[10px] text-slate-600 font-semibold truncate">
+                                Ref: <span className="font-mono">{ord.qrisReference || 'Tidak tercatat'}</span> • Rp {toIntRupiah(ord.paidAmount || ord.totalAmount).toLocaleString('id-ID')}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleMarkQrisReconciled(ord)}
+                              className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[10px] font-black shrink-0 cursor-pointer"
+                            >
+                              Tandai Cocok
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
               {/* Comprehensive KPI Widgets Grid */}
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 animate-fadeIn">
                 {/* Stat 1 */}
@@ -4244,7 +4546,9 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                   title="Klik untuk membuka dialog log transaksi pada bulan berjalan"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="text-[9.5px] font-black uppercase text-emerald-100 tracking-wider block">Total Omzet Bulan Ini</span>
+                    <span className="text-[9.5px] font-black uppercase text-emerald-100 tracking-wider block">
+                      Total Omzet ({reportAccountingBasis === 'cash' ? 'Basis Kas' : 'Basis Akrual'})
+                    </span>
                     <span className="text-[8.5px] bg-emerald-700 px-1.5 py-0.5 rounded-md font-extrabold uppercase animate-pulse">Buka Log ➔</span>
                   </div>
                   <div className="text-base font-extrabold font-mono">
@@ -6391,7 +6695,9 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                 { key: 'create_order', label: 'Buat/Proses Order' },
                                 { key: 'view_reports', label: 'Lihat Keuangan/Laporan' },
                                 { key: 'manage_expenses', label: 'Tulis Pengeluaran' },
-                                { key: 'manage_attendance', label: 'Kelola Absensi' }
+                                { key: 'manage_attendance', label: 'Kelola Absensi' },
+                                { key: 'manage_deposit', label: 'Kelola Top-Up Deposit' },
+                                { key: 'cross_branch', label: 'Akses Lintas Cabang' }
                               ].map(perm => {
                                 const hasPerm = permissions.includes(perm.key) || permissions.includes('all');
                                 return (
@@ -6843,8 +7149,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                     className="w-full bg-white border border-slate-200 rounded-xl p-2.5 focus:outline-none focus:border-sky-500 text-xs font-bold text-slate-700 pointer-events-auto"
                   >
                     <option value="none">Sembunyikan QRIS (None)</option>
-                    <option value="static">QRIS Statis (Master Merchant Code Tetap)</option>
-                    <option value="dynamic">QRIS Dinamis (Auto-Generated Midtrans API)</option>
+                    <option value="static">QRIS Statis (Gambar QR Merchant Resmi)</option>
                   </select>
                 </div>
 
@@ -6905,9 +7210,73 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                       />
                     </label>
                   </div>
-                  <p className="text-[8.5px] text-slate-400">Pilih file gambar QR code toko Anda, atau biarkan kosong untuk secara otomatis men-generate Master QRIS berlogo resmi.</p>
+                  <p className="text-[8.5px] text-slate-400">Unggah foto QRIS resmi outlet Anda. Setiap pembayaran QRIS statis wajib disertai nomor referensi/RRN dan ditandai perlu rekonsiliasi.</p>
                 </div>
               )}
+
+              {/* Konfigurasi Operasional Keuangan, Loyalti & Zona Waktu (Fase 1) */}
+              <div className="pt-3 border-t border-sky-200/70 grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="space-y-1">
+                  <label className="text-slate-600 block font-bold text-[10px] uppercase">Zona Waktu Outlet:</label>
+                  <select
+                    value={settings.timezone || 'Asia/Jakarta'}
+                    onChange={(e) => handleSettingsChange('timezone', e.target.value)}
+                    className="w-full bg-white border border-slate-200 rounded-xl p-2 text-xs font-bold text-slate-700"
+                  >
+                    <option value="Asia/Jakarta">WIB (Asia/Jakarta)</option>
+                    <option value="Asia/Makassar">WITA (Asia/Makassar)</option>
+                    <option value="Asia/Jayapura">WIT (Asia/Jayapura)</option>
+                  </select>
+                </div>
+                <div className="space-y-1">
+                  <label className="text-slate-600 block font-bold text-[10px] uppercase">Min. Berat Kiloan (kg):</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    step={0.5}
+                    value={settings.minKiloanBillingKg ?? 3}
+                    onChange={(e) => handleSettingsChange('minKiloanBillingKg', Math.max(1, Number(e.target.value) || 3))}
+                    className="w-full bg-white border border-slate-200 rounded-xl p-2 text-xs font-mono font-bold text-slate-800"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-slate-600 block font-bold text-[10px] uppercase">Diskon Bawa Tas Sendiri (%):</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={50}
+                    step={1}
+                    value={settings.carrierBagDiscountPercent ?? 5}
+                    onChange={(e) => handleSettingsChange('carrierBagDiscountPercent', Math.min(50, Math.max(0, Math.round(Number(e.target.value) || 0))))}
+                    className="w-full bg-white border border-slate-200 rounded-xl p-2 text-xs font-mono font-bold text-slate-800"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-slate-600 block font-bold text-[10px] uppercase">Stamp untuk Gratis Cuci:</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    step={1}
+                    value={settings.loyaltyStampsPerFreeWash ?? 10}
+                    onChange={(e) => handleSettingsChange('loyaltyStampsPerFreeWash', Math.max(1, Math.round(Number(e.target.value) || 10)))}
+                    className="w-full bg-white border border-slate-200 rounded-xl p-2 text-xs font-mono font-bold text-slate-800"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-slate-600 block font-bold text-[10px] uppercase">Gratis Kiloan / Redeem (kg):</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={20}
+                    step={0.5}
+                    value={settings.loyaltyFreeKg ?? 3}
+                    onChange={(e) => handleSettingsChange('loyaltyFreeKg', Math.max(1, Number(e.target.value) || 3))}
+                    className="w-full bg-white border border-slate-200 rounded-xl p-2 text-xs font-mono font-bold text-slate-800"
+                  />
+                </div>
+              </div>
             </div>
 
             <div className="flex justify-end pt-2">
@@ -7031,6 +7400,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                       { id: 'estimated_time', label: 'Estimasi Ambil Cucian', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                       { id: 'perfume_fragrance', label: 'Aroma Parfum Terpilih', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                       { id: 'item_list', label: 'Daftar Cucian & Harga', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
+                      { id: 'discount_info', label: 'Informasi Diskon', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                       { id: 'total_charge', label: 'Total Tagihan Biaya', fontSize: 12, alignment: 'right', isBold: true, isVisible: true, showPrefix: true, isItalic: false },
                       { id: 'member_points', label: 'Poin Member', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                       { id: 'footer_terms', label: 'Catatan & Ucapan Terima Kasih', fontSize: 9, alignment: 'center', isBold: false, isVisible: true, showPrefix: true, isItalic: false }
@@ -7047,6 +7417,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                           { id: 'estimated_time', label: 'Estimasi Ambil Cucian', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                           { id: 'perfume_fragrance', label: 'Aroma Parfum Terpilih', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                           { id: 'item_list', label: 'Daftar Cucian & Harga', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
+                          { id: 'discount_info', label: 'Informasi Diskon', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                           { id: 'total_charge', label: 'Total Tagihan Biaya', fontSize: 12, alignment: 'right', isBold: true, isVisible: true, showPrefix: true, isItalic: false },
                           { id: 'member_points', label: 'Poin Member', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                           { id: 'footer_terms', label: 'Catatan & Ucapan Terima Kasih', fontSize: 9, alignment: 'center', isBold: false, isVisible: true, showPrefix: true, isItalic: false }
@@ -7067,6 +7438,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                           { id: 'estimated_time', label: 'Estimasi Ambil Cucian', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                           { id: 'perfume_fragrance', label: 'Aroma Parfum Terpilih', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                           { id: 'item_list', label: 'Daftar Cucian & Harga', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
+                          { id: 'discount_info', label: 'Informasi Diskon', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                           { id: 'total_charge', label: 'Total Tagihan Biaya', fontSize: 12, alignment: 'right', isBold: true, isVisible: true, showPrefix: true, isItalic: false },
                           { id: 'member_points', label: 'Poin Member', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                           { id: 'footer_terms', label: 'Catatan & Ucapan Terima Kasih', fontSize: 9, alignment: 'center', isBold: false, isVisible: true, showPrefix: true, isItalic: false }
@@ -7381,8 +7753,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                             className="w-full bg-white border border-slate-200 rounded-xl p-2.5 focus:outline-none focus:border-sky-500 text-xs font-bold text-slate-700"
                           >
                             <option value="none">Sembunyikan QRIS (None)</option>
-                            <option value="static">QRIS Statis (Master Merchant Code Tetap)</option>
-                            <option value="dynamic">QRIS Dinamis (Auto-Generated Midtrans API)</option>
+                            <option value="static">QRIS Statis (Gambar QR Merchant Resmi)</option>
                           </select>
                         </div>
 
@@ -7504,6 +7875,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                         estimated_time: { fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                         perfume_fragrance: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                         item_list: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
+                        discount_info: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                         total_charge: { fontSize: 12, alignment: 'right', isBold: true, isVisible: true, showPrefix: true, isItalic: false },
                         member_points: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                         footer_terms: { fontSize: 9, alignment: 'center', isBold: false, isVisible: true, showPrefix: true, isItalic: false }
@@ -7527,11 +7899,11 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
 
                     return (
                       <div className="space-y-1 science-receipt-text select-none w-full">
-                        {/* Header logo */}
-                        {settings.showHeaderLogoInReceipt && settings.customReceiptHeaderLogoImg && (
+                        {/* Header logo (fallback ke logoUrl utama jika header logo kosong) */}
+                        {settings.showHeaderLogoInReceipt !== false && (settings.customReceiptHeaderLogoImg || settings.logoUrl) && (
                           <div className="flex justify-center mb-2 animate-fade-in text-center">
                             <CloudImage 
-                              src={settings.customReceiptHeaderLogoImg} 
+                              src={settings.customReceiptHeaderLogoImg || settings.logoUrl} 
                               alt="Receipt Header Logo" 
                               className="w-14 h-14 object-contain rounded border border-slate-200 p-0.5 bg-white bg-opacity-90"
                             />
@@ -7550,6 +7922,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                           { id: 'estimated_time', label: 'Estimasi Ambil Cucian', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
                           { id: 'perfume_fragrance', label: 'Aroma Parfum Terpilih', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
                           { id: 'item_list', label: 'Daftar Cucian & Harga', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
+                          { id: 'discount_info', label: 'Informasi Diskon', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
                           { id: 'total_charge', label: 'Total Tagihan Biaya', fontSize: 12, alignment: 'right', isBold: true, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
                           { id: 'member_points', label: 'Poin Member', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
                           { id: 'footer_terms', label: 'Catatan & Ucapan Terima Kasih', fontSize: 9, alignment: 'center', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 }
@@ -7718,6 +8091,27 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                 </div>
                               );
 
+                            case 'discount_info':
+                              return (
+                                <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
+                                  <div
+                                    onClick={() => setExpandedElementId('discount_info')}
+                                    className={`cursor-pointer transition-all duration-150 rounded p-0.5 ${activeClass}`}
+                                    title="Klik untuk atur tampilan informasi diskon pada struk"
+                                  >
+                                    <div style={s.style} className={`space-y-0.5 text-slate-900 ${s.className}`}>
+                                      {s.showPrefix && (
+                                        <div className="text-[8.5px] font-extrabold uppercase tracking-wider">RINCIAN DISKON:</div>
+                                      )}
+                                      <div className="flex justify-between text-[8.5px]">
+                                        <span>Diskon Tas 5%:</span>
+                                        <span>-Rp 3.000</span>
+                                      </div>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+
                             case 'total_charge':
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
@@ -7728,14 +8122,18 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                     title="Klik untuk edit total biaya"
                                   >
                                     <div style={s.style} className={`space-y-1 text-slate-950 ${s.className}`}>
+                                      <div className="flex justify-between text-[8.5px] text-slate-700">
+                                        <span>SUBTOTAL:</span>
+                                        <span>Rp 59.000</span>
+                                      </div>
                                       <div className="flex justify-between font-black">
                                         {s.showPrefix ? (
                                           <>
                                             <span>TOTAL BIAYA:</span>
-                                            <span>Rp 59.000</span>
+                                            <span>Rp 56.000</span>
                                           </>
                                         ) : (
-                                          <span className="w-full text-center block">Rp 59.000</span>
+                                          <span className="w-full text-center block">Rp 56.000</span>
                                         )}
                                       </div>
                                       <div className="flex justify-between text-[8px] text-slate-700">
@@ -7817,7 +8215,8 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                       {(templates && templates.length > 0 ? templates[0].body : 'Halo {{customer_name}}, terima kasih telah mempercayakan cucian Anda di LaughDry! Cek status cucian: {{tracking_url}}')
                                         .replace(/\{\{customer_name\}\}/g, 'Budi Hartono')
                                         .replace(/\{\{invoice_number\}\}/g, 'LD-20260604-0012')
-                                        .replace(/\{\{total_amount\}\}/g, 'Rp 59.000')
+                                        .replace(/\{\{discount_info\}\}/g, 'Diskon Tas 5%: -Rp 3.000')
+                                        .replace(/\{\{total_amount\}\}/g, 'Rp 56.000')
                                         .replace(/\{\{tracking_url\}\}/g, 'https://laughdry.web.app/track')}
                                     </div>
                                   </div>
@@ -7957,6 +8356,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                         <option value="{{invoice_number}}">🔢 Nomor Nota (invoice_number)</option>
                         <option value="{{services_list}}">🧺 Daftar Layanan (services_list)</option>
                         <option value="{{total_quantity}}">⚖️ Total Timbangan/Qty (total_quantity)</option>
+                        <option value="{{discount_info}}">🏷️ Informasi Diskon (discount_info)</option>
                         <option value="{{total_amount}}">💰 Total Tagihan (total_amount)</option>
                         <option value="{{payment_method}}">💳 Metode Pembayaran (payment_method)</option>
                         <option value="{{payment_status}}">🏷️ Status Bayar (payment_status)</option>
@@ -7999,6 +8399,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                   '{{invoice_number}}',
                   '{{services_list}}',
                   '{{total_quantity}}',
+                  '{{discount_info}}',
                   '{{total_amount}}',
                   '{{payment_method}}',
                   '{{payment_status}}',
@@ -8069,6 +8470,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                         estimated_time: { fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                         perfume_fragrance: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                         item_list: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
+                        discount_info: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                         total_charge: { fontSize: 12, alignment: 'right', isBold: true, isVisible: true, showPrefix: true, isItalic: false },
                         member_points: { fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false },
                         footer_terms: { fontSize: 9, alignment: 'center', isBold: false, isVisible: true, showPrefix: true, isItalic: false }
@@ -8092,11 +8494,11 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
 
                     return (
                       <div className="space-y-1 science-receipt-text w-full">
-                        {/* Header logo */}
-                        {settings.showHeaderLogoInReceipt && settings.customReceiptHeaderLogoImg && (
+                        {/* Header logo (fallback ke logoUrl utama jika header logo kosong) */}
+                        {settings.showHeaderLogoInReceipt !== false && (settings.customReceiptHeaderLogoImg || settings.logoUrl) && (
                           <div className="flex justify-center mb-2 text-center">
                             <CloudImage 
-                              src={settings.customReceiptHeaderLogoImg} 
+                              src={settings.customReceiptHeaderLogoImg || settings.logoUrl} 
                               alt="Receipt Header Logo" 
                               className="w-14 h-14 object-contain rounded border border-slate-200 p-0.5 bg-white bg-opacity-90"
                             />
@@ -8115,6 +8517,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                           { id: 'estimated_time', label: 'Estimasi Ambil Cucian', fontSize: 9, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
                           { id: 'perfume_fragrance', label: 'Aroma Parfum Terpilih', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
                           { id: 'item_list', label: 'Daftar Cucian & Harga', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
+                          { id: 'discount_info', label: 'Informasi Diskon', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
                           { id: 'total_charge', label: 'Total Tagihan Biaya', fontSize: 12, alignment: 'right', isBold: true, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
                           { id: 'member_points', label: 'Poin Member', fontSize: 10, alignment: 'left', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 },
                           { id: 'footer_terms', label: 'Catatan & Ucapan Terima Kasih', fontSize: 9, alignment: 'center', isBold: false, isVisible: true, showPrefix: true, isItalic: false, spacing: 4 }
@@ -8261,6 +8664,21 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                 </div>
                               );
 
+                            case 'discount_info':
+                              return (
+                                <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
+                                  <div style={s.style} className={`space-y-0.5 text-slate-900 p-0.5 ${s.className}`}>
+                                    {s.showPrefix && (
+                                      <div className="text-[8.5px] font-extrabold uppercase tracking-wider">RINCIAN DISKON:</div>
+                                    )}
+                                    <div className="flex justify-between text-[8.5px]">
+                                      <span>Diskon Tas 5%:</span>
+                                      <span>-Rp 3.000</span>
+                                    </div>
+                                  </div>
+                                </div>
+                              );
+
                             case 'total_charge':
                               return (
                                 <div key={elementConfig.id} style={{ ...spacingStyle }} className="w-full">
@@ -8270,14 +8688,18 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                     className="p-0.5"
                                   >
                                     <div className={`space-y-1 text-slate-950 ${s.className}`}>
+                                      <div className="flex justify-between text-[8.5px] text-slate-700">
+                                        <span>SUBTOTAL:</span>
+                                        <span>Rp 59.000</span>
+                                      </div>
                                       <div className="flex justify-between font-black">
                                         {s.showPrefix ? (
                                           <>
                                             <span>TOTAL BIAYA:</span>
-                                            <span>Rp 59.000</span>
+                                            <span>Rp 56.000</span>
                                           </>
                                         ) : (
-                                          <span className="w-full text-center block">Rp 59.000</span>
+                                          <span className="w-full text-center block">Rp 56.000</span>
                                         )}
                                       </div>
                                       <div className="flex justify-between text-[8px] text-slate-700">
@@ -8508,25 +8930,66 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
 
                     <button
                       type="button"
-                      onClick={() => {
-                        const res = LaughDryDatabase.archiveCompletedOrders(archiveOlderDays);
-                        loadDatabaseState();
-                        setArchivedOrdersList(LaughDryDatabase.getArchivedOrders());
-                        setStorageStats(LaughDryDatabase.getStorageMetrics());
-                        if (res.archivedCount > 0) {
-                          triggerToast(`📦 Berhasil mengarsipkan ${res.archivedCount} pesanan selesai lama!`);
-                        } else {
-                          triggerToast("ℹ️ Tidak ada pesanan selesai yang memenuhi kriteria usia untuk diarsipkan.");
+                      disabled={isArchivingCloud}
+                      onClick={async () => {
+                        setIsArchivingCloud(true);
+                        try {
+                          const res = await LaughDryDatabase.archiveCompletedOrdersToFirestore(
+                            archiveOlderDays,
+                            selectedBranch === 'all' ? undefined : selectedBranch
+                          );
+                          loadDatabaseState();
+                          setArchivedOrdersList(LaughDryDatabase.getArchivedOrders());
+                          setStorageStats(LaughDryDatabase.getStorageMetrics());
+                          if (res.archivedCount > 0) {
+                            triggerToast(`📦 Berhasil memindahkan ${res.archivedCount} pesanan lama ke koleksi Firestore orders_archive!`);
+                          } else {
+                            triggerToast("ℹ️ Tidak ada pesanan selesai/batal yang memenuhi kriteria usia untuk diarsipkan.");
+                          }
+                        } catch (err: any) {
+                          triggerToast(`⚠️ Gagal mengarsipkan ke Cloud: ${err?.message || err}`);
+                        } finally {
+                          setIsArchivingCloud(false);
                         }
                       }}
-                      className="w-full sm:w-auto justify-center text-center px-4 py-2 bg-purple-600 hover:bg-purple-700 text-white font-extrabold rounded-xl text-xs transition shadow-sm cursor-pointer whitespace-nowrap active:scale-95 flex items-center gap-1.5"
+                      className="w-full sm:w-auto justify-center text-center px-4 py-2 bg-purple-600 hover:bg-purple-700 disabled:opacity-60 text-white font-extrabold rounded-xl text-xs transition shadow-sm cursor-pointer whitespace-nowrap active:scale-95 flex items-center gap-1.5"
                     >
-                      <span>📦 Arsipkan Sekarang</span>
+                      <span>{isArchivingCloud ? 'Mengarsipkan...' : '📦 Arsipkan ke Firestore'}</span>
                     </button>
                   </div>
                 </div>
 
                 <div className="flex flex-col sm:flex-row flex-wrap gap-2 pt-1 w-full">
+                  <button
+                    type="button"
+                    disabled={isBackfillingDailyStats}
+                    onClick={async () => {
+                      setIsBackfillingDailyStats(true);
+                      try {
+                        const res = await DailyStatsService.backfillToFirestore({
+                          orders: LaughDryDatabase.getOrders(),
+                          payments: LaughDryDatabase.getPayments(),
+                          expenses: LaughDryDatabase.getExpenses(),
+                          timezone: LaughDryDatabase.getSettings().timezone || 'Asia/Jakarta',
+                        });
+                        const refreshed = await DailyStatsService.getRange(
+                          monthlyReportStartDate,
+                          monthlyReportEndDate,
+                          selectedBranch === 'all' ? undefined : selectedBranch
+                        );
+                        setDailyStatsRows(refreshed);
+                        triggerToast(`📊 Agregat harian dibangun ulang (${res.writtenCount} dokumen daily_stats).`);
+                      } catch (err: any) {
+                        triggerToast(`⚠️ Gagal membangun ulang daily_stats: ${err?.message || err}`);
+                      } finally {
+                        setIsBackfillingDailyStats(false);
+                      }
+                    }}
+                    className="w-full sm:w-auto justify-center text-center px-3.5 py-2 bg-sky-50 hover:bg-sky-100 disabled:opacity-60 text-sky-800 font-bold border border-sky-200 rounded-xl text-xs transition flex items-center gap-1.5 cursor-pointer shadow-3xs"
+                  >
+                    <span>{isBackfillingDailyStats ? 'Menghitung...' : '📊 Bangun Ulang Agregat Harian'}</span>
+                  </button>
+
                   <button
                     type="button"
                     onClick={() => {
@@ -8560,9 +9023,18 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
 
                   <button
                     type="button"
-                    onClick={() => {
-                      setArchivedOrdersList(LaughDryDatabase.getArchivedOrders());
+                    onClick={async () => {
                       setShowArchivedOrdersModal(true);
+                      setIsLoadingArchived(true);
+                      try {
+                        const page = await LaughDryDatabase.loadArchivedOrdersPage(true, 50);
+                        setArchivedHasMore(page.hasMore);
+                        setArchivedOrdersList(LaughDryDatabase.getArchivedOrders());
+                      } catch (err: any) {
+                        triggerToast(`⚠️ Gagal memuat orders_archive: ${err?.message || err}`);
+                      } finally {
+                        setIsLoadingArchived(false);
+                      }
                     }}
                     className="w-full sm:w-auto justify-center text-center px-3.5 py-2 bg-white hover:bg-purple-50 text-purple-700 font-bold border border-purple-200 rounded-xl text-xs transition flex items-center gap-1.5 cursor-pointer shadow-3xs"
                   >
@@ -12062,16 +12534,22 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                       onClick={() => {
                         requestDoubleVerification({
                           title: 'Verifikasi Restore / Pulihkan Pesanan',
-                          description: `Anda akan memulihkan pesanan [${o.invoiceNumber}] milik pelanggan ${o.customerName} dari arsip kembali ke daftar antrean aktif. Masukkan email dan password untuk verifikasi.`,
+                          description: `Anda akan memulihkan pesanan [${o.invoiceNumber}] milik pelanggan ${o.customerName} dari orders_archive kembali ke daftar antrean aktif. Masukkan email dan password untuk verifikasi.`,
                           actionButtonText: 'Verifikasi & Pulihkan',
                           actionButtonVariant: 'primary',
-                          onSuccess: () => {
-                            const success = LaughDryDatabase.restoreArchivedOrder(o.id);
-                            if (success) {
-                              loadDatabaseState();
-                              setArchivedOrdersList(LaughDryDatabase.getArchivedOrders());
-                              setStorageStats(LaughDryDatabase.getStorageMetrics());
-                              triggerToast(`✅ Pesanan [${o.invoiceNumber}] dipulihkan ke daftar aktif!`);
+                          onSuccess: async () => {
+                            try {
+                              const success = await LaughDryDatabase.restoreArchivedOrderFromFirestore(o.id);
+                              if (success) {
+                                loadDatabaseState();
+                                setArchivedOrdersList(LaughDryDatabase.getArchivedOrders());
+                                setStorageStats(LaughDryDatabase.getStorageMetrics());
+                                triggerToast(`✅ Pesanan [${o.invoiceNumber}] dipulihkan ke daftar aktif!`);
+                              } else {
+                                triggerToast(`⚠️ Pesanan [${o.invoiceNumber}] tidak ditemukan di orders_archive.`);
+                              }
+                            } catch (err: any) {
+                              triggerToast(`❌ Gagal memulihkan: ${err?.message || err}`);
                             }
                           }
                         });
@@ -12082,6 +12560,25 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                     </button>
                   </div>
                 ))
+              )}
+              {archivedHasMore && archivedOrdersList.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isLoadingArchived}
+                  onClick={async () => {
+                    setIsLoadingArchived(true);
+                    try {
+                      const page = await LaughDryDatabase.loadArchivedOrdersPage(false, 50);
+                      setArchivedHasMore(page.hasMore);
+                      setArchivedOrdersList(LaughDryDatabase.getArchivedOrders());
+                    } finally {
+                      setIsLoadingArchived(false);
+                    }
+                  }}
+                  className="w-full py-2 mt-2 rounded-xl border border-purple-200 bg-purple-50 hover:bg-purple-100 text-purple-800 text-xs font-bold cursor-pointer disabled:opacity-60"
+                >
+                  {isLoadingArchived ? 'Memuat arsip...' : 'Muat 50 Arsip Berikutnya'}
+                </button>
               )}
             </div>
 

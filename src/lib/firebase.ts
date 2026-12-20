@@ -1,10 +1,14 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
-import { 
-  getFirestore, 
-  doc as rawDoc, 
-  getDocFromServer as rawGetDocFromServer, 
+import {
+  getFirestore,
+  initializeFirestore,
+  persistentLocalCache,
+  persistentMultipleTabManager,
+  doc as rawDoc,
+  getDocFromServer as rawGetDocFromServer,
   disableNetwork as rawDisableNetwork,
+  enableNetwork as rawEnableNetwork,
   collection as rawCollection,
   onSnapshot as rawOnSnapshot,
   setDoc as rawSetDoc,
@@ -15,13 +19,49 @@ import {
   query as rawQuery,
   where as rawWhere,
   orderBy as rawOrderBy,
-  setLogLevel
+  limit as rawLimit,
+  startAfter as rawStartAfter,
+  runTransaction as rawRunTransaction,
+  writeBatch as rawWriteBatch,
+  increment as rawIncrement,
+  serverTimestamp as rawServerTimestamp,
+  deleteField as rawDeleteField,
+  setLogLevel,
+  type DocumentSnapshot,
+  type QueryDocumentSnapshot,
+  type Firestore,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { isQuotaErrorMessage, SyncMonitorService } from '../services/syncMonitorService';
 
 const app = initializeApp(firebaseConfig);
-setLogLevel('silent');
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId); /* CRITICAL: The app will break without this line */
+setLogLevel('error');
+
+function createPersistentFirestore(): Firestore {
+  const canUseIndexedDb =
+    typeof window !== 'undefined' && typeof indexedDB !== 'undefined';
+
+  if (canUseIndexedDb) {
+    try {
+      return initializeFirestore(
+        app,
+        {
+          localCache: persistentLocalCache({
+            tabManager: persistentMultipleTabManager(),
+          }),
+        },
+        firebaseConfig.firestoreDatabaseId
+      );
+    } catch (err) {
+      // Fallback for duplicate init (HMR) or restricted storage modes
+      console.warn('[Firestore] persistentLocalCache fallback to getFirestore:', err);
+      return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+    }
+  }
+  return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+}
+
+export const db: Firestore = createPersistentFirestore(); /* CRITICAL: The app will break without this line */
 export const auth = getAuth();
 
 export const isOfflineSentinelUid = (uid?: string | null): boolean =>
@@ -40,8 +80,15 @@ if (typeof localStorage !== 'undefined') {
   if (quotaTS) {
     const elapsed = Date.now() - parseInt(quotaTS, 10);
     if (elapsed < 10800000) {
-      console.warn("Disabling firestore network on startup due to active quota exceeded flag.");
-      rawDisableNetwork(db).catch(err => console.error("Failed to disable network on startup:", err));
+      SyncMonitorService.markQuotaExceeded(
+        'startup',
+        'Flag kuota harian Firestore masih aktif (< 3 jam). Jaringan sementara dinonaktifkan untuk melindungi kuota.'
+      );
+      rawDisableNetwork(db).catch((err) => {
+        SyncMonitorService.recordError('startup.disableNetwork', err);
+      });
+    } else {
+      localStorage.removeItem('laughdry_firebase_quota_exceeded_timestamp');
     }
   }
 }
@@ -69,19 +116,21 @@ export interface FirestoreErrorInfo {
       providerId?: string | null;
       email?: string | null;
     }[];
-  }
+  };
 }
 
-export function handleFirestoreError(error: unknown, operationType: OperationType, path: string | null) {
+export function handleFirestoreError(
+  error: unknown,
+  operationType: OperationType,
+  path: string | null
+) {
   const errorMessage = error instanceof Error ? error.message : String(error);
-  const lowercaseMsg = errorMessage.toLowerCase();
-  const isQuota = lowercaseMsg.includes('quota') || 
-                  lowercaseMsg.includes('resource-exhausted') || 
-                  lowercaseMsg.includes('exhausted') ||
-                  lowercaseMsg.includes('limit exceeded');
+  const isQuota = isQuotaErrorMessage(error);
 
   if (isQuota) {
-    setFirebaseQuotaExceeded();
+    setFirebaseQuotaExceeded(errorMessage, path);
+  } else {
+    SyncMonitorService.recordError(`firestore.${operationType}`, error, path);
   }
 
   const errInfo: FirestoreErrorInfo = {
@@ -92,22 +141,27 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
       emailVerified: auth.currentUser?.emailVerified,
       isAnonymous: auth.currentUser?.isAnonymous,
       tenantId: auth.currentUser?.tenantId,
-      providerInfo: auth.currentUser?.providerData?.map(provider => ({
-        providerId: provider.providerId,
-        email: provider.email,
-      })) || []
+      providerInfo:
+        auth.currentUser?.providerData?.map((provider) => ({
+          providerId: provider.providerId,
+          email: provider.email,
+        })) || [],
     },
     operationType,
-    path
+    path,
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
-  
+
   if (isQuota) {
-    console.warn("Gracefully suppressing throw for quota exhaustion of type:", operationType, "at path:", path);
     return;
   }
-  
-  throw new Error(JSON.stringify(errInfo));
+
+  const wrappedError = new Error(JSON.stringify(errInfo)) as Error & { code?: string };
+  const rawCode = (error as { code?: unknown } | null)?.code;
+  if (typeof rawCode === 'string') {
+    wrappedError.code = rawCode;
+  }
+  throw wrappedError;
 }
 
 export function sanitizeFirestoreData<T>(data: T): T {
@@ -118,14 +172,13 @@ export function sanitizeFirestoreData<T>(data: T): T {
     return null as unknown as T;
   }
   if (Array.isArray(data)) {
-    return data.map(item => sanitizeFirestoreData(item)) as unknown as T;
+    return data.map((item) => sanitizeFirestoreData(item)) as unknown as T;
   }
   if (typeof data === 'object') {
-    // If it's a Date object, keep it as is or serialize/stringify
     if (data instanceof Date) {
       return data as unknown as T;
     }
-    const copy: any = {};
+    const copy: Record<string, any> = {};
     for (const key of Object.keys(data as any)) {
       const val = (data as any)[key];
       if (val !== undefined) {
@@ -139,27 +192,40 @@ export function sanitizeFirestoreData<T>(data: T): T {
 
 const activeListeners: Set<() => void> = new Set();
 
-export function setFirebaseQuotaExceeded() {
-  if (typeof localStorage !== 'undefined') {
-    localStorage.setItem('laughdry_firebase_quota_exceeded_timestamp', Date.now().toString());
-  }
-  console.warn("Firebase quota exceeded, invoking disableNetwork dynamically.");
-  rawDisableNetwork(db).catch(err => console.error("Failed to disable network:", err));
+export function setFirebaseQuotaExceeded(detailMessage?: string, path?: string | null) {
+  SyncMonitorService.markQuotaExceeded(
+    'firestore',
+    detailMessage || 'Kuota baca/tulis harian Firestore terlampaui (resource-exhausted).',
+    path ?? null
+  );
+  rawDisableNetwork(db).catch((err) => {
+    SyncMonitorService.recordError('disableNetwork', err);
+  });
 
-  // Stop and unsubscribe all active listeners immediately to halt further requests and logs
+  // Stop active listeners immediately to stop further read/retry consumption
   const listenersToStop = Array.from(activeListeners);
   activeListeners.clear();
-  listenersToStop.forEach(unsub => {
+  listenersToStop.forEach((unsub) => {
     try {
       unsub();
-    } catch (e) {
-      console.warn("Failed to stop listener during quota exhaust", e);
+    } catch {
+      // ignore teardown errors
     }
   });
 
-  // Dispatch live data change to fallback to local and notify UI components
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+  }
+}
+
+export async function retryFirebaseConnection(): Promise<void> {
+  SyncMonitorService.clearQuotaFlag();
+  try {
+    await rawEnableNetwork(db);
+    SyncMonitorService.setOnline(typeof navigator !== 'undefined' ? navigator.onLine : true);
+    SyncMonitorService.recordEvent('info', 'network', 'Koneksi jaringan Firestore diaktifkan kembali.');
+  } catch (err) {
+    SyncMonitorService.recordError('enableNetwork', err);
   }
 }
 
@@ -168,7 +234,7 @@ export function isFirebaseQuotaExceeded(): boolean {
   const quotaTS = localStorage.getItem('laughdry_firebase_quota_exceeded_timestamp');
   if (quotaTS) {
     const elapsed = Date.now() - parseInt(quotaTS, 10);
-    if (elapsed < 10800000) { // 3 hours
+    if (elapsed < 10800000) {
       return true;
     } else {
       localStorage.removeItem('laughdry_firebase_quota_exceeded_timestamp');
@@ -182,7 +248,6 @@ export function isOfflineOrQuota(): boolean {
   if (import.meta.env.DEV && localStorage.getItem('laughdry_firebase_disabled') === 'true') return true;
   if (isFirebaseQuotaExceeded()) return true;
 
-  // Izinkan akses publik terbatas untuk portal tracking berbasis token (?t=TOKEN)
   const tokenParam = new URLSearchParams(window.location.search).get('t');
   if (tokenParam && tokenParam.trim() !== '') return false;
 
@@ -213,16 +278,47 @@ export function orderBy(...args: any[]): any {
   return (rawOrderBy as any)(...args);
 }
 
+export function limit(...args: any[]): any {
+  return (rawLimit as any)(...args);
+}
+
+export function startAfter(...args: any[]): any {
+  return (rawStartAfter as any)(...args);
+}
+
+export function increment(n: number): any {
+  return rawIncrement(n);
+}
+
+export function serverTimestamp(): any {
+  return rawServerTimestamp();
+}
+
+export function deleteField(): any {
+  return rawDeleteField();
+}
+
+export function writeBatch(firestoreInstance: Firestore = db): ReturnType<typeof rawWriteBatch> {
+  return rawWriteBatch(firestoreInstance);
+}
+
+export function runTransaction<T>(
+  firestoreInstance: Firestore,
+  updateFunction: Parameters<typeof rawRunTransaction>[1]
+): Promise<T> {
+  return (rawRunTransaction as any)(firestoreInstance, updateFunction);
+}
+
 export async function setDoc(...args: any[]): Promise<any> {
   if (isOfflineOrQuota()) return;
   try {
     return await (rawSetDoc as any)(...args);
   } catch (err: any) {
-    const errMsg = (err?.message || '').toLowerCase();
-    if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
-      setFirebaseQuotaExceeded();
-      return; // Return silently to trigger fallback without throwing uncaught exceptions
+    if (isQuotaErrorMessage(err)) {
+      setFirebaseQuotaExceeded(err?.message, args[0]?.path || null);
+      return;
     }
+    SyncMonitorService.recordError('setDoc', err, args[0]?.path || null);
     throw err;
   }
 }
@@ -232,25 +328,25 @@ export async function getDoc(...args: any[]): Promise<any> {
   try {
     return await (rawGetDoc as any)(...args);
   } catch (err: any) {
-    const errMsg = (err?.message || '').toLowerCase();
-    if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
-      setFirebaseQuotaExceeded();
-      return { exists: () => false, data: () => null }; // Return default representation on quota
+    if (isQuotaErrorMessage(err)) {
+      setFirebaseQuotaExceeded(err?.message, args[0]?.path || null);
+      return { exists: () => false, data: () => null };
     }
+    SyncMonitorService.recordError('getDoc', err, args[0]?.path || null);
     throw err;
   }
 }
 
 export async function getDocs(...args: any[]): Promise<any> {
-  if (isOfflineOrQuota()) return { forEach: () => {} };
+  if (isOfflineOrQuota()) return { docs: [], empty: true, size: 0, forEach: () => {} };
   try {
     return await (rawGetDocs as any)(...args);
   } catch (err: any) {
-    const errMsg = (err?.message || '').toLowerCase();
-    if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
-      setFirebaseQuotaExceeded();
-      return { forEach: () => {} }; // Return empty list representation on quota
+    if (isQuotaErrorMessage(err)) {
+      setFirebaseQuotaExceeded(err?.message, args[0]?.path || null);
+      return { docs: [], empty: true, size: 0, forEach: () => {} };
     }
+    SyncMonitorService.recordError('getDocs', err, args[0]?.path || null);
     throw err;
   }
 }
@@ -260,11 +356,11 @@ export async function updateDoc(...args: any[]): Promise<any> {
   try {
     return await (rawUpdateDoc as any)(...args);
   } catch (err: any) {
-    const errMsg = (err?.message || '').toLowerCase();
-    if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
-      setFirebaseQuotaExceeded();
-      return; // Suppress and return
+    if (isQuotaErrorMessage(err)) {
+      setFirebaseQuotaExceeded(err?.message, args[0]?.path || null);
+      return;
     }
+    SyncMonitorService.recordError('updateDoc', err, args[0]?.path || null);
     throw err;
   }
 }
@@ -274,11 +370,11 @@ export async function deleteDoc(...args: any[]): Promise<any> {
   try {
     return await (rawDeleteDoc as any)(...args);
   } catch (err: any) {
-    const errMsg = (err?.message || '').toLowerCase();
-    if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
-      setFirebaseQuotaExceeded();
-      return; // Suppress and return
+    if (isQuotaErrorMessage(err)) {
+      setFirebaseQuotaExceeded(err?.message, args[0]?.path || null);
+      return;
     }
+    SyncMonitorService.recordError('deleteDoc', err, args[0]?.path || null);
     throw err;
   }
 }
@@ -287,57 +383,65 @@ export function onSnapshot(...args: any[]): any {
   if (isOfflineOrQuota()) {
     return () => {};
   }
+  const updateMetadata = (snapshot: any) => {
+    if (snapshot && snapshot.metadata) {
+      SyncMonitorService.setSnapshotMetadata(
+        Boolean(snapshot.metadata.fromCache),
+        Boolean(snapshot.metadata.hasPendingWrites)
+      );
+    }
+  };
   try {
     const queryRef = args[0];
-    
-    // Check if the second argument is an observer object
+
     if (args[1] && typeof args[1] === 'object' && ('next' in args[1] || 'error' in args[1])) {
       const observer = { ...args[1] };
       const originalNext = observer.next;
       const originalError = observer.error;
-      
+
       observer.next = (snapshot: any) => {
+        updateMetadata(snapshot);
         if (originalNext) {
           try {
             originalNext(snapshot);
           } catch (e) {
-            console.error("Error in onSnapshot next callback:", e);
+            SyncMonitorService.recordError('onSnapshot.next', e);
           }
         }
       };
-      
+
       observer.error = (error: any) => {
-        const errMsg = (error?.message || '').toLowerCase();
-        if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
-          setFirebaseQuotaExceeded();
+        if (isQuotaErrorMessage(error)) {
+          setFirebaseQuotaExceeded(error?.message);
+        } else {
+          SyncMonitorService.recordError('onSnapshot', error);
         }
         if (originalError) {
           try {
             originalError(error);
           } catch (e) {
-            console.error("Error in onSnapshot error callback:", e);
+            console.error('Error in onSnapshot error callback:', e);
           }
-        } else {
-          console.error("Unhandled onSnapshot error (observer pattern):", error);
         }
       };
-      
+
       const rawUnsub = rawOnSnapshot(queryRef, observer);
       const trackedUnsub = () => {
         activeListeners.delete(trackedUnsub);
         try {
           rawUnsub();
-        } catch (e) {}
+        } catch {
+          // ignore
+        }
       };
       activeListeners.add(trackedUnsub);
       return trackedUnsub;
     }
-    
-    // Check for standard callbacks: onSnapshot(query, [options,] onNext, onError?)
+
     let options: any = undefined;
     let onNext: any = undefined;
     let onError: any = undefined;
-    
+
     if (typeof args[1] === 'function') {
       onNext = args[1];
       onError = args[2];
@@ -348,69 +452,69 @@ export function onSnapshot(...args: any[]): any {
     } else {
       return () => {};
     }
-    
+
     const wrappedOnNext = (snapshot: any) => {
+      updateMetadata(snapshot);
       if (onNext) {
         try {
           onNext(snapshot);
         } catch (e) {
-          console.error("Error in onSnapshot next callback:", e);
+          SyncMonitorService.recordError('onSnapshot.next', e);
         }
       }
     };
-    
+
     const wrappedOnError = (error: any) => {
-      const errMsg = (error?.message || '').toLowerCase();
-      if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
-        setFirebaseQuotaExceeded();
+      if (isQuotaErrorMessage(error)) {
+        setFirebaseQuotaExceeded(error?.message);
+      } else {
+        SyncMonitorService.recordError('onSnapshot', error);
       }
       if (onError) {
         try {
           onError(error);
         } catch (e) {
-          console.error("Error in onSnapshot error callback:", e);
+          console.error('Error in onSnapshot error callback:', e);
         }
-      } else {
-        console.error("Unhandled onSnapshot error (callback pattern):", error);
       }
     };
-    
-    let rawUnsub: () => void;
-    if (options !== undefined) {
-      rawUnsub = rawOnSnapshot(queryRef, options, wrappedOnNext, wrappedOnError);
-    } else {
-      rawUnsub = rawOnSnapshot(queryRef, wrappedOnNext, wrappedOnError);
-    }
-    
+
+    const rawUnsub =
+      options !== undefined
+        ? rawOnSnapshot(queryRef, options, wrappedOnNext, wrappedOnError)
+        : rawOnSnapshot(queryRef, wrappedOnNext, wrappedOnError);
+
     const trackedUnsub = () => {
       activeListeners.delete(trackedUnsub);
       try {
         rawUnsub();
-      } catch (e) {}
+      } catch {
+        // ignore
+      }
     };
     activeListeners.add(trackedUnsub);
     return trackedUnsub;
   } catch (err: any) {
-    const errMsg = (err?.message || '').toLowerCase();
-    if (errMsg.includes('quota') || errMsg.includes('resource-exhausted') || errMsg.includes('exhausted') || errMsg.includes('limit exceeded')) {
-      setFirebaseQuotaExceeded();
+    if (isQuotaErrorMessage(err)) {
+      setFirebaseQuotaExceeded(err?.message);
+    } else {
+      SyncMonitorService.recordError('onSnapshot.setup', err);
     }
     return () => {};
   }
 }
 
-export { rawDisableNetwork as disableNetwork };
+export { rawDisableNetwork as disableNetwork, rawEnableNetwork as enableNetwork };
+export { rawGetDocFromServer as getDocFromServer };
+export type { DocumentSnapshot, QueryDocumentSnapshot };
 
-/**
- * [FIX RACE CONDITION] waitForAuthReady:
- * Menunggu Firebase Auth selesai restore session (onAuthStateChanged fired pertama kali).
- * Dipakai sebelum write ke Firestore agar tidak gagal karena auth.currentUser masih null.
- * Timeout 5 detik agar tidak hang selamanya jika offline.
- */
 export function waitForAuthReady(): Promise<void> {
   return new Promise((resolve) => {
     const uid = auth?.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid');
-    if (uid && uid !== 'default') { resolve(); return; }
+    if (uid && uid !== 'default') {
+      resolve();
+      return;
+    }
     const timeout = setTimeout(() => resolve(), 5000);
     const unsubscribe = auth.onAuthStateChanged(() => {
       clearTimeout(timeout);
@@ -420,18 +524,12 @@ export function waitForAuthReady(): Promise<void> {
   });
 }
 
-/**
- * [FIX] persistAuthUid: Simpan UID ke localStorage setelah auth restore.
- * Dipanggil dari App.tsx di onAuthStateChanged callback.
- */
 export function persistAuthUid(uid: string | null): void {
   if (uid) {
     localStorage.setItem('laughdry_firebase_uid', uid);
   }
 }
 
-// [FIX] Export onAuthStateChanged so App.tsx can listen to auth state
-// and save uid to localStorage AFTER login completes (not before)
 export { onAuthStateChanged } from 'firebase/auth';
 
 export {
@@ -445,5 +543,5 @@ export {
   getRedirectResult,
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
-  signOut
+  signOut,
 } from 'firebase/auth';

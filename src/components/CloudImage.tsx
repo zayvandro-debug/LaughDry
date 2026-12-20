@@ -38,19 +38,32 @@ export function CloudImage({
       return;
     }
 
-    resolveMediaSource(src).then((res) => {
-      if (!active) return;
-      if (res) {
-        setResolvedSrc(res);
-      } else if (fallbackSrc) {
-        setResolvedSrc(fallbackSrc);
-      } else {
-        setResolvedSrc('');
+    const load = (force = false) => {
+      resolveMediaSource(src, force).then((res) => {
+        if (!active) return;
+        if (res) {
+          setResolvedSrc(res);
+        } else if (fallbackSrc) {
+          setResolvedSrc(fallbackSrc);
+        } else {
+          setResolvedSrc('');
+        }
+      });
+    };
+
+    load(false);
+
+    const handleMediaUpdated = (e: Event) => {
+      const updatedUri = (e as CustomEvent)?.detail?.mediaUri;
+      if (!updatedUri || updatedUri === src.trim()) {
+        load(false);
       }
-    });
+    };
+    window.addEventListener('laughdry_media_updated', handleMediaUpdated);
 
     return () => {
       active = false;
+      window.removeEventListener('laughdry_media_updated', handleMediaUpdated);
     };
   }, [src, fallbackSrc]);
 

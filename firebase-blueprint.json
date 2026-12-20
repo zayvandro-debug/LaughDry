@@ -95,6 +95,8 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
+        "code": { "type": "string", "maxLength": 16 },
+        "timezone": { "type": "string", "maxLength": 64 },
         "name": { "type": "string", "maxLength": 150 },
         "address": { "type": "string", "maxLength": 500 },
         "phone": { "type": "string", "maxLength": 40 },
@@ -153,7 +155,13 @@
         "qrisType": { "type": "string", "enum": ["none", "static", "dynamic"] },
         "qrisMerchantId": { "type": "string", "maxLength": 120 },
         "vercelTrackingUrl": { "type": "string", "maxLength": 500 },
-        "accentColor": { "type": "string", "maxLength": 30 }
+        "accentColor": { "type": "string", "maxLength": 30 },
+        "schemaVersion": { "type": "integer" },
+        "timezone": { "type": "string", "maxLength": 64 },
+        "loyaltyStampsPerFreeWash": { "type": "integer" },
+        "loyaltyFreeKg": { "type": "number" },
+        "carrierBagDiscountPercent": { "type": "integer" },
+        "minKiloanBillingKg": { "type": "number" }
       },
       "required": ["logoUrl", "pointsMultiplier", "pointsValue", "bluetoothPrinterAddress"]
     },
@@ -221,7 +229,34 @@
         "deletedBy": { "type": "string", "maxLength": 150 },
         "deletedFromStatus": { "type": "string", "maxLength": 60 },
         "restoredAt": { "type": "string", "format": "date-time" },
-        "restoredBy": { "type": "string", "maxLength": 150 }
+        "restoredBy": { "type": "string", "maxLength": 150 },
+        "schemaVersion": { "type": "integer" },
+        "subtotal": { "type": "integer" },
+        "discounts": { "type": "array" },
+        "totalDiscount": { "type": "integer" },
+        "discountNote": { "type": "string", "maxLength": 500 },
+        "total": { "type": "integer" },
+        "paidAmount": { "type": "integer" },
+        "remainingAmount": { "type": "integer" },
+        "provisionalInvoiceNumber": { "type": "string", "maxLength": 80 },
+        "officialInvoiceClaimed": { "type": "boolean" },
+        "qrisReference": { "type": "string", "maxLength": 100 },
+        "needsReconciliation": { "type": "boolean" },
+        "reconciledAt": { "type": "string", "format": "date-time" },
+        "reconciledBy": { "type": "string", "maxLength": 150 },
+        "voidPreviousStatus": { "type": "string", "maxLength": 60 },
+        "voidReason": { "type": "string", "maxLength": 500 },
+        "voidRequestedAt": { "type": "string", "format": "date-time" },
+        "voidRequestedBy": { "type": "string", "maxLength": 128 },
+        "voidRequestedByName": { "type": "string", "maxLength": 150 },
+        "voidApprovedAt": { "type": "string", "format": "date-time" },
+        "voidApprovedBy": { "type": "string", "maxLength": 150 },
+        "voidRejectedAt": { "type": "string", "format": "date-time" },
+        "voidRejectedBy": { "type": "string", "maxLength": 150 },
+        "correctionCount": { "type": "integer" },
+        "lastCorrectionReason": { "type": "string", "maxLength": 500 },
+        "lastCorrectedAt": { "type": "string", "format": "date-time" },
+        "lastCorrectedBy": { "type": "string", "maxLength": 150 }
       },
       "required": [
         "id",
@@ -292,9 +327,95 @@
         "details": { "type": "string", "maxLength": 1000 },
         "timestamp": { "type": "string", "format": "date-time" },
         "branchId": { "type": "string", "maxLength": 128 },
-        "targetId": { "type": "string", "maxLength": 128 }
+        "targetId": { "type": "string", "maxLength": 128 },
+        "reason": { "type": "string", "maxLength": 500 },
+        "before": { "type": "string", "maxLength": 4000 },
+        "after": { "type": "string", "maxLength": 4000 }
       },
       "required": ["id", "userId", "userName", "role", "action", "details", "timestamp"]
+    },
+    "InvoiceCounter": {
+      "title": "InvoiceCounter",
+      "description": "Counter atomik nomor nota per cabang per tanggal (zona waktu outlet)",
+      "type": "object",
+      "properties": {
+        "branchId": { "type": "string", "maxLength": 128 },
+        "dateKey": { "type": "string", "maxLength": 16 },
+        "seq": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["branchId", "dateKey", "seq", "updatedAt"]
+    },
+    "InvoiceIndex": {
+      "title": "InvoiceIndex",
+      "description": "Kunci anti-duplikat nomor nota resmi (create-only dalam transaksi)",
+      "type": "object",
+      "properties": {
+        "invoiceNumber": { "type": "string", "maxLength": 80 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["invoiceNumber", "orderId", "branchId", "createdAt"]
+    },
+    "PaymentRecord": {
+      "title": "PaymentRecord",
+      "description": "Ledger pembayaran append-only (DP, pelunasan, lunas penuh, refund negatif)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "invoiceNumber": { "type": "string", "maxLength": 80 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "amount": { "type": "integer" },
+        "method": { "type": "string", "enum": ["Cash", "QRIS", "Transfer", "Deposit"] },
+        "kind": { "type": "string", "enum": ["dp", "settlement", "full", "refund", "adjustment"] },
+        "paidAt": { "type": "string", "format": "date-time" },
+        "cashierId": { "type": "string", "maxLength": 128 },
+        "cashierName": { "type": "string", "maxLength": 150 },
+        "referenceNumber": { "type": "string", "maxLength": 100 },
+        "needsReconciliation": { "type": "boolean" },
+        "note": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["id", "orderId", "invoiceNumber", "branchId", "amount", "method", "kind", "paidAt", "cashierId", "cashierName"]
+    },
+    "DepositMutation": {
+      "title": "DepositMutation",
+      "description": "Ledger mutasi saldo deposit pelanggan append-only",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 150 },
+        "type": { "type": "string", "enum": ["topup", "use", "refund", "adjustment"] },
+        "amount": { "type": "integer" },
+        "balanceBefore": { "type": "integer" },
+        "balanceAfter": { "type": "integer" },
+        "date": { "type": "string", "format": "date-time" },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "invoiceReference": { "type": "string", "maxLength": 80 },
+        "cashierId": { "type": "string", "maxLength": 128 },
+        "note": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["id", "customerId", "customerName", "type", "amount", "date"]
+    },
+    "LoyaltyMutation": {
+      "title": "LoyaltyMutation",
+      "description": "Ledger mutasi poin/stamp loyalitas pelanggan append-only",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 150 },
+        "type": { "type": "string", "enum": ["earn", "redeem", "restore", "reversal", "adjustment"] },
+        "points": { "type": "integer" },
+        "date": { "type": "string", "format": "date-time" },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "invoiceReference": { "type": "string", "maxLength": 80 },
+        "note": { "type": "string", "maxLength": 500 }
+      },
+      "required": ["id", "customerId", "customerName", "type", "points", "date"]
     },
     "MediaAsset": {
       "title": "MediaAsset",
@@ -371,6 +492,43 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["rating", "feedback", "createdAt"]
+    },
+    "DailyStats": {
+      "title": "DailyStats",
+      "description": "Agregat harian per cabang (omzet per metode pembayaran, jumlah order, void, pengeluaran) yang diperbarui dalam transaksi",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 160 },
+        "branchId": { "type": "string", "maxLength": 128 },
+        "dateKey": { "type": "string", "maxLength": 8 },
+        "dateIso": { "type": "string", "maxLength": 10 },
+        "revenueTotal": { "type": "integer" },
+        "revenueCash": { "type": "integer" },
+        "revenueQris": { "type": "integer" },
+        "revenueTransfer": { "type": "integer" },
+        "revenueDeposit": { "type": "integer" },
+        "refundTotal": { "type": "integer" },
+        "orderCount": { "type": "integer" },
+        "voidCount": { "type": "integer" },
+        "expenseTotal": { "type": "integer" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "id",
+        "branchId",
+        "dateKey",
+        "dateIso",
+        "revenueTotal",
+        "revenueCash",
+        "revenueQris",
+        "revenueTransfer",
+        "revenueDeposit",
+        "refundTotal",
+        "orderCount",
+        "voidCount",
+        "expenseTotal",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -461,6 +619,34 @@
     "/users_db/{ownerUid}/templates/{templateId}": {
       "schema": "WhatsAppTemplate",
       "description": "Template pesan WhatsApp outlet"
+    },
+    "/users_db/{ownerUid}/counters/{counterId}": {
+      "schema": "InvoiceCounter",
+      "description": "Counter atomik nomor nota per cabang per hari"
+    },
+    "/users_db/{ownerUid}/invoice_index/{invoiceDocId}": {
+      "schema": "InvoiceIndex",
+      "description": "Kunci anti-duplikat nomor nota resmi"
+    },
+    "/users_db/{ownerUid}/payments/{paymentId}": {
+      "schema": "PaymentRecord",
+      "description": "Ledger pembayaran append-only"
+    },
+    "/users_db/{ownerUid}/deposit_mutations/{mutationId}": {
+      "schema": "DepositMutation",
+      "description": "Ledger mutasi saldo deposit append-only"
+    },
+    "/users_db/{ownerUid}/loyalty_mutations/{mutationId}": {
+      "schema": "LoyaltyMutation",
+      "description": "Ledger mutasi poin loyalitas append-only"
+    },
+    "/users_db/{ownerUid}/daily_stats/{statId}": {
+      "schema": "DailyStats",
+      "description": "Agregat harian per cabang untuk dasbor Owner tanpa memindai seluruh order"
+    },
+    "/users_db/{ownerUid}/orders_archive/{orderId}": {
+      "schema": "Order",
+      "description": "Arsip pesanan selesai/batal lama yang dipindahkan dari koleksi orders aktif"
     }
   }
 }

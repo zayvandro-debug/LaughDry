@@ -17,13 +17,16 @@ export interface User {
   authEmail?: string;
   migratedToAuth?: boolean;
   needsPasswordActivation?: boolean;
+  allowCrossBranch?: boolean;
 }
 
 export interface Branch {
   id: string;
+  code?: string;
   name: string;
   address: string;
   phone: string;
+  timezone?: string;
   latitude?: number;
   longitude?: number;
 }
@@ -60,8 +63,40 @@ export enum OrderStatus {
   SIAP_DIAMBIL = 'Siap Diambil',
   DISERAHKAN_BELUM_LUNAS = 'Diserahkan (Belum Lunas)',
   SELESAI = 'Selesai',
+  PENDING_VOID = 'pending_void',
   DIBATALKAN = 'Dibatalkan',
   DIHAPUS = 'Dihapus',
+}
+
+export type PaymentMethod = 'Cash' | 'QRIS' | 'Transfer' | 'Deposit';
+export type PaymentKind = 'full' | 'dp' | 'settlement' | 'refund' | 'adjustment';
+export type OrderDiscountType = 'manual' | 'carrier_bag' | 'loyalty' | 'promo';
+
+export interface OrderDiscount {
+  type: OrderDiscountType;
+  label: string;
+  amount: number; // integer IDR >= 0
+  ratePercent?: number;
+  note?: string;
+}
+
+export interface PaymentRecord {
+  id: string;
+  orderId: string;
+  invoiceNumber?: string;
+  branchId: string;
+  amount: number; // integer IDR, negative for refund
+  method: PaymentMethod;
+  kind: PaymentKind;
+  paidAt: string; // ISO string for UI sorting & offline compatibility
+  serverPaidAt?: unknown; // Firestore serverTimestamp() when written online
+  cashierId: string;
+  cashierName?: string;
+  shiftId?: string;
+  reference?: string;
+  proofUrl?: string;
+  needsReconciliation?: boolean;
+  note?: string;
 }
 
 export interface OrderItem {
@@ -69,24 +104,39 @@ export interface OrderItem {
   serviceId: string;
   serviceName: string;
   price: number;
-  quantity: number; // berat (kg) atau jumlah (pcs)
+  quantity: number; // actual weight (kg) or pcs (kept for backward compatibility)
+  actualQty?: number;
+  billedQty?: number;
+  unit?: string;
+  category?: string;
   subtotal: number;
 }
 
 export interface Order {
   id: string;
+  schemaVersion?: number;
   invoiceNumber: string;
+  provisionalInvoiceNumber?: string;
+  officialInvoiceClaimed?: boolean;
   customerId: string;
   customerName: string;
   customerPhone: string;
   branchId: string;
   items: OrderItem[];
+  subtotal?: number;
+  discounts?: OrderDiscount[];
+  totalDiscount?: number;
+  discountNote?: string;
+  total?: number;
   totalAmount: number;
-  paymentMethod: 'Cash' | 'QRIS' | 'Transfer' | 'Deposit';
+  paymentMethod: PaymentMethod;
   paymentStatus: 'Lunas' | 'Belum Lunas' | 'Bayar DP';
   paidAmount?: number;
   remainingAmount?: number;
   downPaymentAmount?: number;
+  qrisReference?: string;
+  qrisProofUrl?: string;
+  needsReconciliation?: boolean;
   status: OrderStatus;
   notes: string;
   clothesCount?: number;
@@ -117,6 +167,18 @@ export interface Order {
   deletedFromStatus?: string;
   restoredAt?: string;
   restoredBy?: string;
+  voidRequestedAt?: string;
+  voidRequestedBy?: string;
+  voidRequestedByName?: string;
+  voidReason?: string;
+  voidPreviousStatus?: string;
+  voidApprovedAt?: string;
+  voidApprovedBy?: string;
+  voidRejectedReason?: string;
+  voidRejectedAt?: string;
+  lastCorrectedAt?: string;
+  lastCorrectedBy?: string;
+  lastCorrectionReason?: string;
   trackingToken?: string;
 }
 
@@ -147,22 +209,30 @@ export interface DepositMutation {
   id: string;
   customerId: string;
   customerName: string;
-  type: 'top_up' | 'use';
+  type: 'top_up' | 'use' | 'refund' | 'adjustment';
   amount: number;
   balanceAfter: number;
   date: string;
   invoiceReference?: string; // If used for paying an invoice
+  orderId?: string;
+  branchId?: string;
+  cashierId?: string;
+  note?: string;
 }
 
 export interface LoyaltyPointMutation {
   id: string;
   customerId: string;
   customerName: string;
-  type: 'add' | 'redeem';
+  type: 'add' | 'redeem' | 'restore' | 'reversal' | 'adjustment';
   points: number;
   pointsAfter: number;
   date: string;
   invoiceReference?: string;
+  orderId?: string;
+  branchId?: string;
+  cashierId?: string;
+  note?: string;
 }
 
 export interface AuditLog {
@@ -175,6 +245,9 @@ export interface AuditLog {
   timestamp: string;
   branchId?: string;
   targetId?: string;
+  reason?: string;
+  before?: string;
+  after?: string;
 }
 
 export interface WhatsAppTemplate {
@@ -185,9 +258,15 @@ export interface WhatsAppTemplate {
 }
 
 export interface SystemSettings {
+  schemaVersion?: number;
+  timezone?: string; // Default: Asia/Jakarta
   logoUrl: string;
-  pointsMultiplier: number; // e.g., 1 point per 10,005 IDR spent
+  pointsMultiplier: number; // e.g., 1 point per 10,000 IDR spent
   pointsValue: number; // e.g., 1 point = 100 IDR discount contribution
+  loyaltyStampsPerFreeWash?: number; // Default: 10
+  loyaltyFreeKg?: number; // Default: 3
+  carrierBagDiscountPercent?: number; // Default: 5
+  minKiloanBillingKg?: number; // Default: 3
   bluetoothPrinterAddress: string;
   branchPhone?: string;
   showNotesInReceipt?: boolean;

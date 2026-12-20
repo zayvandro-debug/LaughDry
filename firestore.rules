@@ -40,16 +40,26 @@ service cloud.firestore {
       );
     }
 
+    function memberPath(ownerUid) {
+      return /databases/$(database)/documents/users_db/$(ownerUid)/members/$(request.auth.uid);
+    }
+
+    function hasMemberDoc(ownerUid) {
+      return isSignedIn() && exists(memberPath(ownerUid));
+    }
+
+    function memberData(ownerUid) {
+      return get(memberPath(ownerUid)).data;
+    }
+
     function isActiveMember(ownerUid) {
-      return isSignedIn()
-        && exists(/databases/$(database)/documents/users_db/$(ownerUid)/members/$(request.auth.uid))
-        && get(/databases/$(database)/documents/users_db/$(ownerUid)/members/$(request.auth.uid)).data.active == true;
+      return hasMemberDoc(ownerUid) && memberData(ownerUid).active == true;
     }
 
     function hasMemberPermission(ownerUid, perm) {
       return isActiveMember(ownerUid) && (
-        'all' in get(/databases/$(database)/documents/users_db/$(ownerUid)/members/$(request.auth.uid)).data.permissions ||
-        perm in get(/databases/$(database)/documents/users_db/$(ownerUid)/members/$(request.auth.uid)).data.permissions
+        'all' in memberData(ownerUid).permissions ||
+        perm in memberData(ownerUid).permissions
       );
     }
 
@@ -59,10 +69,14 @@ service cloud.firestore {
 
     function hasOperationalPermission(ownerUid, perm) {
       return isAuthorizedDeviceOwner(ownerUid) || (
-        exists(/databases/$(database)/documents/users_db/$(ownerUid)/members/$(request.auth.uid))
-          ? hasMemberPermission(ownerUid, perm)
-          : false
+        hasMemberDoc(ownerUid) ? hasMemberPermission(ownerUid, perm) : false
       );
+    }
+
+    function canAccessBranch(ownerUid, branchId) {
+      return isAuthorizedDeviceOwner(ownerUid)
+        || hasMemberPermission(ownerUid, 'cross_branch')
+        || (isActiveMember(ownerUid) && branchId is string && memberData(ownerUid).branchId == branchId);
     }
 
     function isValidId(id) {
@@ -79,6 +93,13 @@ service cloud.firestore {
 
     function isNoDataUri(val, maxLen) {
       return val is string && val.size() <= maxLen && !val.matches('^data:.*');
+    }
+
+    function isAuditActorSelf(ownerUid, actorId) {
+      return isSignedIn() && (
+        actorId == request.auth.uid ||
+        (isActiveMember(ownerUid) && actorId == memberData(ownerUid).userId)
+      );
     }
 
     function incoming() {
@@ -159,7 +180,9 @@ service cloud.firestore {
         && data.id is string && data.id.size() > 0 && data.id.size() <= 128
         && data.name is string && data.name.size() <= 150
         && data.address is string && data.address.size() <= 500
-        && data.phone is string && data.phone.size() <= 40;
+        && data.phone is string && data.phone.size() <= 40
+        && (!('code' in data) || data.code == null || (data.code is string && data.code.size() <= 16))
+        && (!('timezone' in data) || data.timezone == null || (data.timezone is string && data.timezone.size() <= 64));
     }
 
     function isValidServiceDoc(data) {
@@ -197,7 +220,12 @@ service cloud.firestore {
         && (!('qrisType' in data) || data.qrisType == null || (data.qrisType is string && data.qrisType.size() <= 20 && (data.qrisType == 'none' || data.qrisType == 'static' || data.qrisType == 'dynamic')))
         && (!('qrisMerchantId' in data) || data.qrisMerchantId == null || (data.qrisMerchantId is string && data.qrisMerchantId.size() <= 120))
         && (!('vercelTrackingUrl' in data) || data.vercelTrackingUrl == null || (data.vercelTrackingUrl is string && data.vercelTrackingUrl.size() <= 500))
-        && (!('accentColor' in data) || data.accentColor == null || (data.accentColor is string && data.accentColor.size() <= 30));
+        && (!('accentColor' in data) || data.accentColor == null || (data.accentColor is string && data.accentColor.size() <= 30))
+        && (!('timezone' in data) || data.timezone == null || (data.timezone is string && data.timezone.size() <= 64))
+        && (!('loyaltyStampsPerFreeWash' in data) || data.loyaltyStampsPerFreeWash == null || (data.loyaltyStampsPerFreeWash is int && data.loyaltyStampsPerFreeWash >= 1 && data.loyaltyStampsPerFreeWash <= 100))
+        && (!('loyaltyFreeKg' in data) || data.loyaltyFreeKg == null || (data.loyaltyFreeKg is number && data.loyaltyFreeKg >= 1 && data.loyaltyFreeKg <= 20))
+        && (!('carrierBagDiscountPercent' in data) || data.carrierBagDiscountPercent == null || (data.carrierBagDiscountPercent is int && data.carrierBagDiscountPercent >= 0 && data.carrierBagDiscountPercent <= 50))
+        && (!('minKiloanBillingKg' in data) || data.minKiloanBillingKg == null || (data.minKiloanBillingKg is number && data.minKiloanBillingKg >= 1 && data.minKiloanBillingKg <= 20));
     }
 
     function isValidCustomerDoc(data) {
@@ -217,9 +245,23 @@ service cloud.firestore {
         && data.description is string && data.description.size() <= 500
         && data.category is string && data.category.size() <= 100
         && data.amount is number && data.amount >= 0
-        && data.branchId is string && data.branchId.size() <= 128
+        && data.branchId is string && data.branchId.size() > 0 && data.branchId.size() <= 128
         && data.date is string && data.date.size() <= 64
         && data.recordedBy is string && data.recordedBy.size() <= 150;
+    }
+
+    function hasValidOrderMoneyInvariants(data) {
+      let totalVal = ('total' in data && data.total is number) ? data.total : data.totalAmount;
+      let hasPaid = ('paidAmount' in data && data.paidAmount != null);
+      let hasRem = ('remainingAmount' in data && data.remainingAmount != null);
+      return totalVal is number && totalVal >= 0
+        && (!('subtotal' in data) || data.subtotal == null || (data.subtotal is number && data.subtotal >= 0))
+        && (!('totalDiscount' in data) || data.totalDiscount == null || (data.totalDiscount is number && data.totalDiscount >= 0))
+        && (!hasPaid || (data.paidAmount is number && data.paidAmount >= 0 && data.paidAmount <= totalVal))
+        && (!hasRem || (data.remainingAmount is number && data.remainingAmount >= 0 && data.remainingAmount <= totalVal))
+        && (!(hasPaid && hasRem) || data.remainingAmount == totalVal - data.paidAmount)
+        && (data.paymentStatus != 'Lunas' || !hasRem || data.remainingAmount == 0)
+        && (data.paymentStatus != 'Belum Lunas' || !hasPaid || data.paidAmount == 0);
     }
 
     function isValidOrderDoc(data) {
@@ -233,6 +275,7 @@ service cloud.firestore {
         && data.customerId is string && data.customerId.size() <= 128
         && data.customerName is string && data.customerName.size() <= 150
         && data.customerPhone is string && data.customerPhone.size() <= 40
+        && (!('branchId' in data) || data.branchId == null || (data.branchId is string && data.branchId.size() <= 128))
         && data.items is list && data.items.size() > 0 && data.items.size() <= 100
         && data.totalAmount is number && data.totalAmount >= 0
         && data.paymentMethod is string && data.paymentMethod.size() <= 40
@@ -240,6 +283,7 @@ service cloud.firestore {
         && data.status is string && data.status.size() <= 60
         && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64
         && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64
+        && hasValidOrderMoneyInvariants(data)
         && (!('trackingToken' in data) || data.trackingToken == null || isValidTrackingToken(data.trackingToken))
         && (!('rating' in data) || data.rating == null || (data.rating is number && data.rating >= 1 && data.rating <= 5))
         && (!('feedback' in data) || data.feedback == null || (data.feedback is string && data.feedback.size() <= 300))
@@ -253,7 +297,68 @@ service cloud.firestore {
         && (!('deletedBy' in data) || data.deletedBy == null || (data.deletedBy is string && data.deletedBy.size() <= 150))
         && (!('deletedFromStatus' in data) || data.deletedFromStatus == null || (data.deletedFromStatus is string && data.deletedFromStatus.size() <= 60))
         && (!('restoredAt' in data) || data.restoredAt == null || (data.restoredAt is string && data.restoredAt.size() <= 64))
-        && (!('restoredBy' in data) || data.restoredBy == null || (data.restoredBy is string && data.restoredBy.size() <= 150));
+        && (!('restoredBy' in data) || data.restoredBy == null || (data.restoredBy is string && data.restoredBy.size() <= 150))
+        && (!('voidReason' in data) || data.voidReason == null || (data.voidReason is string && data.voidReason.size() <= 500))
+        && (!('voidPreviousStatus' in data) || data.voidPreviousStatus == null || (data.voidPreviousStatus is string && data.voidPreviousStatus.size() <= 60))
+        && (!('qrisReference' in data) || data.qrisReference == null || (data.qrisReference is string && data.qrisReference.size() <= 100))
+        && (!('needsReconciliation' in data) || data.needsReconciliation == null || data.needsReconciliation is bool);
+    }
+
+    function isValidInvoiceCounterDoc(data) {
+      return data.keys().hasAll(['branchId', 'dateKey', 'seq', 'updatedAt'])
+        && data.branchId is string && data.branchId.size() > 0 && data.branchId.size() <= 128
+        && data.dateKey is string && data.dateKey.size() == 8 && data.dateKey.matches('^[0-9]{8}$')
+        && data.seq is int && data.seq >= 1 && data.seq <= 999999
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
+    }
+
+    function isValidInvoiceIndexDoc(data) {
+      return data.keys().hasAll(['invoiceNumber', 'orderId', 'branchId', 'createdAt'])
+        && data.invoiceNumber is string && data.invoiceNumber.size() > 0 && data.invoiceNumber.size() <= 80
+        && data.orderId is string && data.orderId.size() > 0 && data.orderId.size() <= 128
+        && data.branchId is string && data.branchId.size() > 0 && data.branchId.size() <= 128
+        && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64;
+    }
+
+    function isValidPaymentDoc(data) {
+      return data.keys().hasAll(['id', 'orderId', 'invoiceNumber', 'branchId', 'amount', 'method', 'kind', 'paidAt', 'cashierId', 'cashierName'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.orderId is string && data.orderId.size() > 0 && data.orderId.size() <= 128
+        && data.invoiceNumber is string && data.invoiceNumber.size() > 0 && data.invoiceNumber.size() <= 80
+        && data.branchId is string && data.branchId.size() > 0 && data.branchId.size() <= 128
+        && data.amount is int && data.amount != 0
+        && data.method is string && data.method in ['Cash', 'QRIS', 'Transfer', 'Deposit']
+        && data.kind is string && data.kind in ['dp', 'settlement', 'full', 'refund', 'adjustment']
+        && data.paidAt is string && data.paidAt.size() > 0 && data.paidAt.size() <= 64
+        && data.cashierId is string && data.cashierId.size() > 0 && data.cashierId.size() <= 128
+        && data.cashierName is string && data.cashierName.size() <= 150
+        && (!('referenceNumber' in data) || data.referenceNumber == null || (data.referenceNumber is string && data.referenceNumber.size() <= 100))
+        && (!('needsReconciliation' in data) || data.needsReconciliation == null || data.needsReconciliation is bool)
+        && (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 500));
+    }
+
+    function isValidDepositMutationDoc(data) {
+      return data.keys().hasAll(['id', 'customerId', 'customerName', 'type', 'amount', 'date'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.customerId is string && data.customerId.size() > 0 && data.customerId.size() <= 128
+        && data.customerName is string && data.customerName.size() <= 150
+        && data.type is string && data.type in ['topup', 'use', 'refund', 'adjustment']
+        && data.amount is int && data.amount > 0
+        && data.date is string && data.date.size() > 0 && data.date.size() <= 64
+        && (!('balanceBefore' in data) || data.balanceBefore == null || (data.balanceBefore is int && data.balanceBefore >= 0))
+        && (!('balanceAfter' in data) || data.balanceAfter == null || (data.balanceAfter is int && data.balanceAfter >= 0))
+        && (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 500));
+    }
+
+    function isValidLoyaltyMutationDoc(data) {
+      return data.keys().hasAll(['id', 'customerId', 'customerName', 'type', 'points', 'date'])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 128
+        && data.customerId is string && data.customerId.size() > 0 && data.customerId.size() <= 128
+        && data.customerName is string && data.customerName.size() <= 150
+        && data.type is string && data.type in ['earn', 'redeem', 'restore', 'reversal', 'adjustment']
+        && data.points is int && data.points >= 0
+        && data.date is string && data.date.size() > 0 && data.date.size() <= 64
+        && (!('note' in data) || data.note == null || (data.note is string && data.note.size() <= 500));
     }
 
     function isValidAttendanceDoc(data) {
@@ -261,7 +366,7 @@ service cloud.firestore {
         && data.id is string && data.id.size() > 0 && data.id.size() <= 128
         && data.userId is string && data.userId.size() <= 128
         && data.userName is string && data.userName.size() <= 150
-        && data.branchId is string && data.branchId.size() <= 128
+        && data.branchId is string && data.branchId.size() > 0 && data.branchId.size() <= 128
         && data.checkIn is string && data.checkIn.size() <= 64
         && data.status is string && data.status.size() <= 20 && (data.status == 'Hadir' || data.status == 'Selesai' || data.status == 'Ditolak')
         && (!('photoUrl' in data) || data.photoUrl == null || isNoDataUri(data.photoUrl, 1000))
@@ -288,16 +393,19 @@ service cloud.firestore {
 
     function isValidAuditLogDoc(data) {
       return data.keys().hasAll(['id', 'userId', 'userName', 'role', 'action', 'details', 'timestamp'])
-        && data.keys().hasOnly(['id', 'userId', 'userName', 'role', 'action', 'details', 'timestamp', 'branchId', 'targetId'])
+        && data.keys().hasOnly(['id', 'userId', 'userName', 'role', 'action', 'details', 'timestamp', 'branchId', 'targetId', 'reason', 'before', 'after'])
         && data.id is string && data.id.size() > 0 && data.id.size() <= 128
-        && data.userId is string && data.userId.size() <= 128
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128
         && data.userName is string && data.userName.size() <= 150
         && data.role is string && data.role.size() <= 40
         && data.action is string && data.action.size() <= 100
         && data.details is string && data.details.size() <= 1000
         && data.timestamp is string && data.timestamp.size() <= 64
         && (!('branchId' in data) || (data.branchId is string && data.branchId.size() <= 128))
-        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128));
+        && (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128))
+        && (!('reason' in data) || (data.reason is string && data.reason.size() <= 500))
+        && (!('before' in data) || (data.before is string && data.before.size() <= 4000))
+        && (!('after' in data) || (data.after is string && data.after.size() <= 4000));
     }
 
     function isValidMediaAssetDoc(data) {
@@ -359,6 +467,28 @@ service cloud.firestore {
         && data.rating is int && data.rating >= 1 && data.rating <= 5
         && data.feedback is string && data.feedback.size() <= 300
         && data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64;
+    }
+
+    function isValidDailyStatsDoc(data) {
+      return data.keys().hasAll([
+          'id', 'branchId', 'dateKey', 'dateIso',
+          'revenueTotal', 'revenueCash', 'revenueQris', 'revenueTransfer', 'revenueDeposit',
+          'refundTotal', 'orderCount', 'voidCount', 'expenseTotal', 'updatedAt'
+        ])
+        && data.id is string && data.id.size() > 0 && data.id.size() <= 160
+        && data.branchId is string && data.branchId.size() > 0 && data.branchId.size() <= 128
+        && data.dateKey is string && data.dateKey.size() == 8 && data.dateKey.matches('^[0-9]{8}$')
+        && data.dateIso is string && data.dateIso.size() == 10 && data.dateIso.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.revenueTotal is int
+        && data.revenueCash is int
+        && data.revenueQris is int
+        && data.revenueTransfer is int
+        && data.revenueDeposit is int
+        && data.refundTotal is int && data.refundTotal >= 0
+        && data.orderCount is int && data.orderCount >= 0
+        && data.voidCount is int && data.voidCount >= 0
+        && data.expenseTotal is int && data.expenseTotal >= 0
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
     }
 
     // =========================================================================
@@ -536,54 +666,202 @@ service cloud.firestore {
         allow delete: if isValidId(settingId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Orders (strictly private to authorized tenant members; immutable id/invoiceNumber/createdAt; owner-only delete)
+      // Invoice counters per branch per day (monotonic sequence increment only)
+      match /counters/{counterId} {
+        allow get: if isValidId(counterId) && isAuthorizedUsersDbMember(ownerUid) && hasOperationalPermission(ownerUid, 'create_order');
+        allow list: if isAuthorizedDeviceOwner(ownerUid);
+        allow create: if isValidId(counterId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && hasOperationalPermission(ownerUid, 'create_order')
+          && isValidInvoiceCounterDoc(incoming())
+          && canAccessBranch(ownerUid, incoming().branchId)
+          && incoming().seq == 1;
+        allow update: if isValidId(counterId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && hasOperationalPermission(ownerUid, 'create_order')
+          && isValidInvoiceCounterDoc(incoming())
+          && incoming().branchId == existing().branchId
+          && incoming().dateKey == existing().dateKey
+          && canAccessBranch(ownerUid, existing().branchId)
+          && incoming().seq == existing().seq + 1;
+        allow delete: if false;
+      }
+
+      // Invoice number uniqueness index (create-only anti-duplicate lock)
+      match /invoice_index/{invoiceDocId} {
+        allow get: if isValidId(invoiceDocId) && isAuthorizedUsersDbMember(ownerUid);
+        allow list: if isAuthorizedDeviceOwner(ownerUid);
+        allow create: if isValidId(invoiceDocId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && hasOperationalPermission(ownerUid, 'create_order')
+          && isValidInvoiceIndexDoc(incoming())
+          && canAccessBranch(ownerUid, incoming().branchId);
+        allow update, delete: if false;
+      }
+
+      function isValidOrderInvoiceTransition(oldData, newData) {
+        return newData.invoiceNumber == oldData.invoiceNumber || (
+          'provisionalInvoiceNumber' in oldData
+          && (!('officialInvoiceClaimed' in oldData) || oldData.officialInvoiceClaimed != true)
+          && 'officialInvoiceClaimed' in newData
+          && newData.officialInvoiceClaimed == true
+          && 'provisionalInvoiceNumber' in newData
+          && newData.provisionalInvoiceNumber == oldData.provisionalInvoiceNumber
+        );
+      }
+
+      function isValidCashierOrderStatusTransition(oldData, newData) {
+        let isPaid = ('paidAmount' in oldData && oldData.paidAmount is number && oldData.paidAmount > 0);
+        let toRemoved = (newData.status == 'Dihapus' || newData.status == 'Dibatalkan');
+        return !(isPaid && toRemoved && oldData.status != newData.status)
+          && !(oldData.status == 'pending_void' && toRemoved);
+      }
+
+      // Orders (branch-isolated, money invariants enforced, paid orders cannot be deleted/voided directly by cashier)
       match /orders/{orderId} {
-        allow get: if isValidId(orderId) && isAuthorizedUsersDbMember(ownerUid);
-        allow list: if isAuthorizedUsersDbMember(ownerUid);
+        allow get: if isValidId(orderId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && canAccessBranch(ownerUid, existing().branchId);
+        allow list: if isAuthorizedUsersDbMember(ownerUid)
+          && canAccessBranch(ownerUid, resource.data.branchId);
         allow create: if isValidId(orderId)
           && isAuthorizedUsersDbMember(ownerUid)
           && hasOperationalPermission(ownerUid, 'create_order')
           && isValidOrderDoc(incoming())
-          && incoming().id == orderId;
+          && incoming().id == orderId
+          && canAccessBranch(ownerUid, incoming().branchId);
         allow update: if isValidId(orderId)
-          && isAuthorizedUsersDbMember(ownerUid)
-          && hasOperationalPermission(ownerUid, 'create_order')
-          && isValidOrderDoc(incoming())
           && incoming().id == existing().id
-          && incoming().invoiceNumber == existing().invoiceNumber
-          && incoming().createdAt == existing().createdAt;
+          && incoming().createdAt == existing().createdAt
+          && incoming().branchId == existing().branchId
+          && isValidOrderInvoiceTransition(existing(), incoming())
+          && isValidOrderDoc(incoming())
+          && (
+            isAuthorizedDeviceOwner(ownerUid) || (
+              isActiveMember(ownerUid)
+              && ('all' in memberData(ownerUid).permissions || 'create_order' in memberData(ownerUid).permissions)
+              && ('all' in memberData(ownerUid).permissions || 'cross_branch' in memberData(ownerUid).permissions || memberData(ownerUid).branchId == existing().branchId)
+              && isValidCashierOrderStatusTransition(existing(), incoming())
+            )
+          );
         allow delete: if isValidId(orderId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Customers (strictly private to authorized tenant members; owner-only delete)
+      // Append-only payments ledger (DP, pelunasan, lunas penuh; negative/refund only by Owner)
+      match /payments/{paymentId} {
+        allow get: if isValidId(paymentId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && canAccessBranch(ownerUid, existing().branchId);
+        allow list: if isAuthorizedUsersDbMember(ownerUid)
+          && canAccessBranch(ownerUid, resource.data.branchId);
+        allow create: if isValidId(paymentId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && hasOperationalPermission(ownerUid, 'create_order')
+          && isValidPaymentDoc(incoming())
+          && incoming().id == paymentId
+          && canAccessBranch(ownerUid, incoming().branchId)
+          && isAuditActorSelf(ownerUid, incoming().cashierId)
+          && (
+            incoming().amount > 0 ||
+            (isAuthorizedDeviceOwner(ownerUid) && (incoming().kind == 'refund' || incoming().kind == 'adjustment'))
+          );
+        allow update, delete: if false;
+      }
+
+      // Customers (cashier updates strictly restricted to affectedKeys and deposit top-up requires manage_deposit)
       match /customers/{customerId} {
         allow get: if isValidId(customerId) && isAuthorizedUsersDbMember(ownerUid);
         allow list: if isAuthorizedUsersDbMember(ownerUid);
         allow create: if isValidId(customerId)
           && isAuthorizedUsersDbMember(ownerUid)
           && isValidCustomerDoc(incoming())
-          && incoming().id == customerId;
+          && incoming().id == customerId
+          && (isAuthorizedDeviceOwner(ownerUid) || hasOperationalPermission(ownerUid, 'manage_deposit') || incoming().depositBalance == 0);
         allow update: if isValidId(customerId)
           && isAuthorizedUsersDbMember(ownerUid)
           && isValidCustomerDoc(incoming())
           && incoming().id == existing().id
-          && incoming().createdAt == existing().createdAt;
+          && incoming().createdAt == existing().createdAt
+          && (
+            isAuthorizedDeviceOwner(ownerUid) || (
+              incoming().diff(existing()).affectedKeys().hasOnly(['loyaltyPoints', 'depositBalance', 'lastActive'])
+              && (
+                incoming().depositBalance <= existing().depositBalance ||
+                hasOperationalPermission(ownerUid, 'manage_deposit')
+              )
+            )
+          );
         allow delete: if isValidId(customerId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Expenses (restricted by manage_expenses / view_reports permission)
-      match /expenses/{expenseId} {
-        allow get: if isValidId(expenseId) && (hasOperationalPermission(ownerUid, 'manage_expenses') || hasOperationalPermission(ownerUid, 'view_reports'));
-        allow list: if hasOperationalPermission(ownerUid, 'manage_expenses') || hasOperationalPermission(ownerUid, 'view_reports');
-        allow create, update: if isValidId(expenseId) && hasOperationalPermission(ownerUid, 'manage_expenses') && isValidExpenseDoc(incoming());
-        allow delete: if isValidId(expenseId) && hasOperationalPermission(ownerUid, 'manage_expenses');
+      // Append-only deposit mutations ledger
+      match /deposit_mutations/{mutationId} {
+        allow get: if isValidId(mutationId) && isAuthorizedUsersDbMember(ownerUid);
+        allow list: if isAuthorizedUsersDbMember(ownerUid);
+        allow create: if isValidId(mutationId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && isValidDepositMutationDoc(incoming())
+          && incoming().id == mutationId
+          && (
+            (incoming().type == 'use' && hasOperationalPermission(ownerUid, 'create_order')) ||
+            ((incoming().type == 'topup' || incoming().type == 'adjustment') && hasOperationalPermission(ownerUid, 'manage_deposit')) ||
+            (incoming().type == 'refund' && isAuthorizedDeviceOwner(ownerUid))
+          );
+        allow update, delete: if false;
       }
 
-      // Attendance records (restricted by manage_attendance permission, zero base64 data URIs)
-      match /attendance/{attendanceId} {
-        allow get: if isValidId(attendanceId) && isAuthorizedUsersDbMember(ownerUid);
+      // Append-only loyalty mutations ledger
+      match /loyalty_mutations/{mutationId} {
+        allow get: if isValidId(mutationId) && isAuthorizedUsersDbMember(ownerUid);
         allow list: if isAuthorizedUsersDbMember(ownerUid);
-        allow create, update: if isValidId(attendanceId) && hasOperationalPermission(ownerUid, 'manage_attendance') && isValidAttendanceDoc(incoming());
+        allow create: if isValidId(mutationId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && isValidLoyaltyMutationDoc(incoming())
+          && incoming().id == mutationId
+          && (
+            ((incoming().type == 'earn' || incoming().type == 'redeem') && hasOperationalPermission(ownerUid, 'create_order')) ||
+            ((incoming().type == 'restore' || incoming().type == 'reversal' || incoming().type == 'adjustment') && isAuthorizedDeviceOwner(ownerUid))
+          );
+        allow update, delete: if false;
+      }
+
+      // Expenses (branch-isolated & restricted by manage_expenses / view_reports permission)
+      match /expenses/{expenseId} {
+        allow get: if isValidId(expenseId)
+          && (hasOperationalPermission(ownerUid, 'manage_expenses') || hasOperationalPermission(ownerUid, 'view_reports'))
+          && canAccessBranch(ownerUid, existing().branchId);
+        allow list: if (hasOperationalPermission(ownerUid, 'manage_expenses') || hasOperationalPermission(ownerUid, 'view_reports'))
+          && canAccessBranch(ownerUid, resource.data.branchId);
+        allow create: if isValidId(expenseId)
+          && hasOperationalPermission(ownerUid, 'manage_expenses')
+          && isValidExpenseDoc(incoming())
+          && canAccessBranch(ownerUid, incoming().branchId);
+        allow update: if isValidId(expenseId)
+          && hasOperationalPermission(ownerUid, 'manage_expenses')
+          && isValidExpenseDoc(incoming())
+          && canAccessBranch(ownerUid, existing().branchId)
+          && canAccessBranch(ownerUid, incoming().branchId);
+        allow delete: if isValidId(expenseId)
+          && hasOperationalPermission(ownerUid, 'manage_expenses')
+          && canAccessBranch(ownerUid, existing().branchId);
+      }
+
+      // Attendance records (branch-isolated & restricted by manage_attendance permission, zero base64 data URIs)
+      match /attendance/{attendanceId} {
+        allow get: if isValidId(attendanceId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && canAccessBranch(ownerUid, existing().branchId);
+        allow list: if isAuthorizedUsersDbMember(ownerUid)
+          && canAccessBranch(ownerUid, resource.data.branchId);
+        allow create: if isValidId(attendanceId)
+          && hasOperationalPermission(ownerUid, 'manage_attendance')
+          && isValidAttendanceDoc(incoming())
+          && canAccessBranch(ownerUid, incoming().branchId);
+        allow update: if isValidId(attendanceId)
+          && hasOperationalPermission(ownerUid, 'manage_attendance')
+          && isValidAttendanceDoc(incoming())
+          && canAccessBranch(ownerUid, existing().branchId)
+          && canAccessBranch(ownerUid, incoming().branchId);
         allow delete: if isValidId(attendanceId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
@@ -605,11 +883,14 @@ service cloud.firestore {
         allow delete: if isValidId(assetId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Audit logs (create-only by authorized tenant members, readable by owner, never updated/deleted)
+      // Audit logs (create-only by authorized tenant members, actor identity locked, readable by owner, never updated/deleted)
       match /audit_logs/{logId} {
         allow get: if isValidId(logId) && isAuthorizedDeviceOwner(ownerUid);
         allow list: if isAuthorizedDeviceOwner(ownerUid);
-        allow create: if isValidId(logId) && isAuthorizedUsersDbMember(ownerUid) && isValidAuditLogDoc(incoming());
+        allow create: if isValidId(logId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && isValidAuditLogDoc(incoming())
+          && isAuditActorSelf(ownerUid, incoming().userId);
         allow update, delete: if false;
       }
 
@@ -627,6 +908,53 @@ service cloud.firestore {
         allow list: if isAuthorizedUsersDbMember(ownerUid);
         allow create, update: if isValidId(templateId) && isAuthorizedDeviceOwner(ownerUid) && isValidTemplateDoc(incoming());
         allow delete: if isValidId(templateId) && isAuthorizedDeviceOwner(ownerUid);
+      }
+
+      // Daily branch aggregates (updated atomically in transactions; branch-isolated; never deleted)
+      match /daily_stats/{statId} {
+        allow get: if isValidId(statId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && canAccessBranch(ownerUid, existing().branchId);
+        allow list: if isAuthorizedUsersDbMember(ownerUid)
+          && canAccessBranch(ownerUid, resource.data.branchId);
+        allow create: if isValidId(statId)
+          && isValidDailyStatsDoc(incoming())
+          && incoming().id == statId
+          && (
+            isAuthorizedDeviceOwner(ownerUid) || (
+              isActiveMember(ownerUid)
+              && ('all' in memberData(ownerUid).permissions || 'create_order' in memberData(ownerUid).permissions || 'manage_expenses' in memberData(ownerUid).permissions)
+              && ('all' in memberData(ownerUid).permissions || 'cross_branch' in memberData(ownerUid).permissions || memberData(ownerUid).branchId == incoming().branchId)
+            )
+          );
+        allow update: if isValidId(statId)
+          && isValidDailyStatsDoc(incoming())
+          && incoming().id == existing().id
+          && incoming().branchId == existing().branchId
+          && incoming().dateKey == existing().dateKey
+          && incoming().dateIso == existing().dateIso
+          && (
+            isAuthorizedDeviceOwner(ownerUid) || (
+              isActiveMember(ownerUid)
+              && ('all' in memberData(ownerUid).permissions || 'create_order' in memberData(ownerUid).permissions || 'manage_expenses' in memberData(ownerUid).permissions)
+              && ('all' in memberData(ownerUid).permissions || 'cross_branch' in memberData(ownerUid).permissions || memberData(ownerUid).branchId == existing().branchId)
+            )
+          );
+        allow delete: if false;
+      }
+
+      // Archived completed/cancelled orders (branch-isolated read, owner-only archive/restore writes)
+      match /orders_archive/{orderId} {
+        allow get: if isValidId(orderId)
+          && isAuthorizedUsersDbMember(ownerUid)
+          && canAccessBranch(ownerUid, existing().branchId);
+        allow list: if isAuthorizedUsersDbMember(ownerUid)
+          && canAccessBranch(ownerUid, resource.data.branchId);
+        allow create, update: if isValidId(orderId)
+          && isAuthorizedDeviceOwner(ownerUid)
+          && isValidOrderDoc(incoming())
+          && incoming().id == orderId;
+        allow delete: if isValidId(orderId) && isAuthorizedDeviceOwner(ownerUid);
       }
     }
   }
