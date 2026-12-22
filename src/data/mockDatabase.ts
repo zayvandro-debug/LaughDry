@@ -55,6 +55,8 @@ import {
   deleteTrackingSnapshot,
   generateTrackingToken,
   isValidTrackingToken,
+  normalizePhoneForTracking,
+  publishPhoneTrackingHistory,
   publishTrackingSnapshot,
 } from '../services/trackingService';
 
@@ -554,15 +556,245 @@ export class LaughDryDatabase {
         ? settings.logoUrl
         : '';
 
+    const normPhone = normalizePhoneForTracking(order.customerPhone);
+    const customers = this.getCustomers();
+    const matchedCustomer = customers.find(
+      (c) => (order.customerId && c.id === order.customerId) || (normPhone && normalizePhoneForTracking(c.phone) === normPhone)
+    );
+    const loyaltyPoints = Math.max(0, Math.floor(Number(matchedCustomer?.loyaltyPoints) || 0));
+    const loyaltyStampsPerFreeWash =
+      typeof settings.loyaltyStampsPerFreeWash === 'number' && settings.loyaltyStampsPerFreeWash >= 1
+        ? Math.floor(settings.loyaltyStampsPerFreeWash)
+        : 10;
+
     publishTrackingSnapshot(ownerUid, order, {
       outletName,
       branchName: branch?.name || 'Cabang Utama',
       branchAddress: branch?.address || '',
       outletPhone: settings.branchPhone || branch?.phone || '',
       logoUrl: logoCandidate,
+      loyaltyPoints,
+      loyaltyStampsPerFreeWash,
     }).catch((err) => {
       console.warn(`[saveOrders] Gagal publish tracking snapshot untuk ${order.invoiceNumber}:`, err);
     });
+
+    if (normPhone) {
+      const existingOrders = this.getOrders().filter(
+        (o) =>
+          (normalizePhoneForTracking(o.customerPhone) === normPhone ||
+            (order.customerId && o.customerId === order.customerId)) &&
+          o.status !== OrderStatus.DIHAPUS
+      );
+      // Merge current order in case it was just created (e.g. before kasir clicks "Selesai")
+      const orderMap = new Map<string, Order>();
+      existingOrders.forEach((o) => orderMap.set(o.id, o));
+      if (order.status !== OrderStatus.DIHAPUS) {
+        orderMap.set(order.id, order);
+      } else {
+        orderMap.delete(order.id);
+      }
+      const customerOrders = Array.from(orderMap.values());
+
+      publishPhoneTrackingHistory(ownerUid, order.customerPhone, customerOrders, {
+        customerName: matchedCustomer?.name || order.customerName,
+        loyaltyPoints,
+        loyaltyStampsPerFreeWash,
+        outletName,
+        branchName: branch?.name || 'Cabang Utama',
+        branchAddress: branch?.address || '',
+        outletPhone: settings.branchPhone || branch?.phone || '',
+        logoUrl: logoCandidate,
+      }).catch((err) => {
+        console.warn(`[saveOrders] Gagal publish tracking_by_phone untuk ${order.invoiceNumber}:`, err);
+      });
+    }
+  }
+
+  public static syncCustomerPhoneTrackingHistory(customer: Customer): void {
+    const ownerUid = this.getEffectiveTenantOwnerUid();
+    if (!ownerUid || ownerUid.startsWith('offline_')) return;
+    const normPhone = normalizePhoneForTracking(customer.phone);
+    if (!normPhone) return;
+
+    const settings = this.getSettings();
+    const branches = this.getBranches();
+    const customerOrders = this.getOrders()
+      .filter(
+        (o) =>
+          (normalizePhoneForTracking(o.customerPhone) === normPhone || (customer.id && o.customerId === customer.id)) &&
+          o.status !== OrderStatus.DIHAPUS
+      )
+      .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+    const branch = branches.find((b) => b.id === customerOrders[0]?.branchId) || branches[0];
+    const outletName =
+      settings.customReceiptHeaderName ||
+      (settings.customReceiptHeader ? settings.customReceiptHeader.split('\n')[0] : 'LaughDry');
+    const logoCandidate =
+      !isBase64DataUrl(settings.customReceiptHeaderLogoImg) && settings.customReceiptHeaderLogoImg
+        ? settings.customReceiptHeaderLogoImg
+        : !isBase64DataUrl(settings.logoUrl)
+        ? settings.logoUrl
+        : '';
+    const loyaltyPoints = Math.max(0, Math.floor(Number(customer.loyaltyPoints) || 0));
+    const loyaltyStampsPerFreeWash =
+      typeof settings.loyaltyStampsPerFreeWash === 'number' && settings.loyaltyStampsPerFreeWash >= 1
+        ? Math.floor(settings.loyaltyStampsPerFreeWash)
+        : 10;
+
+    publishPhoneTrackingHistory(ownerUid, customer.phone, customerOrders, {
+      customerName: customer.name,
+      loyaltyPoints,
+      loyaltyStampsPerFreeWash,
+      outletName,
+      branchName: branch?.name || 'Cabang Utama',
+      branchAddress: branch?.address || '',
+      outletPhone: settings.branchPhone || branch?.phone || '',
+      logoUrl: logoCandidate,
+    }).catch((err) => {
+      console.warn(`[tracking_by_phone] Gagal sinkron riwayat pelanggan ${customer.id}:`, err);
+    });
+
+    // Keep the customer's most recent order tracking links synced with updated loyalty points
+    customerOrders.slice(0, 3).forEach((ord) => {
+      const ordBranch = branches.find((b) => b.id === ord.branchId) || branch;
+      publishTrackingSnapshot(ownerUid, ord, {
+        outletName,
+        branchName: ordBranch?.name || 'Cabang Utama',
+        branchAddress: ordBranch?.address || '',
+        outletPhone: settings.branchPhone || ordBranch?.phone || '',
+        logoUrl: logoCandidate,
+        loyaltyPoints,
+        loyaltyStampsPerFreeWash,
+      }).catch(() => {
+        // ignore individual snapshot refresh failures
+      });
+    });
+  }
+
+  /**
+   * One-time backfill per tenant so BOTH phone-number lookups (/tracking_by_phone/{phoneKey})
+   * AND existing tracking links (/tracking/{token} & /tracking_by_invoice/{invoiceDocId})
+   * carry phoneKey, loyaltyPoints, and loyaltyStampsPerFreeWash.
+   */
+  public static async backfillPhoneTrackingHistory(ownerUid: string): Promise<void> {
+    if (!ownerUid || ownerUid.startsWith('offline_') || typeof localStorage === 'undefined') return;
+    const flagKey = `laughdry_phone_tracking_backfilled_v2_${ownerUid}`;
+    if (localStorage.getItem(flagKey) === 'true') return;
+
+    const settings = this.getSettings();
+    const branches = this.getBranches();
+    const customers = this.getCustomers();
+    const orders = this.getOrders().filter((o) => o.status !== OrderStatus.DIHAPUS);
+    const outletName =
+      settings.customReceiptHeaderName ||
+      (settings.customReceiptHeader ? settings.customReceiptHeader.split('\n')[0] : 'LaughDry');
+    const logoCandidate =
+      !isBase64DataUrl(settings.customReceiptHeaderLogoImg) && settings.customReceiptHeaderLogoImg
+        ? settings.customReceiptHeaderLogoImg
+        : !isBase64DataUrl(settings.logoUrl)
+        ? settings.logoUrl
+        : '';
+    const stampsTarget =
+      typeof settings.loyaltyStampsPerFreeWash === 'number' && settings.loyaltyStampsPerFreeWash >= 1
+        ? Math.floor(settings.loyaltyStampsPerFreeWash)
+        : 10;
+
+    // Group orders by normalized phone
+    const byPhone = new Map<string, { rawPhone: string; name: string; points: number; orders: Order[] }>();
+    const pointsByCustomerId = new Map<string, number>();
+    customers.forEach((c) => {
+      const pts = Math.max(0, Math.floor(Number(c.loyaltyPoints) || 0));
+      if (c.id) pointsByCustomerId.set(c.id, pts);
+      const norm = normalizePhoneForTracking(c.phone);
+      if (!norm) return;
+      byPhone.set(norm, {
+        rawPhone: c.phone,
+        name: c.name,
+        points: pts,
+        orders: [],
+      });
+    });
+    orders.forEach((o) => {
+      const norm = normalizePhoneForTracking(o.customerPhone);
+      if (!norm) return;
+      const existing = byPhone.get(norm);
+      if (existing) {
+        existing.orders.push(o);
+      } else {
+        byPhone.set(norm, {
+          rawPhone: o.customerPhone,
+          name: o.customerName,
+          points: (o.customerId && pointsByCustomerId.get(o.customerId)) || 0,
+          orders: [o],
+        });
+      }
+    });
+
+    const entries = Array.from(byPhone.values());
+    let hadError = false;
+    const chunkSize = 5;
+
+    // 1) Backfill /tracking_by_phone/{phoneKey}
+    for (let i = 0; i < entries.length; i += chunkSize) {
+      const chunk = entries.slice(i, i + chunkSize);
+      await Promise.all(
+        chunk.map(async (entry) => {
+          const branch = branches.find((b) => b.id === entry.orders[0]?.branchId) || branches[0];
+          const ctx = {
+            customerName: entry.name,
+            loyaltyPoints: entry.points,
+            loyaltyStampsPerFreeWash: stampsTarget,
+            outletName,
+            branchName: branch?.name || 'Cabang Utama',
+            branchAddress: branch?.address || '',
+            outletPhone: settings.branchPhone || branch?.phone || '',
+            logoUrl: logoCandidate,
+          };
+          try {
+            await publishPhoneTrackingHistory(ownerUid, entry.rawPhone, entry.orders, ctx);
+          } catch (err) {
+            hadError = true;
+            console.warn('[backfillPhoneTrackingHistory] gagal sinkron 1 pelanggan:', err);
+          }
+        })
+      );
+    }
+
+    // 2) Backfill existing /tracking/{token} and /tracking_by_invoice/{invoiceDocId} so old links immediately carry phoneKey & points
+    const recentOrders = [...orders]
+      .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
+      .slice(0, 150);
+
+    for (let i = 0; i < recentOrders.length; i += chunkSize) {
+      const chunk = recentOrders.slice(i, i + chunkSize);
+      await Promise.all(
+        chunk.map(async (ord) => {
+          const norm = normalizePhoneForTracking(ord.customerPhone);
+          const phoneEntry = norm ? byPhone.get(norm) : undefined;
+          const pts = phoneEntry?.points ?? (ord.customerId ? pointsByCustomerId.get(ord.customerId) || 0 : 0);
+          const branch = branches.find((b) => b.id === ord.branchId) || branches[0];
+          try {
+            await publishTrackingSnapshot(ownerUid, ord, {
+              outletName,
+              branchName: branch?.name || 'Cabang Utama',
+              branchAddress: branch?.address || '',
+              outletPhone: settings.branchPhone || branch?.phone || '',
+              logoUrl: logoCandidate,
+              loyaltyPoints: pts,
+              loyaltyStampsPerFreeWash: stampsTarget,
+            });
+          } catch (err) {
+            hadError = true;
+            console.warn(`[backfillPhoneTrackingHistory] gagal sinkron snapshot ${ord.invoiceNumber}:`, err);
+          }
+        })
+      );
+    }
+
+    if (!hadError) {
+      localStorage.setItem(flagKey, 'true');
+    }
   }
 
   /**
@@ -980,6 +1212,13 @@ export class LaughDryDatabase {
         } catch (e) {
           console.warn("Failed syncing audit logs:", e);
         }
+      }
+
+      // 11. Backfill satu kali riwayat tracking berbasis hash nomor HP + poin loyalitas
+      if (isLikelyOwner && tenantOwnerUid && !tenantOwnerUid.startsWith('offline_')) {
+        this.backfillPhoneTrackingHistory(tenantOwnerUid).catch((err) => {
+          console.warn('Backfill tracking_by_phone deferred:', err);
+        });
       }
 
       // Bersihkan salinan lama koleksi penuh dari localStorage setelah cache Firestore terhidrasi
@@ -1501,6 +1740,7 @@ export class LaughDryDatabase {
     
     changedItems.forEach(item => {
       this.queueSync('customer', 'save', item.id, item);
+      this.syncCustomerPhoneTrackingHistory(item);
     });
   }
 

@@ -462,7 +462,10 @@
         "updatedAt": { "type": "string", "format": "date-time" },
         "completedAt": { "type": "string", "format": "date-time" },
         "rating": { "type": "number" },
-        "feedback": { "type": "string", "maxLength": 300 }
+        "feedback": { "type": "string", "maxLength": 300 },
+        "phoneKey": { "type": "string", "maxLength": 40, "pattern": "^ph_[a-f0-9]{32}$" },
+        "loyaltyPoints": { "type": "number" },
+        "loyaltyStampsPerFreeWash": { "type": "integer" }
       },
       "required": [
         "token",
@@ -479,6 +482,35 @@
         "branchName",
         "estimatedCompletion",
         "createdAt",
+        "updatedAt"
+      ]
+    },
+    "PublicPhoneTrackingRecord": {
+      "title": "PublicPhoneTrackingRecord",
+      "description": "Riwayat transaksi dan total poin loyalitas publik berdasarkan hash SHA-256 nomor HP pelanggan (tanpa nomor HP mentah, alamat, atau saldo deposit)",
+      "type": "object",
+      "properties": {
+        "phoneKey": { "type": "string", "maxLength": 40, "pattern": "^ph_[a-f0-9]{32}$" },
+        "ownerUid": { "type": "string", "maxLength": 128 },
+        "customerFirstName": { "type": "string", "maxLength": 60 },
+        "loyaltyPoints": { "type": "number" },
+        "loyaltyStampsPerFreeWash": { "type": "integer" },
+        "outletName": { "type": "string", "maxLength": 120 },
+        "branchName": { "type": "string", "maxLength": 120 },
+        "branchAddress": { "type": "string", "maxLength": 250 },
+        "outletPhone": { "type": "string", "maxLength": 40 },
+        "logoUrl": { "type": "string", "maxLength": 500 },
+        "orders": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "phoneKey",
+        "ownerUid",
+        "customerFirstName",
+        "loyaltyPoints",
+        "outletName",
+        "branchName",
+        "orders",
         "updatedAt"
       ]
     },
@@ -543,6 +575,14 @@
     "/tracking/{token}/rating/{ratingId}": {
       "schema": "PublicTrackingRating",
       "description": "Penilaian pelanggan sekali tulis per token tracking"
+    },
+    "/tracking_by_invoice/{invoiceDocId}": {
+      "schema": "PublicTrackingSnapshot",
+      "description": "Snapshot publik pelacakan cucian berdasarkan nomor nota tanpa PII"
+    },
+    "/tracking_by_phone/{phoneKey}": {
+      "schema": "PublicPhoneTrackingRecord",
+      "description": "Riwayat transaksi dan poin loyalitas publik berdasarkan hash nomor HP tanpa nomor HP mentah atau saldo deposit"
     },
     "/public_branding/{assetId}": {
       "schema": "MediaAsset",

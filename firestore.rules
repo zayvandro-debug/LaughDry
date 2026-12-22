@@ -87,6 +87,10 @@ service cloud.firestore {
       return token is string && token.size() >= 24 && token.size() <= 64 && token.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidPhoneTrackingKey(phoneKey) {
+      return phoneKey is string && phoneKey.size() == 35 && phoneKey.matches('^ph_[a-f0-9]{32}$');
+    }
+
     function isValidEmailDocId(emailId) {
       return emailId is string && emailId.size() >= 3 && emailId.size() <= 200;
     }
@@ -436,7 +440,8 @@ service cloud.firestore {
           'itemsSummary', 'perfume', 'handoverMethod', 'itemHandedOver',
           'customerFirstName', 'outletName', 'branchName', 'branchAddress',
           'outletPhone', 'logoUrl', 'estimatedCompletion', 'createdAt',
-          'updatedAt', 'completedAt', 'rating', 'feedback'
+          'updatedAt', 'completedAt', 'rating', 'feedback',
+          'phoneKey', 'loyaltyPoints', 'loyaltyStampsPerFreeWash'
         ])
         && !('customerPhone' in data)
         && !('phone' in data)
@@ -460,7 +465,41 @@ service cloud.firestore {
         && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64
         && (!('logoUrl' in data) || isNoDataUri(data.logoUrl, 500))
         && (!('rating' in data) || (data.rating is number && data.rating >= 1 && data.rating <= 5))
-        && (!('feedback' in data) || (data.feedback is string && data.feedback.size() <= 300));
+        && (!('feedback' in data) || (data.feedback is string && data.feedback.size() <= 300))
+        && (!('phoneKey' in data) || isValidPhoneTrackingKey(data.phoneKey))
+        && (!('loyaltyPoints' in data) || (data.loyaltyPoints is number && data.loyaltyPoints >= 0))
+        && (!('loyaltyStampsPerFreeWash' in data) || (data.loyaltyStampsPerFreeWash is int && data.loyaltyStampsPerFreeWash >= 1 && data.loyaltyStampsPerFreeWash <= 100));
+    }
+
+    function isValidPhoneTrackingDoc(data) {
+      return data.keys().hasAll([
+          'phoneKey', 'ownerUid', 'customerFirstName', 'loyaltyPoints',
+          'outletName', 'branchName', 'orders', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'phoneKey', 'ownerUid', 'customerFirstName', 'loyaltyPoints',
+          'loyaltyStampsPerFreeWash', 'outletName', 'branchName',
+          'branchAddress', 'outletPhone', 'logoUrl', 'orders', 'updatedAt'
+        ])
+        && !('customerPhone' in data)
+        && !('phone' in data)
+        && !('customerAddress' in data)
+        && !('address' in data)
+        && !('depositBalance' in data)
+        && !('email' in data)
+        && isValidPhoneTrackingKey(data.phoneKey)
+        && data.ownerUid is string && data.ownerUid.size() > 0 && data.ownerUid.size() <= 128
+        && data.customerFirstName is string && data.customerFirstName.size() <= 60
+        && data.loyaltyPoints is number && data.loyaltyPoints >= 0
+        && (!('loyaltyStampsPerFreeWash' in data) || (data.loyaltyStampsPerFreeWash is int && data.loyaltyStampsPerFreeWash >= 1 && data.loyaltyStampsPerFreeWash <= 100))
+        && data.outletName is string && data.outletName.size() <= 120
+        && data.branchName is string && data.branchName.size() <= 120
+        && (!('branchAddress' in data) || (data.branchAddress is string && data.branchAddress.size() <= 250))
+        && (!('outletPhone' in data) || (data.outletPhone is string && data.outletPhone.size() <= 40))
+        && (!('logoUrl' in data) || isNoDataUri(data.logoUrl, 500))
+        && data.orders is list && data.orders.size() <= 50
+        && (data.orders.size() == 0 || data.orders[0] is map)
+        && data.updatedAt is string && data.updatedAt.size() > 0 && data.updatedAt.size() <= 64;
     }
 
     function isValidTrackingRatingDoc(data) {
@@ -551,6 +590,26 @@ service cloud.firestore {
         && isAuthorizedUsersDbMember(existing().ownerUid)
         && hasOperationalPermission(existing().ownerUid, 'create_order');
       allow delete: if isValidId(invoiceDocId)
+        && resource != null
+        && isAuthorizedDeviceOwner(existing().ownerUid);
+    }
+
+    // Hashed-phone public customer tracking history & loyalty points (?phone=08...) — get by exact SHA-256 phoneKey only, zero list, zero raw phone/address/deposit
+    match /tracking_by_phone/{phoneKey} {
+      allow get: if isValidPhoneTrackingKey(phoneKey);
+      allow list: if false;
+      allow create: if isValidPhoneTrackingKey(phoneKey)
+        && isValidPhoneTrackingDoc(incoming())
+        && incoming().phoneKey == phoneKey
+        && isAuthorizedUsersDbMember(incoming().ownerUid)
+        && hasOperationalPermission(incoming().ownerUid, 'create_order');
+      allow update: if isValidPhoneTrackingKey(phoneKey)
+        && isValidPhoneTrackingDoc(incoming())
+        && incoming().phoneKey == existing().phoneKey
+        && incoming().ownerUid == existing().ownerUid
+        && isAuthorizedUsersDbMember(existing().ownerUid)
+        && hasOperationalPermission(existing().ownerUid, 'create_order');
+      allow delete: if isValidPhoneTrackingKey(phoneKey)
         && resource != null
         && isAuthorizedDeviceOwner(existing().ownerUid);
     }
