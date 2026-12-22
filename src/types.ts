@@ -178,6 +178,8 @@ export interface Order {
   voidRejectedAt?: string;
   lastCorrectedAt?: string;
   lastCorrectedBy?: string;
+  duplicateOverrideReason?: string;
+  duplicateOfInvoice?: string;
   lastCorrectionReason?: string;
   trackingToken?: string;
 }

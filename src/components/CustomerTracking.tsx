@@ -16,12 +16,12 @@ import {
   Loader2,
   ShieldCheck,
   Store,
-  KeyRound,
   RefreshCw,
 } from 'lucide-react';
 import { OrderStatus } from '../types';
 import { LaughDryDatabase } from '../data/mockDatabase';
 import {
+  getPublicTrackingByInvoice,
   getPublicTrackingSnapshot,
   isValidTrackingToken,
   PublicTrackingSnapshot,
@@ -31,10 +31,19 @@ import CloudImage from './CloudImage';
 import logoImg from '../assets/images/logo_laughdry_1781839107009.jpg';
 
 export default function CustomerTracking() {
-  const [tokenInput, setTokenInput] = useState<string>(() => {
+  const getInitialQuery = () => {
     if (typeof window === 'undefined') return '';
-    return new URLSearchParams(window.location.search).get('t')?.trim() || '';
-  });
+    const params = new URLSearchParams(window.location.search);
+    return (
+      params.get('t')?.trim() ||
+      params.get('invoice')?.trim() ||
+      params.get('nota')?.trim() ||
+      ''
+    );
+  };
+
+  const [queryInput, setQueryInput] = useState<string>(getInitialQuery);
+  const [activeQuery, setActiveQuery] = useState<string>(getInitialQuery);
   const [activeToken, setActiveToken] = useState<string>(() => {
     if (typeof window === 'undefined') return '';
     return new URLSearchParams(window.location.search).get('t')?.trim() || '';
@@ -57,17 +66,9 @@ export default function CustomerTracking() {
     setTimeout(() => setToastMessage(null), 3500);
   };
 
-  const fetchSnapshotByToken = useCallback(async (rawToken: string, silent = false) => {
-    const cleanToken = (rawToken || '').trim();
-    if (!cleanToken) return;
-
-    if (!isValidTrackingToken(cleanToken)) {
-      if (!silent) {
-        setSnapshot(null);
-        setLookupError('Format kode/tautan tracking tidak valid. Silakan salin ulang tautan resmi dari nota WhatsApp Anda.');
-      }
-      return;
-    }
+  const fetchSnapshot = useCallback(async (rawQuery: string, silent = false) => {
+    const cleanQuery = (rawQuery || '').trim();
+    if (!cleanQuery) return;
 
     if (!silent) {
       setIsLoading(true);
@@ -75,17 +76,35 @@ export default function CustomerTracking() {
     }
 
     try {
-      const { snapshot: snap, existingRating } = await getPublicTrackingSnapshot(cleanToken);
+      let result: { snapshot: PublicTrackingSnapshot | null; existingRating: { rating: number; feedback: string; createdAt: string } | null } = {
+        snapshot: null,
+        existingRating: null,
+      };
+
+      if (isValidTrackingToken(cleanQuery)) {
+        result = await getPublicTrackingSnapshot(cleanQuery);
+        if (!result.snapshot) {
+          result = await getPublicTrackingByInvoice(cleanQuery);
+        }
+      } else {
+        result = await getPublicTrackingByInvoice(cleanQuery);
+      }
+
+      const { snapshot: snap, existingRating } = result;
       if (!snap) {
         if (!silent) {
           setSnapshot(null);
-          setLookupError('Pesanan tidak ditemukan atau tautan tracking sudah tidak berlaku.');
+          setActiveToken('');
+          setLookupError(
+            'Pesanan tidak ditemukan. Pastikan Nomor Nota (contoh: LK-261221-0001) atau tautan tracking dari struk/WhatsApp sudah benar.'
+          );
         }
         return;
       }
 
       setSnapshot(snap);
-      setActiveToken(cleanToken);
+      setActiveQuery(cleanQuery);
+      setActiveToken(isValidTrackingToken(snap.token) ? snap.token : '');
       if (existingRating) {
         setSubmittedRating(existingRating.rating);
         setSubmittedFeedback(existingRating.feedback || '');
@@ -97,48 +116,52 @@ export default function CustomerTracking() {
         setSubmittedFeedback('');
       }
       setLookupError(null);
-    } catch (err: any) {
+    } catch {
       if (!silent) {
-        setLookupError('Gagal memuat status pesanan. Periksa koneksi internet Anda.');
+        setLookupError('Gagal memuat status pesanan. Periksa koneksi internet Anda dan coba lagi.');
       }
     } finally {
       if (!silent) setIsLoading(false);
     }
   }, []);
 
-  // Auto-load from ?t=TOKEN on mount
+  // Auto-load from ?t=TOKEN, ?invoice=NO_NOTA, or ?nota=NO_NOTA on mount
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const params = new URLSearchParams(window.location.search);
-    const tParam = params.get('t')?.trim() || '';
-    if (tParam) {
-      setTokenInput(tParam);
-      fetchSnapshotByToken(tParam);
-    } else if (params.has('phone') || params.has('owner')) {
-      setLookupError(
-        'Tautan tracking lama (?phone=/ ?owner=) telah dinonaktifkan demi menjaga privasi data pelanggan. Gunakan tautan token ?t=... atau minta tautan terbaru via WhatsApp kasir.'
-      );
+    const paramValue =
+      params.get('t')?.trim() ||
+      params.get('invoice')?.trim() ||
+      params.get('nota')?.trim() ||
+      '';
+    if (paramValue) {
+      setQueryInput(paramValue);
+      fetchSnapshot(paramValue);
     }
-  }, [fetchSnapshotByToken]);
+  }, [fetchSnapshot]);
 
   const handleLookupSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = tokenInput.trim();
+    const cleaned = queryInput.trim();
     if (!cleaned) return;
 
-    // Support pasting full URL containing ?t=TOKEN as well as raw token
-    let extractedToken = cleaned;
+    // Support pasting full URL containing ?t=, ?invoice=, or ?nota= as well as raw invoice/token
+    let extracted = cleaned;
     try {
       if (cleaned.startsWith('http://') || cleaned.startsWith('https://')) {
         const parsed = new URL(cleaned);
-        extractedToken = parsed.searchParams.get('t')?.trim() || cleaned;
+        extracted =
+          parsed.searchParams.get('t')?.trim() ||
+          parsed.searchParams.get('invoice')?.trim() ||
+          parsed.searchParams.get('nota')?.trim() ||
+          cleaned;
       }
     } catch {
-      // treat as raw token
+      // treat as raw input
     }
 
-    setTokenInput(extractedToken);
-    fetchSnapshotByToken(extractedToken);
+    setQueryInput(extracted);
+    fetchSnapshot(extracted);
   };
 
   const handleSubmitRating = async (e: React.FormEvent) => {
@@ -223,17 +246,17 @@ export default function CustomerTracking() {
         </div>
       )}
 
-      {/* Token Tracking Lookup Bar */}
+      {/* Direct Tracking Lookup Bar */}
       <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">
         <div className="flex items-center justify-between flex-wrap gap-2">
           <div className="flex items-center gap-2 text-xs font-extrabold text-slate-800">
             <ShieldCheck className="w-4 h-4 text-emerald-600" />
-            <span>Pelacakan Nota Aman Berbasis Token</span>
+            <span>Cek Status Cucian Anda</span>
           </div>
-          {activeToken && (
+          {activeQuery && (
             <button
               type="button"
-              onClick={() => fetchSnapshotByToken(activeToken)}
+              onClick={() => fetchSnapshot(activeQuery)}
               disabled={isLoading}
               className="flex items-center gap-1.5 text-[11px] font-bold text-sky-700 bg-sky-50 hover:bg-sky-100 px-3 py-1.5 rounded-lg border border-sky-200 transition cursor-pointer"
             >
@@ -245,13 +268,13 @@ export default function CustomerTracking() {
 
         <form onSubmit={handleLookupSubmit} className="flex flex-col md:flex-row gap-2 max-w-2xl">
           <div className="relative flex-1">
-            <KeyRound className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
+            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3.5" />
             <input
               type="text"
               required
-              placeholder="Tempel Token / Link Tracking (?t=...) dari WhatsApp nota..."
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
+              placeholder="Masukkan Nomor Nota (misal: LK-261221-0001) atau tempel link tracking..."
+              value={queryInput}
+              onChange={(e) => setQueryInput(e.target.value)}
               className="w-full bg-slate-50 border border-slate-200 pl-10 pr-4 py-2.5 rounded-xl text-xs focus:bg-white focus:outline-none focus:border-[#38BDF8] focus:ring-1 focus:ring-[#38BDF8] font-mono font-semibold"
               id="customer-tracking-token-input"
               disabled={isLoading}
@@ -505,48 +528,55 @@ export default function CustomerTracking() {
           </div>
         </div>
       ) : (
-        /* Request Tracking Link via WhatsApp (replaces insecure open phone query) */
+        /* Friendly guidance card — zero login or admin approval required */
         <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4 max-w-2xl">
           <div className="flex items-center gap-2 text-xs font-extrabold text-slate-800">
-            <MessageSquare className="w-4 h-4 text-emerald-600" />
-            <span>Belum Punya Tautan Tracking? Minta Tautan Resmi via WhatsApp</span>
+            <Search className="w-4 h-4 text-sky-600" />
+            <span>Cara Cek Status Cucian Anda</span>
           </div>
           <p className="text-xs text-slate-500 leading-relaxed">
-            Demi melindungi privasi nomor HP, alamat, dan saldo pelanggan, pencarian terbuka berbasis nomor HP tidak
-            diaktifkan. Silakan buka tautan tracking (<code className="font-mono">?t=...</code>) dari nota WhatsApp
-            atau kirim permintaan tautan langsung ke admin outlet.
+            Masukkan <strong>Nomor Nota</strong> yang tertera pada struk cetak atau pesan WhatsApp Anda ke kolom
+            pencarian di atas (contoh: <code className="font-mono text-slate-700">LK-261221-0001</code>), lalu klik{' '}
+            <strong>Lacak Nota</strong>. Tidak perlu login atau persetujuan admin.
           </p>
-          <form onSubmit={handleRequestLinkViaWhatsApp} className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
-              <input
-                type="text"
-                placeholder="Nomor Nota (misal: INV-...)"
-                value={waRequestInvoice}
-                onChange={(e) => setWaRequestInvoice(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-200 pl-9 pr-3 py-2 rounded-xl text-xs font-mono"
-              />
-            </div>
-            <div className="relative">
-              <Phone className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
-              <input
-                type="text"
-                placeholder="Nomor HP Terdaftar"
-                value={waRequestPhone}
-                onChange={(e) => setWaRequestPhone(e.target.value)}
-                className="w-full bg-slate-50 border border-slate-200 pl-9 pr-3 py-2 rounded-xl text-xs font-mono"
-              />
-            </div>
-            <div className="md:col-span-2">
-              <button
-                type="submit"
-                className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs transition flex items-center gap-2 cursor-pointer"
-              >
-                <MessageSquare className="w-4 h-4" />
-                Minta Tautan Tracking via WhatsApp Outlet
-              </button>
-            </div>
-          </form>
+          {outletPhoneForWa && (
+            <details className="pt-2 border-t border-slate-100">
+              <summary className="text-[11px] font-bold text-emerald-700 cursor-pointer hover:underline">
+                Lupa Nomor Nota? Hubungi WhatsApp Outlet
+              </summary>
+              <form onSubmit={handleRequestLinkViaWhatsApp} className="grid grid-cols-1 md:grid-cols-2 gap-3 mt-3">
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    type="text"
+                    placeholder="Nomor Nota (jika ingat)"
+                    value={waRequestInvoice}
+                    onChange={(e) => setWaRequestInvoice(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-200 pl-9 pr-3 py-2 rounded-xl text-xs font-mono"
+                  />
+                </div>
+                <div className="relative">
+                  <Phone className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-3" />
+                  <input
+                    type="text"
+                    placeholder="Nomor HP Terdaftar"
+                    value={waRequestPhone}
+                    onChange={(e) => setWaRequestPhone(e.target.value)}
+                    className="w-full bg-slate-50 border border-slate-200 pl-9 pr-3 py-2 rounded-xl text-xs font-mono"
+                  />
+                </div>
+                <div className="md:col-span-2">
+                  <button
+                    type="submit"
+                    className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs transition flex items-center gap-2 cursor-pointer"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    Tanya Status via WhatsApp Outlet
+                  </button>
+                </div>
+              </form>
+            </details>
+          )}
         </div>
       )}
     </div>

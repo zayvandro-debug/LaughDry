@@ -16,7 +16,13 @@ import {
 } from '../services/staffAuthService';
 import { migrateLegacyAccountsToFirebaseAuth, MigrationSummary } from '../services/authMigration';
 import { sanitizeUserForStorage, staffEmailForUsername } from '../utils/rbac';
-import { createReceiptDividerTracker, RECEIPT_DEFAULT_ELEMENTS } from '../domain/receiptLayout';
+import {
+  createReceiptDividerTracker,
+  formatReceiptDateTime,
+  getPaperColumns,
+  RECEIPT_DEFAULT_ELEMENTS,
+  resolvePaperSize,
+} from '../domain/receiptLayout';
 import {
   TrendingUp,
   TrendingDown,
@@ -1059,11 +1065,10 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
       triggerToast('⛔ Hanya Owner yang dapat menghapus pengeluaran dari Dasbor Owner.');
       return;
     }
-    const exp = expenses.find(e => e.id === id);
+    const exp = LaughDryDatabase.getExpenses().find(e => e.id === id) || expenses.find(e => e.id === id);
     if (!exp) return;
-    const updated = expenses.filter(e => e.id !== id);
-    LaughDryDatabase.saveExpenses(updated);
-    setExpenses(updated);
+    LaughDryDatabase.deleteExpenseById(id);
+    setExpenses(LaughDryDatabase.getExpenses());
     LaughDryDatabase.logActivity('usr-1', 'Andi Owner', 'owner', 'EXPENSE_DELETE', `Menghapus pengeluaran [${exp.description}]`);
     setDeleteConfirmExpense(null);
     loadDatabaseState();
@@ -1077,11 +1082,11 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
       triggerToast('⛔ Akses ditolak: hanya Owner yang dapat menyimpan di modul ini.');
       return;
     }
-    const currentExpenses = [...expenses];
+    const currentExpenses = [...LaughDryDatabase.getExpenses()];
     const amountSanitized = String(expenseForm.amount).replace(/[,.]/g, '');
     const amountVal = parseFloat(amountSanitized);
     if (isNaN(amountVal) || amountVal <= 0) {
-      alert("Masukkan nominal rupiah pengeluaran yang valid!");
+      triggerToast("Masukkan nominal rupiah pengeluaran yang valid!");
       return;
     }
     
@@ -1319,9 +1324,8 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
     }
     const userToDel = users.find(u => u.id === id);
     if (!userToDel) return;
-    const currentUsers = LaughDryDatabase.getUsers().filter(u => u.id !== id);
-    LaughDryDatabase.saveUsers(currentUsers);
-    setUsers(currentUsers);
+    LaughDryDatabase.deleteUserById(id);
+    setUsers(LaughDryDatabase.getUsers());
     const tenantOwnerUid = getTenantOwnerUid();
     if (tenantOwnerUid && !isOfflineSentinelUid(tenantOwnerUid)) {
       await revokeStaffAccessRecords(tenantOwnerUid, userToDel);
@@ -1525,11 +1529,11 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
 
     const validatedPoints = Number(editingCustomerForm.loyaltyPoints);
     if (isNaN(validatedPoints)) {
-      alert("Poin harus berupa angka!");
+      triggerToast("Poin harus berupa angka!");
       return;
     }
 
-    const updated = customers.map(c => {
+    const updated = LaughDryDatabase.getCustomers().map(c => {
       if (c.id === editingCustomer.id) {
         return {
           ...c,
@@ -1544,18 +1548,17 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
     });
 
     LaughDryDatabase.saveCustomers(updated);
-    setCustomers(updated);
+    setCustomers(LaughDryDatabase.getCustomers());
     setEditingCustomer(null);
     triggerToast("🎉 Informasi pelanggan berhasil diperbarui!");
   };
 
   const executeDeleteBranch = () => {
     if (!isAuthorizedOwner || !deleteConfirmBranch) return;
-    const updatedBranches = branches.filter(b => b.id !== deleteConfirmBranch.id);
     LaughDryDatabase.logActivity('usr-1', 'Andi Owner', 'owner', 'BRANCH_DELETE', `Menghapus cabang [${deleteConfirmBranch.name}]`);
     
-    LaughDryDatabase.saveBranches(updatedBranches);
-    setBranches(updatedBranches);
+    LaughDryDatabase.deleteBranchById(deleteConfirmBranch.id);
+    setBranches(LaughDryDatabase.getBranches());
     setDeleteConfirmBranch(null);
     triggerToast("🗑️ Cabang berhasil dihapus!");
   };
@@ -5499,9 +5502,8 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                     <span className="text-[10px] text-rose-700 font-bold px-1 select-none">Yakin Hapus?</span>
                                     <button
                                       onClick={() => {
-                                        const updated = perfumes.filter(item => item.id !== p.id);
-                                        setPerfumes(updated);
-                                        LaughDryDatabase.savePerfumes(updated);
+                                        LaughDryDatabase.deletePerfumeById(p.id);
+                                        setPerfumes(LaughDryDatabase.getPerfumes());
                                         setDeleteConfirmPerfumeId(null);
                                         triggerToast("💾 Parfum aromaterapi berhasil dihapus!");
                                       }}
@@ -7219,7 +7221,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                       />
                     </label>
                   </div>
-                  <p className="text-[8.5px] text-slate-400">Unggah foto QRIS resmi outlet Anda. Setiap pembayaran QRIS statis wajib disertai nomor referensi/RRN dan ditandai perlu rekonsiliasi.</p>
+                  <p className="text-[8.5px] text-slate-400">Unggah foto QRIS resmi outlet Anda. Kasir dapat langsung mengonfirmasi pembayaran QRIS tanpa kode referensi atau persetujuan Owner.</p>
                 </div>
               )}
 
@@ -7315,6 +7317,43 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
               {/* Left Column: Form Controls & Element Row Options */}
               <div className="lg:col-span-7 xl:col-span-8 space-y-5">
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+
+                  {/* UKURAN KERTAS PRINTER THERMAL */}
+                  <div className="space-y-2 bg-indigo-50/45 p-3.5 border border-indigo-200 rounded-2xl col-span-1 md:col-span-2 shadow-xs">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1">
+                      <span className="text-indigo-900 font-black text-[11px] uppercase tracking-wider">
+                        📏 Ukuran Kertas Struk Thermal
+                      </span>
+                      <span className="text-[9.5px] font-bold text-indigo-700">
+                        Disinkronkan otomatis ke POS kasir & printer fisik
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      {([
+                        { id: 58 as const, title: '58 mm (Standard)', desc: '32 karakter • garis 30 strip (1 lapis)' },
+                        { id: 80 as const, title: '80 mm (Lebar)', desc: '48 karakter • garis 46 strip (1 lapis)' },
+                      ]).map((opt) => {
+                        const isSelected = resolvePaperSize(settings.paperSize) === opt.id;
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() => handleSettingsChange('paperSize', opt.id)}
+                            className={`p-2.5 rounded-xl border text-left transition cursor-pointer ${
+                              isSelected
+                                ? 'bg-indigo-600 text-white border-indigo-700 shadow-sm'
+                                : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300'
+                            }`}
+                          >
+                            <div className="text-[11px] font-black">{opt.title}</div>
+                            <div className={`text-[9px] font-semibold mt-0.5 ${isSelected ? 'text-indigo-100' : 'text-slate-400'}`}>
+                              {opt.desc}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
 
                   {/* UPLOADER LOGO HEADER */}
                   <div className="space-y-1 bg-sky-50/35 p-3.5 border border-dashed border-sky-300 rounded-2xl col-span-1 md:col-span-2 shadow-xs">
@@ -7850,18 +7889,20 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                 
                 <div className="w-full text-center pb-2.5 border-b border-rose-100 mb-4">
                   <h5 className="font-extrabold text-[12px] text-slate-800 tracking-wider flex items-center justify-center gap-1.5 uppercase font-sans">
-                    🖨️ Live Pratinjau Struk Fisik (58mm)
+                    🖨️ Live Pratinjau Struk Fisik ({resolvePaperSize(settings.paperSize)}mm)
                   </h5>
-                  <p className="text-[10px] text-slate-500 font-bold mt-0.5">Berubah real-time sesuai preferensi Anda</p>
+                  <p className="text-[10px] text-slate-500 font-bold mt-0.5">
+                    {getPaperColumns(settings.paperSize)} karakter/baris • Berubah real-time
+                  </p>
                 </div>
 
                 {/* Simulated printer feeder slot */}
-                <div className="w-full max-w-[215px] bg-slate-800 h-5 rounded-t-xl shadow-md border border-slate-700 relative flex items-center justify-center">
+                <div className={`w-full ${resolvePaperSize(settings.paperSize) === 80 ? 'max-w-[290px]' : 'max-w-[215px]'} bg-slate-800 h-5 rounded-t-xl shadow-md border border-slate-700 relative flex items-center justify-center`}>
                   <div className="w-[85%] h-1 bg-black rounded-full shadow-inner"></div>
                 </div>
 
                 {/* Realistic Thermal Receipt Roll Mockout */}
-                <div className="bg-white text-slate-950 font-mono p-4 w-full max-w-[215px] border-x border-b border-slate-300 shadow-xl relative select-all animate-fadeIn" style={{
+                <div className={`bg-white text-slate-950 font-mono p-4 w-full ${resolvePaperSize(settings.paperSize) === 80 ? 'max-w-[290px]' : 'max-w-[215px]'} border-x border-b border-slate-300 shadow-xl relative select-all animate-fadeIn`} style={{
                   backgroundImage: 'radial-gradient(circle at 50% 0%, #ffffff 0%, #fafafa 100%)'
                 }}>
                   {/* Decorative receipt tear zig-zag bottom */}
@@ -7986,7 +8027,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                   className={`p-0.5 cursor-pointer transition-all duration-150 rounded ${s.className} ${activeClass}`}
                                   title="Klik untuk edit tanggal"
                                 >
-                                  {s.showPrefix ? `Tgl   : ${new Date().toLocaleDateString('id-ID')}` : new Date().toLocaleDateString('id-ID')}
+                                  {s.showPrefix ? `Tgl   : ${formatReceiptDateTime(new Date())}` : formatReceiptDateTime(new Date())}
                                 </div>
                               );
 
@@ -8155,7 +8196,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                             <span>Rp 56.000</span>
                                           </>
                                         ) : (
-                                          <span className="w-full text-center block">Rp 56.000</span>
+                                          <span className="w-full block">Rp 56.000</span>
                                         )}
                                       </div>
                                       <div className="flex justify-between text-[8px] text-slate-700">
@@ -8165,7 +8206,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                             <span>LUNAS (Rp 0)</span>
                                           </>
                                         ) : (
-                                          <span className="w-full text-center block">LUNAS (Rp 0)</span>
+                                          <span className="w-full block">LUNAS (Rp 0)</span>
                                         )}
                                       </div>
                                       {settings.showNotesInReceipt && (
@@ -8343,8 +8384,8 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                 </div>
 
                 {/* Simulated Feed and Status indicators */}
-                <div className="w-full max-w-[215px] flex justify-between px-2 text-[9px] text-slate-400 font-bold mt-7">
-                  <span>Paper Feed: 58mm POS</span>
+                <div className={`w-full ${resolvePaperSize(settings.paperSize) === 80 ? 'max-w-[290px]' : 'max-w-[215px]'} flex justify-between px-2 text-[9px] text-slate-400 font-bold mt-7`}>
+                  <span>Paper Feed: {resolvePaperSize(settings.paperSize)}mm POS</span>
                   <span className="text-emerald-500 animate-pulse flex items-center gap-1">● Online Ready</span>
                 </div>
               </div>
@@ -8597,7 +8638,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                   style={{ ...s.style, ...spacingStyle }} 
                                   className={`p-0.5 rounded ${s.className}`}
                                 >
-                                  {s.showPrefix ? `Tgl   : ${new Date().toLocaleDateString('id-ID')}` : new Date().toLocaleDateString('id-ID')}
+                                  {s.showPrefix ? `Tgl   : ${formatReceiptDateTime(new Date())}` : formatReceiptDateTime(new Date())}
                                 </div>
                               );
 
@@ -8745,7 +8786,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                             <span>Rp 56.000</span>
                                           </>
                                         ) : (
-                                          <span className="w-full text-center block">Rp 56.000</span>
+                                          <span className="w-full block">Rp 56.000</span>
                                         )}
                                       </div>
                                       <div className="flex justify-between text-[8px] text-slate-700">
@@ -8755,7 +8796,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                                             <span>LUNAS (Rp 0)</span>
                                           </>
                                         ) : (
-                                          <span className="w-full text-center block">LUNAS (Rp 0)</span>
+                                          <span className="w-full block">LUNAS (Rp 0)</span>
                                         )}
                                       </div>
                                       {settings.showNotesInReceipt && (
@@ -8903,7 +8944,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                 </div>
 
                 <div className="w-full flex justify-center text-[10px] text-slate-500 font-bold mt-7">
-                  <span>Paper Feed: 58mm POS • Online Ready</span>
+                  <span>Paper Feed: {resolvePaperSize(settings.paperSize)}mm POS • Online Ready</span>
                 </div>
 
                 <button
@@ -9512,7 +9553,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                       <button
                         onClick={() => {
                           if (u.id === 'usr-1') {
-                            alert("Tidak dapat menghapus akun owner!");
+                            triggerToast("Tidak dapat menghapus akun owner!");
                           } else {
                             setDeleteConfirmCashier(u);
                           }
@@ -9802,7 +9843,7 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
                     <button
                       onClick={() => {
                         if (branches.length <= 1) {
-                          alert("Tidak dapat menghapus cabang terakhir Anda! Harus ada minimal 1 cabang laundry aktif.");
+                          triggerToast("Tidak dapat menghapus cabang terakhir Anda! Harus ada minimal 1 cabang laundry aktif.");
                         } else {
                           setDeleteConfirmBranch(b);
                         }

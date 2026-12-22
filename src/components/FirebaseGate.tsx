@@ -70,7 +70,7 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
     if (!file) return;
 
     if (file.size > 2 * 1024 * 1024) {
-      alert("Ukuran gambar logo tidak boleh melebihi 2MB!");
+      setAuthError("Ukuran gambar logo tidak boleh melebihi 2MB!");
       return;
     }
 
@@ -81,6 +81,7 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
         localStorage.setItem('laughdry_gate_logo', base64);
         setGateLogo(base64);
         setShowLogoControls(true);
+        setAuthError(null);
         window.dispatchEvent(new CustomEvent('laughdry_logo_changed', { detail: base64 }));
       }
     };
@@ -89,15 +90,14 @@ export default function FirebaseGate({ onSignedIn }: FirebaseGateProps) {
 
   const handleResetLogo = (e: React.MouseEvent) => {
     e.stopPropagation();
-    if (confirm("Reset logo kembali ke bawaan LaughDry?")) {
-      localStorage.removeItem('laughdry_gate_logo');
-      localStorage.removeItem('laughdry_gate_logo_scale');
-      setGateLogo(logoImg);
-      setLogoScale(1.0);
-      setShowLogoControls(false);
-      window.dispatchEvent(new CustomEvent('laughdry_logo_changed', { detail: logoImg }));
-      window.dispatchEvent(new CustomEvent('laughdry_logo_scale_changed', { detail: 1.0 }));
-    }
+    localStorage.removeItem('laughdry_gate_logo');
+    localStorage.removeItem('laughdry_gate_logo_scale');
+    setGateLogo(logoImg);
+    setLogoScale(1.0);
+    setShowLogoControls(false);
+    setSuccessMsg("Logo dikembalikan ke bawaan LaughDry.");
+    window.dispatchEvent(new CustomEvent('laughdry_logo_changed', { detail: logoImg }));
+    window.dispatchEvent(new CustomEvent('laughdry_logo_scale_changed', { detail: 1.0 }));
   };
 
   const [gateAccountType, setGateAccountType] = useState<'owner' | 'cashier'>('owner');

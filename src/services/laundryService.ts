@@ -289,17 +289,44 @@ export class LaundryService {
     const pageSize = Math.min(Math.max(1, options?.pageSize || 50), 100);
     try {
       const colRef = collection(db, parent, 'orders');
-      const constraints: any[] = [];
-      if (options?.branchId) {
-        constraints.push(where('branchId', '==', options.branchId));
+      let snapshot;
+      try {
+        const constraints: any[] = [];
+        if (options?.branchId) {
+          constraints.push(where('branchId', '==', options.branchId));
+        }
+        constraints.push(where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN]));
+        constraints.push(orderBy('createdAt', 'desc'));
+        if (options?.cursor) {
+          constraints.push(startAfter(options.cursor));
+        }
+        constraints.push(limit(pageSize));
+        snapshot = await getDocs(query(colRef, ...constraints));
+      } catch (err) {
+        console.warn("getCompletedOrdersPage with orderBy failed, falling back to unordered fetch:", err);
+        const fallbackQ = options?.branchId
+          ? query(
+              colRef,
+              where('branchId', '==', options.branchId),
+              where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN])
+            )
+          : query(colRef, where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN]));
+        snapshot = await getDocs(fallbackQ);
+        const fallbackOrders: Order[] = [];
+        snapshot.forEach((d: QueryDocumentSnapshot) => {
+          fallbackOrders.push(d.data() as Order);
+        });
+        fallbackOrders.sort((a, b) => {
+          const dateA = Date.parse(a.completedAt || a.updatedAt || a.createdAt || '') || 0;
+          const dateB = Date.parse(b.completedAt || b.updatedAt || b.createdAt || '') || 0;
+          return dateB - dateA;
+        });
+        return {
+          orders: fallbackOrders.slice(0, pageSize),
+          lastDoc: null,
+          hasMore: false,
+        };
       }
-      constraints.push(where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN]));
-      constraints.push(orderBy('createdAt', 'desc'));
-      if (options?.cursor) {
-        constraints.push(startAfter(options.cursor));
-      }
-      constraints.push(limit(pageSize));
-      const snapshot = await getDocs(query(colRef, ...constraints));
       const orders: Order[] = [];
       let lastDoc: QueryDocumentSnapshot | null = null;
       snapshot.forEach((d: QueryDocumentSnapshot) => {
@@ -314,6 +341,53 @@ export class LaundryService {
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, path);
       return { orders: [], lastDoc: null, hasMore: false };
+    }
+  }
+
+  /**
+   * Fetch recent completed/cancelled orders sorted by completedAt/updatedAt/createdAt desc,
+   * with an unordered fallback so composite-index delays never hide completed transactions.
+   */
+  static async getCompletedOrders(branchId?: string, maxLimit: number = 200): Promise<Order[]> {
+    const parent = getUserIdPath();
+    const path = `${parent}/orders`;
+    const safeLimit = Math.min(Math.max(1, maxLimit), 500);
+    try {
+      const colRef = collection(db, parent, 'orders');
+      let snapshot;
+      try {
+        const constraints: any[] = [];
+        if (branchId) {
+          constraints.push(where('branchId', '==', branchId));
+        }
+        constraints.push(where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN]));
+        constraints.push(orderBy('createdAt', 'desc'));
+        constraints.push(limit(safeLimit));
+        snapshot = await getDocs(query(colRef, ...constraints));
+      } catch (err) {
+        console.warn("getCompletedOrders with orderBy failed, falling back to unordered fetch:", err);
+        const fallbackQ = branchId
+          ? query(
+              colRef,
+              where('branchId', '==', branchId),
+              where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN])
+            )
+          : query(colRef, where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN]));
+        snapshot = await getDocs(fallbackQ);
+      }
+      const orders: Order[] = [];
+      snapshot.forEach((d: any) => {
+        orders.push(d.data() as Order);
+      });
+      orders.sort((a, b) => {
+        const dateA = Date.parse(a.completedAt || a.updatedAt || a.createdAt || '') || 0;
+        const dateB = Date.parse(b.completedAt || b.updatedAt || b.createdAt || '') || 0;
+        return dateB - dateA;
+      });
+      return orders.slice(0, safeLimit);
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, path);
+      return [];
     }
   }
 

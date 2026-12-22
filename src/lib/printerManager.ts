@@ -16,8 +16,14 @@ import { LaughDryDatabase } from '../data/mockDatabase';
 import { resolveMediaSource } from '../services/storageService';
 import {
   createReceiptDividerTracker,
+  formatReceiptDateTime,
+  formatReceiptRupiah,
+  getPaperColumns,
   getSafeDividerColumns,
   RECEIPT_DEFAULT_ELEMENTS,
+  resolvePaperSize,
+  toSafeThermalAscii,
+  wrapReceiptText,
 } from '../domain/receiptLayout';
 
 export interface PrinterDevice {
@@ -49,9 +55,9 @@ export const ESC_POS_COMMANDS = {
 type EscFontSize = 'normal' | 'double-width' | 'double-height' | 'large';
 
 function mapFontSizePxToEsc(px: number): EscFontSize {
-  if (px <= 10) return 'normal';
-  if (px <= 14) return 'double-height';
-  if (px <= 17) return 'double-width';
+  if (px <= 11) return 'normal';
+  if (px <= 15) return 'double-height';
+  if (px <= 19) return 'double-width';
   return 'large';
 }
 
@@ -176,9 +182,7 @@ function getOrderDiscountDetails(order: any): {
 }
 
 function formatSafeReceiptDate(raw: any): string {
-  const d = new Date(raw);
-  if (isNaN(d.getTime())) return '-';
-  return d.toLocaleString('id-ID', { dateStyle: 'short', timeStyle: 'short' });
+  return formatReceiptDateTime(raw);
 }
 
 // ─── Default elements (single source of truth dari domain/receiptLayout) ────
@@ -190,13 +194,13 @@ export class ESCPosGenerator {
   private maxColumns: number;
 
   constructor(paperSize: PaperSize = 58) {
-    this.paperSize = paperSize;
-    this.maxColumns = paperSize === 80 ? 48 : 32;
+    this.paperSize = resolvePaperSize(paperSize);
+    this.maxColumns = getPaperColumns(this.paperSize);
   }
 
   public setPaperSize(size: PaperSize) {
-    this.paperSize = size;
-    this.maxColumns = size === 80 ? 48 : 32;
+    this.paperSize = resolvePaperSize(size);
+    this.maxColumns = getPaperColumns(this.paperSize);
   }
 
   public getMaxColumns(): number { return this.maxColumns; }
@@ -256,23 +260,34 @@ export class ESCPosGenerator {
   }
 
   public keyValue(key: string, value: string): Uint8Array {
-    const spaces = this.maxColumns - key.length - value.length;
-    if (spaces <= 0) return this.stringToBytes(key.substring(0, this.maxColumns - value.length - 1) + ' ' + value + '\n');
-    return this.stringToBytes(key + ' '.repeat(spaces) + value + '\n');
+    const cleanKey = toSafeThermalAscii(key);
+    const cleanVal = toSafeThermalAscii(value);
+    const spaces = this.maxColumns - cleanKey.length - cleanVal.length;
+    if (spaces <= 0) {
+      const maxKeyLen = Math.max(4, this.maxColumns - cleanVal.length - 1);
+      return this.stringToBytes(cleanKey.substring(0, maxKeyLen) + ' ' + cleanVal + '\n');
+    }
+    return this.stringToBytes(cleanKey + ' '.repeat(spaces) + cleanVal + '\n');
   }
 
-  public itemRow(name: string, qty: string | number, price: number, subtotal: number): Uint8Array {
-    const fp  = `Rp${price.toLocaleString('id-ID')}`;
-    const fs  = `Rp${subtotal.toLocaleString('id-ID')}`;
-    const qxp = `${qty} x ${fp}`;
-    if (this.paperSize === 80) {
-      return this.stringToBytes(name.padEnd(24).substring(0, 24) + qxp.padStart(12).substring(0, 12) + fs.padStart(12).substring(0, 12) + '\n');
-    }
-    const line1 = this.stringToBytes(name.substring(0, this.maxColumns) + '\n');
-    const line2 = this.keyValue(qxp, fs);
-    const res = new Uint8Array(line1.length + line2.length);
-    res.set(line1, 0); res.set(line2, line1.length);
-    return res;
+  public itemRow(
+    name: string,
+    qty: string | number,
+    price: number,
+    subtotal: number,
+    unit: string = ''
+  ): Uint8Array {
+    const fp  = `Rp ${Math.round(Number(price) || 0).toLocaleString('id-ID')}`;
+    const fs  = `Rp ${Math.round(Number(subtotal) || 0).toLocaleString('id-ID')}`;
+    const unitLabel = unit ? ` ${unit.trim()}` : '';
+    const qxp = `${qty}${unitLabel} x @${fp}`;
+    const nameLines = wrapReceiptText(toSafeThermalAscii(name || 'Layanan'), this.maxColumns);
+    const bytes: number[] = [];
+    nameLines.forEach((nl) => {
+      bytes.push(...Array.from(this.stringToBytes(nl + '\n')));
+    });
+    bytes.push(...Array.from(this.keyValue(qxp, fs)));
+    return new Uint8Array(bytes);
   }
 
   public qrCode(data: string): Uint8Array {
@@ -440,9 +455,14 @@ export class PrinterManager {
     cashierName: string,
     printMode: 'full' | 'inti' = 'full'
   ): Promise<void> {
-    this.addLog(`📋 Cetak: ${order.invoiceNumber} (${printMode})`);
-    const gen     = this.escposGenerator;
+    const effectivePaperSize: PaperSize = settings?.paperSize !== undefined && settings?.paperSize !== null
+      ? resolvePaperSize(settings.paperSize)
+      : resolvePaperSize(this.paperSize);
+    this.paperSize = effectivePaperSize;
+    const gen = this.escposGenerator;
+    gen.setPaperSize(effectivePaperSize);
     const maxCols = gen.getMaxColumns();
+    this.addLog(`📋 Cetak: ${order.invoiceNumber} (${printMode}, ${effectivePaperSize}mm/${maxCols} kol)`);
     const buf: number[] = [];
     const add = (a: Uint8Array) => buf.push(...Array.from(a));
 
@@ -483,14 +503,25 @@ export class PrinterManager {
     const printEl = (id: string, content: string) => {
       if (!isVisible(id)) return;
       const el = getEl(id);
+      const escSize = mapFontSizePxToEsc(el.fontSize || 10);
+      const cols = (escSize === 'double-width' || escSize === 'large')
+        ? Math.max(12, Math.floor(maxCols / 2))
+        : maxCols;
       applyEl(el);
-      add(gen.stringToBytes(content + '\n'));
+      const safeLines = wrapReceiptText(toSafeThermalAscii(content), cols);
+      safeLines.forEach((line) => add(gen.stringToBytes(line + '\n')));
       resetEl(el);
     };
 
     const justify = (left: string, right: string, cols: number = maxCols): string => {
-      const sp = cols - left.length - right.length;
-      return sp <= 0 ? left + ' ' + right : left + ' '.repeat(sp) + right;
+      const l = toSafeThermalAscii(left);
+      const r = toSafeThermalAscii(right);
+      const sp = cols - l.length - r.length;
+      if (sp <= 0) {
+        const maxLeft = Math.max(4, cols - r.length - 1);
+        return l.substring(0, maxLeft) + ' ' + r;
+      }
+      return l + ' '.repeat(sp) + r;
     };
 
     const divider = createReceiptDividerTracker();
@@ -546,21 +577,29 @@ export class PrinterManager {
         // [FIX] Urutan: nama → alamat → telepon
         case 'outlet_name': {
           const headerName = (settings.customReceiptHeader || 'LAUGHDRY EXPRESS').toUpperCase();
+          const escSize = mapFontSizePxToEsc(el.fontSize || 10);
+          const headerCols = (escSize === 'double-width' || escSize === 'large')
+            ? Math.max(12, Math.floor(maxCols / 2))
+            : maxCols;
           applyEl(el);
-          headerName.split('\n').forEach((line: string) => {
-            if (line.trim()) add(gen.stringToBytes(line.trim() + '\n'));
+          wrapReceiptText(toSafeThermalAscii(headerName), headerCols).forEach((line) => {
+            add(gen.stringToBytes(line + '\n'));
           });
           resetEl(el);
 
           if (settings.branchAddress?.trim()) {
             add(gen.align('center'));
-            add(gen.stringToBytes(settings.branchAddress.trim() + '\n'));
+            wrapReceiptText(toSafeThermalAscii(settings.branchAddress.trim()), maxCols).forEach((line) => {
+              add(gen.stringToBytes(line + '\n'));
+            });
             add(gen.align('left'));
           }
 
           if (settings.showBranchPhone !== false && settings.branchPhone?.trim()) {
             add(gen.align('center'));
-            add(gen.stringToBytes(`TELP BRANCH: ${settings.branchPhone.trim()}\n`));
+            wrapReceiptText(`TELP BRANCH: ${toSafeThermalAscii(settings.branchPhone.trim())}`, maxCols).forEach((line) => {
+              add(gen.stringToBytes(line + '\n'));
+            });
             add(gen.align('left'));
           }
 
@@ -665,11 +704,12 @@ export class PrinterManager {
                 it.serviceName || it.name || 'Layanan',
                 it.billedQty ?? it.quantity ?? it.qty ?? 1,
                 Math.round(Number(it.price || 0)),
-                Math.round(Number(it.subtotal || it.amount || 0))
+                Math.round(Number(it.subtotal || it.amount || 0)),
+                it.unit || ''
               ));
             });
           } else {
-            add(gen.keyValue('Layanan Laundry', `Rp${Math.round(Number(order.totalAmount || 0)).toLocaleString('id-ID')}`));
+            add(gen.keyValue('Layanan Laundry', formatReceiptRupiah(order.totalAmount || 0)));
           }
           divider.markContent();
           break;
@@ -686,13 +726,13 @@ export class PrinterManager {
           if (lines.length > 0) {
             lines.forEach((d) => {
               const label = d.label.length > 18 ? d.label.substring(0, 18) : d.label;
-              add(gen.stringToBytes(justify(label, `-Rp${d.amount.toLocaleString('id-ID')}`) + '\n'));
+              add(gen.stringToBytes(justify(label, `-${formatReceiptRupiah(d.amount)}`) + '\n'));
             });
             if (lines.length > 1) {
-              add(gen.stringToBytes(justify('Total Diskon', `-Rp${totalDiscount.toLocaleString('id-ID')}`) + '\n'));
+              add(gen.stringToBytes(justify('Total Diskon', `-${formatReceiptRupiah(totalDiscount)}`) + '\n'));
             }
           } else {
-            add(gen.stringToBytes(justify('Total Diskon', `-Rp${totalDiscount.toLocaleString('id-ID')}`) + '\n'));
+            add(gen.stringToBytes(justify('Total Diskon', `-${formatReceiptRupiah(totalDiscount)}`) + '\n'));
           }
           resetEl(el);
           divider.markContent();
@@ -707,15 +747,15 @@ export class PrinterManager {
           const showPfx = el.showPrefix !== false;
 
           if (totalDiscount > 0) {
-            add(gen.stringToBytes(justify('SUBTOTAL', `Rp${subtotal.toLocaleString('id-ID')}`) + '\n'));
+            add(gen.stringToBytes(justify('SUBTOTAL:', formatReceiptRupiah(subtotal)) + '\n'));
             if (!hasDiscountEl) {
               if (lines.length > 0) {
                 lines.forEach((d) => {
                   const label = d.label.length > 18 ? d.label.substring(0, 18) : d.label;
-                  add(gen.stringToBytes(justify(label, `-Rp${d.amount.toLocaleString('id-ID')}`) + '\n'));
+                  add(gen.stringToBytes(justify(label, `-${formatReceiptRupiah(d.amount)}`) + '\n'));
                 });
               } else {
-                add(gen.stringToBytes(justify('Total Diskon', `-Rp${totalDiscount.toLocaleString('id-ID')}`) + '\n'));
+                add(gen.stringToBytes(justify('Total Diskon', `-${formatReceiptRupiah(totalDiscount)}`) + '\n'));
               }
             }
           }
@@ -724,30 +764,44 @@ export class PrinterManager {
           const totalCols = (totalEscSize === 'double-width' || totalEscSize === 'large')
             ? Math.max(12, Math.floor(maxCols / 2))
             : maxCols;
+          const totalValStr = formatReceiptRupiah(finalTotal);
           applyEl(el);
-          add(gen.stringToBytes(justify(showPfx ? 'TOTAL BIAYA' : 'TOTAL', `Rp${finalTotal.toLocaleString('id-ID')}`, totalCols) + '\n'));
+          if (showPfx) {
+            add(gen.stringToBytes(justify('TOTAL BIAYA:', totalValStr, totalCols) + '\n'));
+          } else {
+            add(gen.align(el.alignment || 'center'));
+            add(gen.stringToBytes(totalValStr + '\n'));
+          }
           resetEl(el);
 
+          const dpVal = Math.round(Number(order.paidAmount ?? order.downPaymentAmount ?? 0));
+          const remaining = Math.max(0, Math.round(Number(order.remainingAmount ?? (finalTotal - dpVal))));
           const paidStateText = order.paymentStatus === 'Lunas'
-            ? 'LUNAS (Rp0)'
+            ? 'LUNAS (Rp 0)'
             : order.paymentStatus === 'Bayar DP'
-              ? `DP (Sisa Rp${Math.max(0, Math.round(Number(order.remainingAmount ?? (finalTotal - Math.round(Number(order.paidAmount ?? order.downPaymentAmount ?? 0)))))).toLocaleString('id-ID')})`
-              : `BILL (Rp${finalTotal.toLocaleString('id-ID')})`;
-          add(gen.stringToBytes(justify(showPfx ? 'PAID STATE' : 'STATUS', paidStateText) + '\n'));
+              ? `DP (Sisa ${formatReceiptRupiah(remaining)})`
+              : `BILL (${formatReceiptRupiah(finalTotal)})`;
+          if (showPfx) {
+            add(gen.stringToBytes(justify('PAID STATE:', paidStateText) + '\n'));
+          } else {
+            add(gen.align(el.alignment || 'center'));
+            add(gen.stringToBytes(paidStateText + '\n'));
+            add(gen.align('left'));
+          }
 
           if (order.paymentStatus === 'Bayar DP') {
-            const dpVal = Math.round(Number(order.paidAmount ?? order.downPaymentAmount ?? 0));
-            const remaining = Math.max(0, Math.round(Number(order.remainingAmount ?? (finalTotal - dpVal))));
-            add(gen.stringToBytes(justify('Bayar DP', `Rp${dpVal.toLocaleString('id-ID')}`) + '\n'));
+            add(gen.stringToBytes(justify('BAYAR DP:', formatReceiptRupiah(dpVal)) + '\n'));
             add(gen.bold(true));
-            add(gen.stringToBytes(justify('SISA TAGIHAN', `Rp${remaining.toLocaleString('id-ID')}`) + '\n'));
+            add(gen.stringToBytes(justify('SISA TAGIHAN:', formatReceiptRupiah(remaining)) + '\n'));
             add(gen.bold(false));
           }
 
           if (settings.showNotesInReceipt !== false) {
-            const notesVal = (order.notes || '').trim();
+            const notesVal = toSafeThermalAscii((order.notes || '').trim());
             if (notesVal) {
-              add(gen.stringToBytes(`Notes: "${notesVal}"\n`));
+              wrapReceiptText(`Notes: "${notesVal}"`, maxCols).forEach((line) => {
+                add(gen.stringToBytes(line + '\n'));
+              });
             }
           }
 
@@ -762,7 +816,12 @@ export class PrinterManager {
           const pts    = order.pointsEarned ?? Math.floor((order.totalAmount || 0) / 10000);
           const showPfx = el.showPrefix !== false;
           applyEl(el);
-          add(gen.stringToBytes(justify(showPfx ? 'POIN MEMBER' : '', `+${pts} Poin`) + '\n'));
+          if (showPfx) {
+            add(gen.stringToBytes(justify('POIN MEMBER:', `+${pts} Poin`) + '\n'));
+          } else {
+            add(gen.align(el.alignment || 'center'));
+            add(gen.stringToBytes(`+${pts} Poin\n`));
+          }
           resetEl(el);
           divider.markContent();
           break;
@@ -773,9 +832,13 @@ export class PrinterManager {
           if (settings.showTermsInReceipt === false) break;
           emitDividerBefore('footer_terms');
           const footer = (settings.customReceiptFooter || 'TERIMA KASIH ATAS KUNJUNGAN ANDA!\nSIMPAN STRUK INI SEBAGAI BUKTI.').trim();
+          const fEsc = mapFontSizePxToEsc(el.fontSize || 10);
+          const fCols = (fEsc === 'double-width' || fEsc === 'large')
+            ? Math.max(12, Math.floor(maxCols / 2))
+            : maxCols;
           applyEl(el);
-          footer.split('\n').forEach((line: string) => {
-            if (line.trim()) add(gen.stringToBytes(line.trim() + '\n'));
+          wrapReceiptText(toSafeThermalAscii(footer), fCols).forEach((line) => {
+            add(gen.stringToBytes(line + '\n'));
           });
           resetEl(el);
           divider.markContent();
@@ -830,8 +893,8 @@ export class PrinterManager {
             if (el.showPrefix !== false) {
               add(gen.stringToBytes('PESAN WA CRM / NOTA:\n'));
             }
-            waText.split('\n').forEach((line: string) => {
-              if (line.trim()) add(gen.stringToBytes(line.trim() + '\n'));
+            wrapReceiptText(toSafeThermalAscii(waText), maxCols).forEach((line) => {
+              add(gen.stringToBytes(line + '\n'));
             });
             resetEl(el);
             divider.markContent();
@@ -848,7 +911,9 @@ export class PrinterManager {
       emitDividerBefore('promo_footer');
       add(gen.align('center'));
       add(gen.bold(true));
-      add(gen.stringToBytes(`PROMO: ${settings.customReceiptPromo.trim()}\n`));
+      wrapReceiptText(`PROMO: ${toSafeThermalAscii(settings.customReceiptPromo.trim())}`, maxCols).forEach((line) => {
+        add(gen.stringToBytes(line + '\n'));
+      });
       add(gen.bold(false));
       add(gen.align('left'));
       divider.markContent();

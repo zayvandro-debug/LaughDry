@@ -38,6 +38,7 @@ import {
   onSnapshot,
   query,
   where,
+  orderBy,
   limit,
   waitForAuthReady,
   type QueryDocumentSnapshot,
@@ -49,6 +50,7 @@ import {
   sanitizeSettingsForFirestore,
 } from '../services/storageService';
 import {
+  buildInvoiceTrackingUrl,
   buildTokenTrackingUrl,
   deleteTrackingSnapshot,
   generateTrackingToken,
@@ -153,6 +155,7 @@ const INITIAL_SETTINGS: SystemSettings = {
   carrierBagDiscountPercent: 5,
   minKiloanBillingKg: 3,
   bluetoothPrinterAddress: 'CC:3F:1D:9B:D2:4E (Thermal POS-58)',
+  paperSize: 58,
   branchPhone: '0812-3456-7890',
   vercelTrackingUrl: 'https://laughdry-steel.vercel.app',
   accentColor: '#3b82f6', // Default brand blue
@@ -283,8 +286,13 @@ export class LaughDryDatabase {
     const deleteIds = new Set<string>();
     for (const p of this.getPendingSyncs()) {
       if (p.type !== type || !p.payloadId) continue;
-      if (p.action === 'delete') deleteIds.add(p.payloadId);
-      else saveIds.add(p.payloadId);
+      if (p.action === 'delete') {
+        // Ignore legacy/accidental order deletes that were not explicitly triggered by deleteOrdersByIds
+        if (type === 'order' && !p.explicitDelete) continue;
+        deleteIds.add(p.payloadId);
+      } else {
+        saveIds.add(p.payloadId);
+      }
     }
     return { saveIds, deleteIds };
   }
@@ -382,7 +390,7 @@ export class LaughDryDatabase {
       if (page.orders.length > 0) {
         const current = this.getOrders();
         const { saveIds, deleteIds } = this.getPendingIdsForType('order');
-        const migrated = page.orders.filter((o) => this.isValidOrder(o)).map((o) => migrateOrderToV2(o));
+        const migrated = page.orders.map((o) => migrateOrderToV2(o)).filter((o) => this.isValidOrder(o));
         const merged = mergeRecordsByUpdatedAt(migrated, current, saveIds, deleteIds);
         merged.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
         this.saveKey('orders', merged);
@@ -397,6 +405,43 @@ export class LaughDryDatabase {
     }
   }
 
+  public static async loadCompletedOrders(maxLimit: number = 200): Promise<Order[]> {
+    if (this.isFirebaseQuotaExceeded()) {
+      return this.getOrders().filter(
+        (o) => o.status === OrderStatus.SELESAI || o.status === OrderStatus.DIBATALKAN
+      );
+    }
+    const branchId = this.resolveActiveBranchScope();
+    if (this.isBranchScopeMissingForCashier(branchId)) {
+      return [];
+    }
+    try {
+      const completedRemote = await LaundryService.getCompletedOrders(branchId, maxLimit);
+      const validCompleted = completedRemote
+        .map((o) => migrateOrderToV2(o))
+        .filter((o) => this.isValidOrder(o));
+      if (validCompleted.length > 0) {
+        const current = this.getOrders();
+        const { saveIds, deleteIds } = this.getPendingIdsForType('order');
+        const merged = mergeRecordsByUpdatedAt(validCompleted, current, saveIds, deleteIds);
+        merged.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+        if (this.hasListChanged(current, merged)) {
+          this.saveKey('orders', merged);
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('laughdry_orders_updated'));
+            window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
+          }
+        }
+      }
+      return validCompleted;
+    } catch (err) {
+      SyncMonitorService.recordError('sync.completedOrders', err);
+      return this.getOrders().filter(
+        (o) => o.status === OrderStatus.SELESAI || o.status === OrderStatus.DIBATALKAN
+      );
+    }
+  }
+
   public static async loadDeletedOrders(maxLimit: number = 200): Promise<Order[]> {
     if (this.isFirebaseQuotaExceeded()) {
       return this.getOrders().filter((o) => o.status === OrderStatus.DIHAPUS);
@@ -408,8 +453,8 @@ export class LaughDryDatabase {
     try {
       const deletedRemote = await LaundryService.getDeletedOrders(branchId, maxLimit);
       const validDeleted = deletedRemote
-        .filter((o) => this.isValidOrder(o))
-        .map((o) => migrateOrderToV2(o));
+        .map((o) => migrateOrderToV2(o))
+        .filter((o) => this.isValidOrder(o));
       if (validDeleted.length > 0) {
         const current = this.getOrders();
         const { saveIds, deleteIds } = this.getPendingIdsForType('order');
@@ -493,7 +538,7 @@ export class LaughDryDatabase {
     return sharedDbId || auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid') || '';
   }
 
-  private static syncOrderTrackingSnapshot(order: Order): void {
+  public static syncOrderTrackingSnapshot(order: Order): void {
     const ownerUid = this.getEffectiveTenantOwnerUid();
     if (!ownerUid || ownerUid.startsWith('offline_')) return;
 
@@ -547,6 +592,11 @@ export class LaughDryDatabase {
       return buildTokenTrackingUrl(matchedOrder.trackingToken!, baseUrl);
     }
 
+    const fallbackInvoice = (matchedOrder?.invoiceNumber || invoiceNumber || '').trim();
+    if (fallbackInvoice) {
+      return buildInvoiceTrackingUrl(fallbackInvoice, baseUrl);
+    }
+
     return baseUrl;
   }
 
@@ -564,8 +614,10 @@ export class LaughDryDatabase {
     return !!(c && typeof c === 'object' && c.id && c.name && c.phone);
   }
   public static isValidOrder(o: any): boolean {
+    if (!o || typeof o !== 'object') return false;
     const hasItems = Array.isArray(o.items) || Array.isArray(o.services);
-    return !!(o && typeof o === 'object' && o.id && o.invoiceNumber && o.customerId && o.customerName && hasItems && typeof o.totalAmount === 'number' && o.status);
+    const hasAmount = typeof o.totalAmount === 'number' || typeof o.total === 'number' || !Number.isNaN(Number(o.totalAmount ?? o.total));
+    return !!(o.id && o.invoiceNumber && o.customerName && hasItems && hasAmount && o.status);
   }
   public static isValidExpense(e: any): boolean {
     return !!(e && typeof e === 'object' && e.id && e.description && e.category && typeof e.amount === 'number' && e.branchId);
@@ -738,9 +790,13 @@ export class LaughDryDatabase {
       let syncedOrders: Order[] = [];
       if (!missingBranchScope) {
         try {
-          const [activeOrders, completedPage, deletedOrders] = await Promise.all([
+          const [activeOrders, completedPage, recentCompletedOrders, deletedOrders] = await Promise.all([
             LaundryService.getActiveOrders(branchScope),
             LaundryService.getCompletedOrdersPage({ branchId: branchScope, pageSize: 50 }),
+            LaundryService.getCompletedOrders(branchScope, 200).catch((err) => {
+              SyncMonitorService.recordError('sync.completedOrders', err);
+              return [] as Order[];
+            }),
             LaundryService.getDeletedOrders(branchScope, 200).catch((err) => {
               SyncMonitorService.recordError('sync.deletedOrders', err);
               return [] as Order[];
@@ -749,9 +805,9 @@ export class LaughDryDatabase {
           this.completedCursor = completedPage.lastDoc;
           this.completedHasMore = completedPage.hasMore;
 
-          const remoteCombined = [...activeOrders, ...completedPage.orders, ...deletedOrders]
-            .filter(o => this.isValidOrder(o))
-            .map(o => migrateOrderToV2(o));
+          const remoteCombined = [...activeOrders, ...completedPage.orders, ...recentCompletedOrders, ...deletedOrders]
+            .map(o => migrateOrderToV2(o))
+            .filter(o => this.isValidOrder(o));
 
           const { saveIds, deleteIds } = this.getPendingIdsForType('order');
           const mergedOrders = mergeRecordsByUpdatedAt(
@@ -951,21 +1007,33 @@ export class LaughDryDatabase {
 
   public static savePerfumes(data: any[]) {
     const previous = this.getPerfumes();
-    this.saveKey('perfumes', data);
-    
-    // Differential Sync using QueueSync for network recovery
+    const prevMap = new Map<string, any>();
+    previous.forEach((p) => { if (p?.id) prevMap.set(p.id, p); });
+
+    const mergedMap = new Map<string, any>(prevMap);
+    const changedItems: any[] = [];
     data.forEach(item => {
-      const prevItem = previous.find(p => p.id === item.id);
+      if (!item?.id) return;
+      const prevItem = prevMap.get(item.id);
+      mergedMap.set(item.id, item);
       if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(item)) {
-        this.queueSync('parfume' as any, 'save', item.id, item);
+        changedItems.push(item);
       }
     });
-    previous.forEach(prevItem => {
-      const exists = data.some(d => d.id === prevItem.id);
-      if (!exists) {
-        this.queueSync('parfume' as any, 'delete', prevItem.id, null);
-      }
+
+    this.saveKey('perfumes', Array.from(mergedMap.values()));
+    changedItems.forEach(item => {
+      this.queueSync('parfume' as any, 'save', item.id, item);
     });
+  }
+
+  public static deletePerfumeById(id: string) {
+    if (!id) return;
+    const previous = this.getPerfumes();
+    const remaining = previous.filter(p => p.id !== id);
+    if (remaining.length === previous.length) return;
+    this.saveKey('perfumes', remaining);
+    this.queueSync('parfume' as any, 'delete', id, null, { explicitDelete: true });
   }
 
   public static getUsers(): User[] {
@@ -974,21 +1042,33 @@ export class LaughDryDatabase {
   public static saveUsers(data: User[]) {
     const cleanData = sanitizeUserListForStorage(data);
     const previous = this.getUsers();
-    this.saveKey('users', cleanData);
+    const prevMap = new Map<string, User>();
+    previous.forEach((p) => { if (p?.id) prevMap.set(p.id, p); });
 
-    // Differential Sync using QueueSync for network recovery
+    const mergedMap = new Map<string, User>(prevMap);
+    const changedItems: User[] = [];
     cleanData.forEach(item => {
-      const prevItem = previous.find(p => p.id === item.id);
+      if (!item?.id) return;
+      const prevItem = prevMap.get(item.id);
+      mergedMap.set(item.id, item);
       if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(item)) {
-        this.queueSync('user', 'save', item.id, item);
+        changedItems.push(item);
       }
     });
-    previous.forEach(prevItem => {
-      const exists = cleanData.some(d => d.id === prevItem.id);
-      if (!exists) {
-        this.queueSync('user', 'delete', prevItem.id, null);
-      }
+
+    this.saveKey('users', Array.from(mergedMap.values()));
+    changedItems.forEach(item => {
+      this.queueSync('user', 'save', item.id, item);
     });
+  }
+
+  public static deleteUserById(id: string) {
+    if (!id || id === 'usr-1') return;
+    const previous = this.getUsers();
+    const remaining = previous.filter(u => u.id !== id);
+    if (remaining.length === previous.length) return;
+    this.saveKey('users', remaining);
+    this.queueSync('user', 'delete', id, null, { explicitDelete: true });
   }
 
   private static isPermissionDeniedError(err: any): boolean {
@@ -1049,7 +1129,8 @@ export class LaughDryDatabase {
     type: string,
     action: 'save' | 'delete',
     payloadId: string,
-    payload: any
+    payload: any,
+    options?: { explicitDelete?: boolean }
   ): void {
     const pending = this.getPendingSyncs();
     const filtered = pending.filter(item => !(item.type === type && item.payloadId === payloadId && item.action === action));
@@ -1063,6 +1144,7 @@ export class LaughDryDatabase {
       branchId: payload?.branchId || this.resolveActiveBranchScope() || undefined,
       actorRole: this.isAuthoritativeCashierSession() ? 'karyawan' : 'owner',
       timestamp: Date.now(),
+      ...(options?.explicitDelete ? { explicitDelete: true } : {}),
     };
     const nextPending = [...filtered, newItem];
     this.saveKey('pending_syncs', nextPending);
@@ -1095,7 +1177,13 @@ export class LaughDryDatabase {
     const currentOwnerUid = this.getCurrentTenantOwnerUid();
     const toRetry: any[] = [];
     const stillBlocked: any[] = [];
+    let droppedLegacyOrderDeletes = false;
     for (const item of blocked) {
+      // Never auto-requeue legacy/accidental order hard-deletes when Owner logs in
+      if (item.type === 'order' && item.action === 'delete' && !item.explicitDelete) {
+        droppedLegacyOrderDeletes = true;
+        continue;
+      }
       if (!item.ownerUid || !currentOwnerUid || item.ownerUid === currentOwnerUid) {
         const { blockedAt: _a, blockedReason: _r, ...clean } = item;
         toRetry.push(clean);
@@ -1103,7 +1191,7 @@ export class LaughDryDatabase {
         stillBlocked.push(item);
       }
     }
-    if (toRetry.length > 0) {
+    if (toRetry.length > 0 || droppedLegacyOrderDeletes) {
       const pending = this.getPendingSyncs();
       this.saveKey('pending_syncs', [...pending, ...toRetry]);
       this.saveKey('blocked_syncs', stillBlocked);
@@ -1117,7 +1205,8 @@ export class LaughDryDatabase {
     type: 'order' | 'customer' | 'expense' | 'attendance' | 'branch' | 'service' | 'settings' | 'user' | 'parfume',
     action: 'save' | 'delete',
     payloadId: string,
-    payload: any
+    payload: any,
+    options?: { explicitDelete?: boolean }
   ): Promise<void> {
     if (import.meta.env.DEV && localStorage.getItem('laughdry_firebase_disabled') === 'true') {
       return;
@@ -1127,7 +1216,7 @@ export class LaughDryDatabase {
 
     const uid = auth.currentUser?.uid || localStorage.getItem('laughdry_firebase_uid');
     if (!uid || uid === 'default') {
-      this.enqueuePendingItem(type, action, payloadId, payload);
+      this.enqueuePendingItem(type, action, payloadId, payload, options);
       return;
     }
 
@@ -1138,6 +1227,7 @@ export class LaughDryDatabase {
       payload,
       ownerUid: this.getCurrentTenantOwnerUid(),
       branchId: payload?.branchId || this.resolveActiveBranchScope() || undefined,
+      ...(options?.explicitDelete ? { explicitDelete: true } : {}),
     };
 
     if (!this.isPendingSyncAllowedForCurrentSession(candidateItem)) {
@@ -1162,7 +1252,7 @@ export class LaughDryDatabase {
       console.warn(`Direct write failed for ${type} ${payloadId}, queuing for offline sync...`, err);
     }
 
-    this.enqueuePendingItem(type, action, payloadId, payload);
+    this.enqueuePendingItem(type, action, payloadId, payload, options);
   }
 
   private static async executeSync(
@@ -1216,6 +1306,11 @@ export class LaughDryDatabase {
     let successCount = 0;
     
     for (const item of pending) {
+      // Discard stale/accidental order hard-deletes that were queued implicitly by old saveOrders()
+      if (item.type === 'order' && item.action === 'delete' && !item.explicitDelete) {
+        console.warn(`[processPendingSyncs] Membatalkan antrean hapus otomatis lama untuk order (${item.payloadId}) demi keamanan data.`);
+        continue;
+      }
       // Skip items belonging to a different owner/branch or requiring owner privileges
       // without deleting them so they can still sync when the authorized user signs in.
       if (!this.isPendingSyncAllowedForCurrentSession(item)) {
@@ -1272,55 +1367,100 @@ export class LaughDryDatabase {
   public static getBranches(): Branch[] { return this.loadKey('branches', INITIAL_BRANCHES); }
   public static saveBranches(data: Branch[]) { 
     const previous = this.getBranches();
-    this.saveKey('branches', data); 
-    
-    // Differential Sync using QueueSync for network recovery
+    const prevMap = new Map<string, Branch>();
+    previous.forEach((p) => { if (p?.id) prevMap.set(p.id, p); });
+
+    const mergedMap = new Map<string, Branch>(prevMap);
+    const changedItems: Branch[] = [];
     data.forEach(item => {
-      const prevItem = previous.find(p => p.id === item.id);
+      if (!item?.id) return;
+      const prevItem = prevMap.get(item.id);
+      mergedMap.set(item.id, item);
       if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(item)) {
-        this.queueSync('branch', 'save', item.id, item);
+        changedItems.push(item);
       }
     });
-    previous.forEach(prevItem => {
-      const exists = data.some(d => d.id === prevItem.id);
-      if (!exists) {
-        this.queueSync('branch', 'delete', prevItem.id, null);
-      }
+
+    this.saveKey('branches', Array.from(mergedMap.values())); 
+    changedItems.forEach(item => {
+      this.queueSync('branch', 'save', item.id, item);
     });
+  }
+
+  public static deleteBranchById(id: string) {
+    if (!id) return;
+    const previous = this.getBranches();
+    const remaining = previous.filter(b => b.id !== id);
+    if (remaining.length === previous.length) return;
+    this.saveKey('branches', remaining);
+    this.queueSync('branch', 'delete', id, null, { explicitDelete: true });
   }
 
   public static getServices(): Service[] { return this.loadKey('services', INITIAL_SERVICES); }
   public static saveServices(data: Service[]) { 
     const previous = this.getServices();
-    this.saveKey('services', data); 
-    
-    // Differential Sync using QueueSync for network recovery
+    const prevMap = new Map<string, Service>();
+    previous.forEach((p) => { if (p?.id) prevMap.set(p.id, p); });
+
+    const mergedMap = new Map<string, Service>(prevMap);
+    const changedItems: Service[] = [];
     data.forEach(item => {
-      const prevItem = previous.find(p => p.id === item.id);
+      if (!item?.id) return;
+      const prevItem = prevMap.get(item.id);
+      mergedMap.set(item.id, item);
       if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(item)) {
-        this.queueSync('service', 'save', item.id, item);
+        changedItems.push(item);
       }
     });
-    previous.forEach(prevItem => {
-      const exists = data.some(d => d.id === prevItem.id);
-      if (!exists) {
-        this.queueSync('service', 'delete', prevItem.id, null);
-      }
+
+    this.saveKey('services', Array.from(mergedMap.values())); 
+    changedItems.forEach(item => {
+      this.queueSync('service', 'save', item.id, item);
     });
+  }
+
+  public static deleteServiceById(id: string) {
+    if (!id) return;
+    const previous = this.getServices();
+    const remaining = previous.filter(s => s.id !== id);
+    if (remaining.length === previous.length) return;
+    this.saveKey('services', remaining);
+    this.queueSync('service', 'delete', id, null, { explicitDelete: true });
   }
 
   public static getCustomers(): Customer[] { return this.loadKey('customers', INITIAL_CUSTOMERS); }
   public static saveCustomers(data: Customer[]) { 
     const previous = this.getCustomers();
-    // Ensure all loyaltyPoints are valid numeric values before saving to Database
-    const validatedData = data.map(c => {
-      const parsedPoints = Number(c.loyaltyPoints);
-      return {
-        ...c,
-        loyaltyPoints: isNaN(parsedPoints) ? 0 : parsedPoints
-      };
+    const prevMap = new Map<string, Customer>();
+    previous.forEach((p) => { if (p?.id) prevMap.set(p.id, p); });
+
+    // Ensure all loyaltyPoints and depositBalance are valid numeric values before saving
+    const validatedData = data
+      .filter((c) => c && c.id)
+      .map(c => {
+        const parsedPoints = Number(c.loyaltyPoints);
+        const parsedDeposit = Number(c.depositBalance);
+        return {
+          ...c,
+          name: c.name || '',
+          phone: c.phone || '',
+          loyaltyPoints: Number.isFinite(parsedPoints) ? parsedPoints : 0,
+          depositBalance: Number.isFinite(parsedDeposit) ? Math.round(parsedDeposit) : 0,
+        };
+      });
+
+    // Upsert/merge ONLY — never silently delete customers missing from a stale React snapshot
+    const mergedMap = new Map<string, Customer>(prevMap);
+    const changedItems: Customer[] = [];
+    validatedData.forEach(item => {
+      const prevItem = prevMap.get(item.id);
+      mergedMap.set(item.id, item);
+      if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(item)) {
+        changedItems.push(item);
+      }
     });
-    this.saveKey('customers', validatedData); 
+
+    this.saveKey('customers', Array.from(mergedMap.values())); 
     
     // Auto-update phone & name ONLY on accessible active orders so cashiers never trigger cross-branch permission errors
     const isCashierSession = this.isAuthoritativeCashierSession();
@@ -1337,7 +1477,7 @@ export class LaughDryDatabase {
           if (cashierBranchScope && order.branchId && order.branchId !== cashierBranchScope) {
             return order;
           }
-          const matchCustomer = data.find(c => c.id === order.customerId);
+          const matchCustomer = validatedData.find(c => c.id === order.customerId);
           if (matchCustomer) {
             const isTransactionActive = order.status !== OrderStatus.SELESAI;
             if (isTransactionActive && (order.customerPhone !== matchCustomer.phone || order.customerName !== matchCustomer.name)) {
@@ -1355,63 +1495,94 @@ export class LaughDryDatabase {
       : currentOrders;
 
     if (ordersUpdated) {
-      // Save updated orders so they synchronise automatically to Firestore too!
       this.saveOrders(updatedOrders);
-      // Dispatch custom event to notify React components to reload orders list
       window.dispatchEvent(new Event('laughdry_orders_updated'));
     }
     
-    // Differential Sync using QueueSync for network recovery
-    data.forEach(item => {
-      const prevItem = previous.find(p => p.id === item.id);
-      if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(item)) {
-        this.queueSync('customer', 'save', item.id, item);
-      }
-    });
-    previous.forEach(prevItem => {
-      const exists = data.some(d => d.id === prevItem.id);
-      if (!exists) {
-        this.queueSync('customer', 'delete', prevItem.id, null);
-      }
+    changedItems.forEach(item => {
+      this.queueSync('customer', 'save', item.id, item);
     });
   }
 
+  public static deleteCustomerById(id: string) {
+    if (!id) return;
+    const previous = this.getCustomers();
+    const remaining = previous.filter(c => c.id !== id);
+    if (remaining.length === previous.length) return;
+    this.saveKey('customers', remaining);
+    this.queueSync('customer', 'delete', id, null, { explicitDelete: true });
+  }
+
   public static getOrders(): Order[] { return this.loadKey('orders', INITIAL_ORDERS); }
-  public static saveOrders(data: Order[]) { 
+  public static saveOrders(data: Order[]) {
     const previous = this.getOrders();
-    const normalizedData = data.map((item) =>
+    const prevMap = new Map<string, Order>();
+    previous.forEach((p) => {
+      if (p && p.id) prevMap.set(p.id, p);
+    });
+
+    const normalizedIncoming = data.map((item) =>
       isValidTrackingToken(item.trackingToken)
         ? item
         : { ...item, trackingToken: generateTrackingToken() }
     );
-    this.saveKey('orders', normalizedData); 
-    
+
+    // Upsert/merge ONLY — never wipe or hard-delete orders missing from a stale React state snapshot!
+    const mergedMap = new Map<string, Order>(prevMap);
+    const changedItems: Order[] = [];
+    normalizedIncoming.forEach((item) => {
+      if (!item || !item.id) return;
+      const prevItem = prevMap.get(item.id);
+      mergedMap.set(item.id, item);
+      if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(item)) {
+        changedItems.push(item);
+      }
+    });
+
+    const mergedList = Array.from(mergedMap.values()).sort(
+      (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+    );
+    this.saveKey('orders', mergedList);
+
     // Dispatch event so UI components re-render immediately with new local data
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('laughdry_orders_updated'));
     }
 
-    normalizedData.forEach(item => {
-      const prevItem = previous.find(p => p.id === item.id);
-      if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(item)) {
-        const itemForSync = (item as any).items && !(item as any).services 
-          ? { ...item, services: (item as any).items }
-          : item;
-        this.queueSync('order', 'save', item.id, itemForSync).catch(err => {
-          console.warn(`[saveOrders] queueSync gagal untuk order ${item.id}:`, err);
-        });
-        this.syncOrderTrackingSnapshot(item);
-      }
+    changedItems.forEach((item) => {
+      const itemForSync = (item as any).items && !(item as any).services
+        ? { ...item, services: (item as any).items }
+        : item;
+      this.queueSync('order', 'save', item.id, itemForSync).catch((err) => {
+        console.warn(`[saveOrders] queueSync gagal untuk order ${item.id}:`, err);
+      });
+      this.syncOrderTrackingSnapshot(item);
     });
-    previous.forEach(prevItem => {
-      const exists = normalizedData.some(d => d.id === prevItem.id);
-      if (!exists) {
-        this.queueSync('order', 'delete', prevItem.id, null).catch(err => {
-          console.warn(`[saveOrders] queueSync delete gagal untuk order ${prevItem.id}:`, err);
-        });
-        if (isValidTrackingToken(prevItem.trackingToken)) {
-          deleteTrackingSnapshot(prevItem.trackingToken);
-        }
+  }
+
+  /**
+   * Explicit hard-delete helper for Owner-only bulk cleanup actions.
+   * Separated from saveOrders() so stale UI arrays can never trigger accidental Firestore deletes.
+   */
+  public static deleteOrdersByIds(orderIds: string[]): void {
+    const idSet = new Set(orderIds.filter(Boolean));
+    if (idSet.size === 0) return;
+
+    const previous = this.getOrders();
+    const removed = previous.filter((o) => idSet.has(o.id));
+    const remaining = previous.filter((o) => !idSet.has(o.id));
+    this.saveKey('orders', remaining);
+
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('laughdry_orders_updated'));
+    }
+
+    removed.forEach((prevItem) => {
+      this.queueSync('order', 'delete', prevItem.id, null, { explicitDelete: true }).catch((err) => {
+        console.warn(`[deleteOrdersByIds] queueSync delete gagal untuk order ${prevItem.id}:`, err);
+      });
+      if (isValidTrackingToken(prevItem.trackingToken)) {
+        deleteTrackingSnapshot(prevItem.trackingToken);
       }
     });
   }
@@ -1419,21 +1590,33 @@ export class LaughDryDatabase {
   public static getExpenses(): Expense[] { return this.loadKey('expenses', INITIAL_EXPENSES); }
   public static saveExpenses(data: Expense[]) { 
     const previous = this.getExpenses();
-    this.saveKey('expenses', data); 
-    
-    // Differential Sync using QueueSync for network recovery
+    const prevMap = new Map<string, Expense>();
+    previous.forEach((p) => { if (p?.id) prevMap.set(p.id, p); });
+
+    const mergedMap = new Map<string, Expense>(prevMap);
+    const changedItems: Expense[] = [];
     data.forEach(item => {
-      const prevItem = previous.find(p => p.id === item.id);
+      if (!item?.id) return;
+      const prevItem = prevMap.get(item.id);
+      mergedMap.set(item.id, item);
       if (!prevItem || JSON.stringify(prevItem) !== JSON.stringify(item)) {
-        this.queueSync('expense', 'save', item.id, item);
+        changedItems.push(item);
       }
     });
-    previous.forEach(prevItem => {
-      const exists = data.some(d => d.id === prevItem.id);
-      if (!exists) {
-        this.queueSync('expense', 'delete', prevItem.id, null);
-      }
+
+    this.saveKey('expenses', Array.from(mergedMap.values())); 
+    changedItems.forEach(item => {
+      this.queueSync('expense', 'save', item.id, item);
     });
+  }
+
+  public static deleteExpenseById(id: string) {
+    if (!id) return;
+    const previous = this.getExpenses();
+    const remaining = previous.filter(e => e.id !== id);
+    if (remaining.length === previous.length) return;
+    this.saveKey('expenses', remaining);
+    this.queueSync('expense', 'delete', id, null, { explicitDelete: true });
   }
 
   public static getDeposits(): DepositMutation[] { return this.loadKey('deposits', INITIAL_DEPOSITS); }
@@ -1514,6 +1697,7 @@ export class LaughDryDatabase {
 
   public static getSettings(): SystemSettings {
     const settings = this.loadKey<SystemSettings>('settings', { ...INITIAL_SETTINGS });
+    settings.paperSize = Number(settings.paperSize) === 80 ? 80 : 58;
 
     if (settings.logoUrl && settings.logoUrl.includes('unsplash')) {
       settings.logoUrl = '';
@@ -2202,30 +2386,17 @@ export class LaughDryDatabase {
         });
         this.unsubscribes.push(unsubOrders);
 
-        // 1b. Realtime listener khusus Riwayat Transaksi Dihapus (bounded limit 200)
-        // agar data terhapus tidak pernah hilang dari UI maupun antar perangkat.
-        const deletedOrdersQuery = cashierBranchScope
-          ? query(
-              collection(db, parent, 'orders'),
-              where('branchId', '==', cashierBranchScope),
-              where('status', '==', OrderStatus.DIHAPUS),
-              limit(200)
-            )
-          : query(
-              collection(db, parent, 'orders'),
-              where('status', '==', OrderStatus.DIHAPUS),
-              limit(200)
-            );
-        const unsubDeletedOrders = this.safeOnSnapshot(deletedOrdersQuery, (snapshot) => {
+        const mockOrderIds = ['ord-1001', 'ord-1002', 'ord-1003', 'ord-1004', 'ord-1005'];
+
+        const handleOrderWindowSnapshot = (snapshot: any) => {
           const list: Order[] = [];
           snapshot.forEach((docSnap: any) => {
             list.push(migrateOrderToV2(docSnap.data() as Order));
           });
-          const mockOrderIds = ['ord-1001', 'ord-1002', 'ord-1003', 'ord-1004', 'ord-1005'];
-          const deletedRemote = list.filter(o => !mockOrderIds.includes(o.id) && this.isValidOrder(o));
+          const validRemote = list.filter(o => !mockOrderIds.includes(o.id) && this.isValidOrder(o));
           const currentLocal = this.loadKey<Order[]>('orders', []);
           const { saveIds, deleteIds } = this.getPendingIdsForType('order');
-          const mergedList = mergeRecordsByUpdatedAt(deletedRemote, currentLocal, saveIds, deleteIds)
+          const mergedList = mergeRecordsByUpdatedAt(validRemote, currentLocal, saveIds, deleteIds)
             .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
 
           if (this.hasListChanged(currentLocal, mergedList)) {
@@ -2234,10 +2405,89 @@ export class LaughDryDatabase {
             window.dispatchEvent(new CustomEvent('laughdry_data_changed'));
             window.dispatchEvent(new CustomEvent('laughdry_db_synced'));
           }
-        }, (error) => {
+        };
+
+        const isIndexError = (error: any): boolean => {
+          const code = String(error?.code || '').toLowerCase();
+          const msg = String(error?.message || '').toLowerCase();
+          return code === 'failed-precondition' || msg.includes('index');
+        };
+
+        // 1b. Realtime listener khusus Riwayat Transaksi Dihapus (ordered newest-first, fallback unordered tanpa memotong data baru)
+        const deletedOrdersOrderedQuery = cashierBranchScope
+          ? query(
+              collection(db, parent, 'orders'),
+              where('branchId', '==', cashierBranchScope),
+              where('status', '==', OrderStatus.DIHAPUS),
+              orderBy('createdAt', 'desc'),
+              limit(200)
+            )
+          : query(
+              collection(db, parent, 'orders'),
+              where('status', '==', OrderStatus.DIHAPUS),
+              orderBy('createdAt', 'desc'),
+              limit(200)
+            );
+        const deletedOrdersFallbackQuery = cashierBranchScope
+          ? query(
+              collection(db, parent, 'orders'),
+              where('branchId', '==', cashierBranchScope),
+              where('status', '==', OrderStatus.DIHAPUS)
+            )
+          : query(
+              collection(db, parent, 'orders'),
+              where('status', '==', OrderStatus.DIHAPUS)
+            );
+        const unsubDeletedOrders = this.safeOnSnapshot(deletedOrdersOrderedQuery, handleOrderWindowSnapshot, (error) => {
+          if (isIndexError(error)) {
+            console.warn('[realtime deleted_orders] Index belum tersedia, beralih ke listener tanpa orderBy.');
+            const fallbackUnsub = this.safeOnSnapshot(deletedOrdersFallbackQuery, handleOrderWindowSnapshot, (fallbackErr) => {
+              this.handleRealtimeError(fallbackErr, "deleted_orders");
+            });
+            this.unsubscribes.push(fallbackUnsub);
+            return;
+          }
           this.handleRealtimeError(error, "deleted_orders");
         });
         this.unsubscribes.push(unsubDeletedOrders);
+
+        // 1c. Realtime listener khusus Transaksi Selesai & Dibatalkan (ordered newest-first, fallback unordered tanpa memotong data baru)
+        const completedOrdersOrderedQuery = cashierBranchScope
+          ? query(
+              collection(db, parent, 'orders'),
+              where('branchId', '==', cashierBranchScope),
+              where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN]),
+              orderBy('createdAt', 'desc'),
+              limit(200)
+            )
+          : query(
+              collection(db, parent, 'orders'),
+              where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN]),
+              orderBy('createdAt', 'desc'),
+              limit(200)
+            );
+        const completedOrdersFallbackQuery = cashierBranchScope
+          ? query(
+              collection(db, parent, 'orders'),
+              where('branchId', '==', cashierBranchScope),
+              where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN])
+            )
+          : query(
+              collection(db, parent, 'orders'),
+              where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN])
+            );
+        const unsubCompletedOrders = this.safeOnSnapshot(completedOrdersOrderedQuery, handleOrderWindowSnapshot, (error) => {
+          if (isIndexError(error)) {
+            console.warn('[realtime completed_orders] Index belum tersedia, beralih ke listener tanpa orderBy.');
+            const fallbackUnsub = this.safeOnSnapshot(completedOrdersFallbackQuery, handleOrderWindowSnapshot, (fallbackErr) => {
+              this.handleRealtimeError(fallbackErr, "completed_orders");
+            });
+            this.unsubscribes.push(fallbackUnsub);
+            return;
+          }
+          this.handleRealtimeError(error, "completed_orders");
+        });
+        this.unsubscribes.push(unsubCompletedOrders);
       }
 
       // 2. Listen to customers (merge per-document, jangan timpa pending writes)

@@ -301,7 +301,9 @@ service cloud.firestore {
         && (!('voidReason' in data) || data.voidReason == null || (data.voidReason is string && data.voidReason.size() <= 500))
         && (!('voidPreviousStatus' in data) || data.voidPreviousStatus == null || (data.voidPreviousStatus is string && data.voidPreviousStatus.size() <= 60))
         && (!('qrisReference' in data) || data.qrisReference == null || (data.qrisReference is string && data.qrisReference.size() <= 100))
-        && (!('needsReconciliation' in data) || data.needsReconciliation == null || data.needsReconciliation is bool);
+        && (!('needsReconciliation' in data) || data.needsReconciliation == null || data.needsReconciliation is bool)
+        && (!('duplicateOverrideReason' in data) || data.duplicateOverrideReason == null || (data.duplicateOverrideReason is string && data.duplicateOverrideReason.size() <= 500))
+        && (!('duplicateOfInvoice' in data) || data.duplicateOfInvoice == null || (data.duplicateOfInvoice is string && data.duplicateOfInvoice.size() <= 200));
     }
 
     function isValidInvoiceCounterDoc(data) {
@@ -533,6 +535,26 @@ service cloud.firestore {
       }
     }
 
+    // Direct invoice-number public customer tracking (?invoice=NO_NOTA) — get by exact sanitized invoice ID only, zero public list, zero PII
+    match /tracking_by_invoice/{invoiceDocId} {
+      allow get: if isValidId(invoiceDocId);
+      allow list: if false;
+      allow create: if isValidId(invoiceDocId)
+        && isValidTrackingSnapshotDoc(incoming())
+        && isAuthorizedUsersDbMember(incoming().ownerUid)
+        && hasOperationalPermission(incoming().ownerUid, 'create_order');
+      allow update: if isValidId(invoiceDocId)
+        && isValidTrackingSnapshotDoc(incoming())
+        && incoming().ownerUid == existing().ownerUid
+        && incoming().createdAt == existing().createdAt
+        && incoming().invoiceNumber == existing().invoiceNumber
+        && isAuthorizedUsersDbMember(existing().ownerUid)
+        && hasOperationalPermission(existing().ownerUid, 'create_order');
+      allow delete: if isValidId(invoiceDocId)
+        && resource != null
+        && isAuthorizedDeviceOwner(existing().ownerUid);
+    }
+
     // Free-Tier Firestore Media Vault for public outlet branding (logos, receipt header, static QRIS)
     match /public_branding/{assetId} {
       allow get: if isValidId(assetId);
@@ -710,14 +732,7 @@ service cloud.firestore {
         );
       }
 
-      function isValidCashierOrderStatusTransition(oldData, newData) {
-        let isPaid = ('paidAmount' in oldData && oldData.paidAmount is number && oldData.paidAmount > 0);
-        let toRemoved = (newData.status == 'Dihapus' || newData.status == 'Dibatalkan');
-        return !(isPaid && toRemoved && oldData.status != newData.status)
-          && !(oldData.status == 'pending_void' && toRemoved);
-      }
-
-      // Orders (branch-isolated, money invariants enforced, paid orders cannot be deleted/voided directly by cashier)
+      // Orders (branch-isolated, money invariants enforced; active branch cashiers may edit, complete, delete/soft-remove, and restore orders flexibly)
       match /orders/{orderId} {
         allow get: if isValidId(orderId)
           && isAuthorizedUsersDbMember(ownerUid)
@@ -741,13 +756,12 @@ service cloud.firestore {
               isActiveMember(ownerUid)
               && ('all' in memberData(ownerUid).permissions || 'create_order' in memberData(ownerUid).permissions)
               && ('all' in memberData(ownerUid).permissions || 'cross_branch' in memberData(ownerUid).permissions || memberData(ownerUid).branchId == existing().branchId)
-              && isValidCashierOrderStatusTransition(existing(), incoming())
             )
           );
         allow delete: if isValidId(orderId) && isAuthorizedDeviceOwner(ownerUid);
       }
 
-      // Append-only payments ledger (DP, pelunasan, lunas penuh; negative/refund only by Owner)
+      // Append-only payments ledger (DP, pelunasan, lunas penuh, refund/koreksi; actor must match caller)
       match /payments/{paymentId} {
         allow get: if isValidId(paymentId)
           && isAuthorizedUsersDbMember(ownerUid)
@@ -763,7 +777,8 @@ service cloud.firestore {
           && isAuditActorSelf(ownerUid, incoming().cashierId)
           && (
             incoming().amount > 0 ||
-            (isAuthorizedDeviceOwner(ownerUid) && (incoming().kind == 'refund' || incoming().kind == 'adjustment'))
+            incoming().kind == 'refund' ||
+            incoming().kind == 'adjustment'
           );
         allow update, delete: if false;
       }
@@ -804,8 +819,8 @@ service cloud.firestore {
           && incoming().id == mutationId
           && (
             (incoming().type == 'use' && hasOperationalPermission(ownerUid, 'create_order')) ||
-            ((incoming().type == 'topup' || incoming().type == 'adjustment') && hasOperationalPermission(ownerUid, 'manage_deposit')) ||
-            (incoming().type == 'refund' && isAuthorizedDeviceOwner(ownerUid))
+            (incoming().type == 'refund' && hasOperationalPermission(ownerUid, 'create_order')) ||
+            ((incoming().type == 'topup' || incoming().type == 'adjustment') && hasOperationalPermission(ownerUid, 'manage_deposit'))
           );
         allow update, delete: if false;
       }
@@ -819,8 +834,8 @@ service cloud.firestore {
           && isValidLoyaltyMutationDoc(incoming())
           && incoming().id == mutationId
           && (
-            ((incoming().type == 'earn' || incoming().type == 'redeem') && hasOperationalPermission(ownerUid, 'create_order')) ||
-            ((incoming().type == 'restore' || incoming().type == 'reversal' || incoming().type == 'adjustment') && isAuthorizedDeviceOwner(ownerUid))
+            ((incoming().type == 'earn' || incoming().type == 'redeem' || incoming().type == 'restore' || incoming().type == 'reversal') && hasOperationalPermission(ownerUid, 'create_order')) ||
+            (incoming().type == 'adjustment' && isAuthorizedDeviceOwner(ownerUid))
           );
         allow update, delete: if false;
       }

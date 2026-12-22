@@ -132,12 +132,20 @@ export function mergeActiveWindowOrders(
     pendingDeleteIds
   );
 
-  // Deduplicate against terminal list (active/pending wins if same id)
+  // Deduplicate against terminal list: keep whichever copy has the newer updatedAt
   const mergedMap = new Map<string, Order>();
   for (const t of localTerminal) {
     mergedMap.set(t.id, t);
   }
   for (const a of mergedActive) {
+    const existingTerminal = mergedMap.get(a.id);
+    if (existingTerminal) {
+      const terminalTs = Date.parse(existingTerminal.updatedAt || existingTerminal.completedAt || existingTerminal.createdAt || '') || 0;
+      const activeTs = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+      if (terminalTs >= activeTs) {
+        continue;
+      }
+    }
     mergedMap.set(a.id, a);
   }
 

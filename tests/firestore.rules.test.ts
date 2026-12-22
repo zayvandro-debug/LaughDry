@@ -984,7 +984,7 @@ describe('Firestore Security Rules (Fase 2 + Free-Tier Media Vault)', () => {
     await assertFails(setDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-neg2'), makeValidOrder({ id: 'ord-neg2', totalAmount: 10000, paidAmount: -500, remainingAmount: 10500 })));
   });
 
-  it('61. [Order Void] Kasir DILARANG langsung menghapus/membatalkan order yang sudah dibayar (paidAmount > 0)', async () => {
+  it('61. [Order Void] Kasir cabang BOLEH langsung menghapus/membatalkan order berbayar tanpa persetujuan Owner', async () => {
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       await setDoc(doc(ctx.firestore(), `users_db/${OWNER_UID}/orders`, 'ord-paid-1'), makeValidOrder({
         id: 'ord-paid-1',
@@ -995,11 +995,11 @@ describe('Firestore Security Rules (Fase 2 + Free-Tier Media Vault)', () => {
       }));
     });
     const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
-    await assertFails(updateDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-paid-1'), { status: 'Dihapus' }));
-    await assertFails(updateDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-paid-1'), { status: 'Dibatalkan' }));
+    await assertSucceeds(updateDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-paid-1'), { status: 'Dihapus' }));
+    await assertSucceeds(updateDoc(doc(db, `users_db/${OWNER_UID}/orders`, 'ord-paid-1'), { status: 'Dibatalkan' }));
   });
 
-  it('62. [Order Void] Kasir BOLEH mengajukan pending_void, tetapi DILARANG menyetujui sendiri ke Dibatalkan', async () => {
+  it('62. [Order Void] Kasir cabang BOLEH memperbarui status dari pending_void ke Dibatalkan maupun Owner', async () => {
     await testEnv.withSecurityRulesDisabled(async (ctx) => {
       await setDoc(doc(ctx.firestore(), `users_db/${OWNER_UID}/orders`, 'ord-paid-void'), makeValidOrder({
         id: 'ord-paid-void',
@@ -1016,7 +1016,7 @@ describe('Firestore Security Rules (Fase 2 + Free-Tier Media Vault)', () => {
       voidPreviousStatus: 'Antri',
       voidReason: 'Salah input berat',
     }));
-    await assertFails(updateDoc(doc(cashierDb, `users_db/${OWNER_UID}/orders`, 'ord-paid-void'), { status: 'Dibatalkan' }));
+    await assertSucceeds(updateDoc(doc(cashierDb, `users_db/${OWNER_UID}/orders`, 'ord-paid-void'), { status: 'Dibatalkan' }));
     await assertSucceeds(updateDoc(doc(ownerDb, `users_db/${OWNER_UID}/orders`, 'ord-paid-void'), {
       status: 'Dibatalkan',
       paidAmount: 0,
@@ -1064,9 +1064,9 @@ describe('Firestore Security Rules (Fase 2 + Free-Tier Media Vault)', () => {
     );
   });
 
-  it('65. [Payments Ledger] Kasir DILARANG membuat refund negatif atau memalsukan cashierId orang lain', async () => {
+  it('65. [Payments Ledger] Kasir BOLEH mencatat refund negatif atas dirinya sendiri, tetapi DILARANG memalsukan cashierId orang lain', async () => {
     const db = testEnv.authenticatedContext(CASHIER_UID).firestore();
-    await assertFails(
+    await assertSucceeds(
       setDoc(doc(db, `users_db/${OWNER_UID}/payments`, 'pay-neg'), {
         id: 'pay-neg',
         orderId: 'ord-1',

@@ -22,7 +22,10 @@ export function migrateOrderToV2(
       ? settings.minKiloanBillingKg
       : DEFAULT_MIN_KILOAN_BILLING_KG;
 
-  const items: OrderItem[] = (raw.items || []).map((it) => {
+  const rawItems = Array.isArray(raw.items) && raw.items.length > 0
+    ? raw.items
+    : (Array.isArray((raw as any).services) ? (raw as any).services : []);
+  const items: OrderItem[] = rawItems.map((it: OrderItem) => {
     const intPrice = Math.max(0, toIntRupiah(it.price));
     const { actualQty, billedQty } = computeItemQuantities(it, minKiloanKg);
     const subtotal = it.subtotal !== undefined ? Math.max(0, toIntRupiah(it.subtotal)) : calcItemSubtotal(intPrice, billedQty);

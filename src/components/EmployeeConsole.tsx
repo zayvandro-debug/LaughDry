@@ -41,7 +41,8 @@ import {
   Sliders,
   Copy,
   Check,
-  RotateCcw
+  RotateCcw,
+  AlertTriangle
 } from 'lucide-react';
 import {
   canAccessEmployeeTab,
@@ -90,9 +91,24 @@ import { FinancialLedgerService, buildJsonDiff } from '../services/financialLedg
 import { auth } from '../lib/firebase';
 import {
   createReceiptDividerTracker,
+  formatReceiptDateTime,
+  formatReceiptRupiah,
+  getPaperColumns,
   getSafeDividerColumns,
   RECEIPT_DEFAULT_ELEMENTS,
+  resolvePaperSize,
+  toSafeThermalAscii,
+  wrapReceiptText,
 } from '../domain/receiptLayout';
+import {
+  DUPLICATE_ORDER_WINDOW_MINUTES,
+  DuplicateOrderMatch,
+  findDuplicateOrders,
+  formatElapsedSinceOrder,
+  formatMatchedServicesSummary,
+  MIN_DUPLICATE_REASON_LENGTH,
+} from '../domain/duplicateOrderGuard';
+import { generateTrackingToken, isValidTrackingToken } from '../services/trackingService';
 
 const getPerfumeEmoji = (name: string): string => {
   const norm = (name || '').toLowerCase();
@@ -456,8 +472,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   const [printerConnectionType, setPrinterConnectionType] = useState<ConnectionType>(
     (localStorage.getItem('laughdry_connection_type') as ConnectionType) || 'bluetooth'
   );
-  const [printerPaperSize, setPrinterPaperSize] = useState<PaperSize>(
-    (parseInt(localStorage.getItem('laughdry_paper_size') || '58') as PaperSize)
+  const [printerPaperSize, setPrinterPaperSize] = useState<PaperSize>(() =>
+    resolvePaperSize(LaughDryDatabase.getSettings()?.paperSize)
   );
   const [printerLogs, setPrinterLogs] = useState<string[]>([]);
 
@@ -551,8 +567,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
   const generateTextReceipt = (invoice: Order, currentSettings: any, cUser: any, printMode: 'full' | 'inti' = 'full') => {
     let t = "";
-    const paperSize = Number(currentSettings?.paperSize) === 80 ? 80 : 58;
-    const width = paperSize === 80 ? 48 : 32;
+    const paperSize = resolvePaperSize(currentSettings?.paperSize);
+    const width = getPaperColumns(paperSize);
     const dividerCols = getSafeDividerColumns(paperSize);
     const sep = centerAlignPrefix("-".repeat(dividerCols), width) + "\n";
     const divider = createReceiptDividerTracker();
@@ -616,7 +632,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         }
 
         case 'order_date': {
-          const dStr = new Date(invoice.createdAt).toLocaleDateString('id-ID');
+          const dStr = formatReceiptDateTime(invoice.createdAt);
           t += showPfx ? `Tgl   : ${dStr}\n` : `${dStr}\n`;
           divider.markContent();
           break;
@@ -667,14 +683,16 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           emitDividerBefore('item_list');
           if (invoice.items && invoice.items.length > 0) {
             invoice.items.forEach((item: any) => {
-              t += `${item.serviceName}\n`;
-              const qtyStr = `${item.billedQty ?? item.quantity ?? item.qty ?? 1} ${item.unit || 'Kg/Pcs'}`;
-              const priceStr = `Rp${toIntRupiah(item.price || 0).toLocaleString('id-ID')}`;
-              const subStr = `Rp${toIntRupiah(item.subtotal || item.amount || 0).toLocaleString('id-ID')}`;
-              t += justifyRowPrefix(`${qtyStr} x ${priceStr}`, subStr, width) + "\n";
+              wrapReceiptText(toSafeThermalAscii(item.serviceName || 'Layanan'), width).forEach((ln) => {
+                t += `${ln}\n`;
+              });
+              const qtyStr = `${item.billedQty ?? item.quantity ?? item.qty ?? 1}${item.unit ? ' ' + item.unit : ''}`;
+              const priceStr = formatReceiptRupiah(item.price || 0);
+              const subStr = formatReceiptRupiah(item.subtotal || item.amount || 0);
+              t += justifyRowPrefix(`${qtyStr} x @${priceStr}`, subStr, width) + "\n";
             });
           } else {
-            t += justifyRowPrefix(`Layanan Laundry`, `Rp${toIntRupiah(invoice.totalAmount || 0).toLocaleString('id-ID')}`, width) + "\n";
+            t += justifyRowPrefix(`Layanan Laundry`, formatReceiptRupiah(invoice.totalAmount || 0), width) + "\n";
           }
           divider.markContent();
           break;
@@ -847,10 +865,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       const savedAddress = localStorage.getItem('laughdry_printer_address') || latestSettings.bluetoothPrinterAddress;
       const savedName = localStorage.getItem('laughdry_printer_name') || "Thermal Printer";
       const savedType = (localStorage.getItem('laughdry_connection_type') as ConnectionType) || 'bluetooth';
-      const configuredPaperSize = Number(latestSettings.paperSize) === 80 ? 80 : 58;
-      const savedPaperSize = (latestSettings.paperSize
-        ? configuredPaperSize
-        : (parseInt(localStorage.getItem('laughdry_paper_size') || '58') === 80 ? 80 : 58)) as PaperSize;
+      const savedPaperSize = resolvePaperSize(latestSettings.paperSize) as PaperSize;
 
       if (!savedAddress && savedType === 'bluetooth') {
         showToast("⚠️ Mohon atur dan hubungkan printer bluetooth terlebih dahulu di pengaturan!");
@@ -858,6 +873,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         return;
       }
 
+      localStorage.setItem('laughdry_paper_size', String(savedPaperSize));
+      setPrinterPaperSize(savedPaperSize);
       GlobalPrinterManager.setPaperSize(savedPaperSize);
 
       showToast("📤 Mempersiapkan data cetak ESC/POS...");
@@ -915,16 +932,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         setToastMessage("✅ Berhasil mengambil kontak dari HP!");
         setTimeout(() => setToastMessage(null), 3000);
       } else if (res.error) {
-        if (!res.error.toLowerCase().includes('dibatalkan')) {
-          alert(res.error);
-        } else {
-          setToastMessage(res.error);
-          setTimeout(() => setToastMessage(null), 2500);
-        }
+        showToast(res.error);
       }
     } catch (err: any) {
       console.warn("Contact picker native API error:", err);
-      alert("Gagal mengambil kontak dari HP: " + (err.message || 'Pastikan izin kontak telah diberikan.'));
+      showToast("Gagal mengambil kontak dari HP: " + (err.message || 'Pastikan izin kontak telah diberikan.'));
     }
   };
 
@@ -997,6 +1009,12 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     auditAction: string;
     auditDetails: string;
   } | null>(null);
+  const [showDuplicateOrderModal, setShowDuplicateOrderModal] = useState(false);
+  const [duplicateOrderMatches, setDuplicateOrderMatches] = useState<DuplicateOrderMatch[]>([]);
+  const [duplicateOrderReason, setDuplicateOrderReason] = useState('');
+  const [duplicateOrderReasonError, setDuplicateOrderReasonError] = useState('');
+  const [duplicateConfirmTarget, setDuplicateConfirmTarget] = useState<'checkout' | 'finalize'>('checkout');
+  const [confirmedDuplicateMeta, setConfirmedDuplicateMeta] = useState<{ reason: string; matchedInvoices: string } | null>(null);
 
   // Perfume option state
   const [perfumeSelection, setPerfumeSelection] = useState<string>('Floral');
@@ -1052,11 +1070,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   // NEW: Loyalty Point redemption for free 3kg wash
   const handleRedeemLoyalty = () => {
     if (!selectedCustomer) {
-      alert("Harap pilih pelanggan terlebih dahulu untuk mengklaim poin loyalitas!");
+      showToast("Harap pilih pelanggan terlebih dahulu untuk mengklaim poin loyalitas!");
       return;
     }
     if (selectedCustomer.loyaltyPoints < 10) {
-      alert(`Poin stamp belum mencukupi! Butuh minimal 10 stamp (Poin Stamp saat ini: ${selectedCustomer.loyaltyPoints}).`);
+      showToast(`Poin stamp belum mencukupi! Butuh minimal 10 stamp (saat ini: ${selectedCustomer.loyaltyPoints}).`);
       return;
     }
 
@@ -1068,7 +1086,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     if (!kiloanItem) {
       const defaultKiloanService = services.find(s => s.category === 'kiloan');
       if (!defaultKiloanService) {
-        alert("Tidak ada layanan kategori kiloan reguler yang tersedia di sistem untuk ditukarkan!");
+        showToast("Tidak ada layanan kategori kiloan reguler yang tersedia di sistem untuk ditukarkan!");
         return;
       }
       
@@ -1112,6 +1130,13 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   const [correctionMethod, setCorrectionMethod] = useState<'Cash' | 'QRIS' | 'Transfer' | 'Deposit'>('Cash');
   const [correctionQrisRef, setCorrectionQrisRef] = useState<string>('');
   const [settings, setSettings] = useState<any>(LaughDryDatabase.getSettings());
+
+  useEffect(() => {
+    const syncedPaper = resolvePaperSize(settings?.paperSize) as PaperSize;
+    setPrinterPaperSize(syncedPaper);
+    localStorage.setItem('laughdry_paper_size', String(syncedPaper));
+    GlobalPrinterManager.setPaperSize(syncedPaper);
+  }, [settings?.paperSize]);
 
   useEffect(() => {
     if (showThermalReceiptModal) {
@@ -1175,13 +1200,22 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   }, [completedSearchQuery, completedSelectedMonth, completedStartDate, completedEndDate, activeMenuTab, selesaiSubView]);
 
   useEffect(() => {
-    if (activeMenuTab === 'transaksi_selesai' && selesaiSubView === 'deleted') {
+    if (activeMenuTab !== 'transaksi_selesai') return;
+    if (selesaiSubView === 'deleted') {
       LaughDryDatabase.loadDeletedOrders(200)
         .then(() => {
           setOrders(LaughDryDatabase.getOrders());
         })
         .catch((err) => {
           console.warn('Gagal memuat ulang riwayat transaksi dihapus:', err);
+        });
+    } else {
+      LaughDryDatabase.loadCompletedOrders(200)
+        .then(() => {
+          setOrders(LaughDryDatabase.getOrders());
+        })
+        .catch((err) => {
+          console.warn('Gagal memuat ulang riwayat transaksi selesai:', err);
         });
     }
   }, [activeMenuTab, selesaiSubView]);
@@ -1438,7 +1472,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       setGpsAccuracy(null);
       setGpsStatusText(`❌ Gagal mendeteksi lokasi GPS HP secara real-time. Pastikan GPS HP Aktif, izin lokasi diberikan, dan ulangi pencarian.`);
       if (isManualAlert) {
-        alert("❌ PENGAMBILAN KOORDINAT GAGAL\n\nSistem tidak menerima koordinat dari satelit GPS HP. Mohon periksa apakah:\n\n1. Layanan Lokasi / GPS di HP Anda sudah dinyalakan.\n2. Izin lokasi untuk aplikasi/browser ini sudah disetujui.\n3. Cobalah keluar dari ruangan terisolasi.");
+        showToast("❌ Gagal mengambil koordinat GPS. Pastikan GPS aktif, izin lokasi disetujui, lalu coba di area terbuka.");
       }
     }
   };
@@ -1495,12 +1529,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   const executeSubmitAttendance = async () => {
     // 1. GPS Accuracy Safety Check
     if (gpsAccuracy !== null && gpsAccuracy > 50) {
-      showToast(`⚠️ Sinyal GPS tidak stabil (Akurasi: ${Math.round(gpsAccuracy)}m). Menunggu sinyal lebih kuat...`);
-      alert(
-        `⚠️ KONEKSI GPS LEMAH & KURANG STABIL (AKURASI: ${Math.round(gpsAccuracy)} Meter)\n\n` +
-        `Akurasi lokasi saat ini belum memenuhi batas kestabilan minimum (< 50 meter) agar terhindar dari salah hitung jarak oleh Google Maps Link.\n\n` +
-        `💡 Tips: Melompatlah ke area beratap terbuka, mendekat ke jendela/pintu gerbang outlet, atau tunggu 10-15 detik agar HP Anda mendapatkan sinyal satelit yang memadai sebelum menekan tombol Kirim.`
-      );
+      showToast(`⚠️ Sinyal GPS lemah (akurasi ${Math.round(gpsAccuracy)}m, butuh < 50m). Coba di area terbuka lalu kirim ulang.`);
       return;
     }
 
@@ -1540,15 +1569,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       setAttendanceNotes('');
       setShowAttendanceModal(false);
 
-      // Informative Toast notification
-      showToast(`❌ PRESENSI DITOLAK: Jarak Anda ${distKm} KM melebihi batas limit 2 KM cabang.`);
-      
-      alert(
-        `⛔ UPAYA ABSENSI DITOLAK (OUT OF GEO-FENCE ZONE)\n\n` +
-        `Sistem keamanan melacak lokasi perangkat Anda berjarak ${distKm} KM dari Cabang Outlet Anda yang terdaftar.\n` +
-        `Toleransi maksimal jarak untuk melakukan kehadiran shift kerja adalah 2.00 KM.\n\n` +
-        `📝 Riwayat kegagalan ini sudah disimpan secara real-time pada basis data sebagai status "DITOLAK" beserta koordinat GPS saat ini agar dapat diverifikasi secara transparan oleh Owner.`
-      );
+      showToast(`⛔ PRESENSI DITOLAK: Jarak Anda ${distKm} KM melebihi batas 2 KM dari outlet. Riwayat tercatat untuk verifikasi Owner.`);
 
       LaughDryDatabase.logActivity(
         currentUser.id,
@@ -1656,12 +1677,12 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       setShowAttendanceModal(false);
       
       if (!canViewReports) {
-        alert(`🔴 CHECK-OUT SHIFT SUKSES!\n\n• Cash Drawer Fisik: Rp ${endCash.toLocaleString('id-ID')}\n• Durasi Kerja Shift: ${durationMinutes} menit.\n\nLaporan rekonsiliasi telah dikirim ke Owner.`);
+        showToast(`🔴 Check-out sukses! Kas fisik Rp ${endCash.toLocaleString('id-ID')} (${durationMinutes} mnt). Laporan dikirim ke Owner.`);
       } else if (variance === 0) {
-        alert(`🔴 CHECK-OUT SHIFT SUKSES!\n\n📋 Hasil Cash Reconciliation:\n👍 Keuangan COCOK (0 Selisih)!\n• Cash Drawer Fisik: Rp ${endCash.toLocaleString('id-ID')}\n• Cash Buku Sistem: Rp ${expectedCashDrawerValue.toLocaleString('id-ID')}\n• Durasi Kerja Shift: ${durationMinutes} menit.\n\nSelamat beristirahat!`);
+        showToast(`🔴 Check-out sukses! Keuangan COCOK (0 selisih). Kas fisik Rp ${endCash.toLocaleString('id-ID')}.`);
       } else {
-        const type = variance > 0 ? "SURPLUS" : "DEFISIT / KURANG";
-        alert(`⚠️ ATTENTION: CHECK-OUT SELESAI DENGAN SELISIH KEUANGAN!\n\n📋 Hasil Cash Reconciliation:\n• Status: Terjadi SELISIH (${type})!\n• Nominal Selisih: Rp ${variance.toLocaleString('id-ID')}\n• Cash Drawer Fisik: Rp ${endCash.toLocaleString('id-ID')}\n• Cash Buku Sistem: Rp ${expectedCashDrawerValue.toLocaleString('id-ID')}\n• Catatan Kasir: ${reconciliationNotesVal}\n\nLaporan rekonsiliasi kas terekam permanen dan telah di-submit ke Owner.`);
+        const type = variance > 0 ? "SURPLUS" : "DEFISIT";
+        showToast(`⚠️ Check-out selesai dengan selisih ${type} Rp ${variance.toLocaleString('id-ID')}. Rekonsiliasi tercatat untuk Owner.`);
       }
       
       LaughDryDatabase.logActivity(currentUser.id, currentUser.name, currentUser.role, 'Check-Out', `Kasir check-out selfie. Rekonsiliasi Kas: Fisik=Rp ${endCash}, Sistem=Rp ${expectedCashDrawerValue}, Selisih=Rp ${variance}`);
@@ -1908,11 +1929,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       'intent://#Intent;action=android.settings.BLUETOOTH_SETTINGS;end'
     ];
 
-    // Priority 1: Synchronous Web trigger to bypass browser security and gesture restrictions
     if (isIOS) {
       try {
         window.location.href = iosIntent;
-        window.open(iosIntent, "_blank");
       } catch (err) {}
     } else {
       try {
@@ -2319,14 +2338,14 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   // Add customer submit
   const handleAddCustomerSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!customerForm.name || !customerForm.phone) {
-      alert("Lengkapi nama dan nomor telepon pelanggan!");
+    if (!customerForm.name.trim() || !customerForm.phone.trim()) {
+      showToast("Lengkapi nama dan nomor telepon pelanggan!");
       return;
     }
 
-    const exists = customers.find(c => c.phone === customerForm.phone);
+    const exists = customers.find(c => (c.phone || '').trim() === customerForm.phone.trim());
     if (exists) {
-      alert("Nomor telepon ini sudah terdaftar!");
+      showToast("Nomor telepon ini sudah terdaftar!");
       return;
     }
 
@@ -2586,11 +2605,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       return;
     }
     if (!selectedCustomer) {
-      alert("Harap pilih atau daftar pelanggan terlebih dahulu!");
+      showToast("Harap pilih atau daftar pelanggan terlebih dahulu!");
       return;
     }
     if (cartItems.length === 0) {
-      alert("Keranjang belanja masih kosong!");
+      showToast("Keranjang belanja masih kosong!");
       return;
     }
 
@@ -2601,24 +2620,53 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     const originalPaidWithDeposit = isEditingExisting && existingOrder && existingOrder.paymentMethod === 'Deposit' ? existingOrder.totalAmount : 0;
     const availableBalance = selectedCustomer.depositBalance + originalPaidWithDeposit;
     if (paidStatus === 'Lunas' && paymentMethod === 'Deposit' && availableBalance < totalCartAmount) {
-      alert(`Saldo deposit pelanggan tidak cukup! Saldo saat ini (termasuk dana dibatalkan): Rp ${availableBalance.toLocaleString()}`);
+      showToast(`Saldo deposit pelanggan tidak cukup! Saldo tersedia: Rp ${availableBalance.toLocaleString('id-ID')}`);
       return;
     }
 
     if (paidStatus === 'Bayar DP') {
       const dpVal = parseInt(dpAmountInput, 10) || 0;
       if (dpVal <= 0) {
-        alert("⚠️ Masukkan nominal DP (Uang Muka) yang valid dan lebih dari Rp 0!");
+        showToast("⚠️ Masukkan nominal DP (Uang Muka) yang valid dan lebih dari Rp 0!");
         return;
       }
       if (dpVal >= totalCartAmount) {
-        alert("⚠️ Nominal DP sama dengan atau melebihi total tagihan! Silakan pilih opsi 'Bayar Lunas'.");
+        showToast("⚠️ Nominal DP sama dengan atau melebihi total tagihan! Silakan pilih opsi 'Bayar Lunas'.");
         return;
       }
       if (dpPaymentMethod === 'Deposit' && availableBalance < dpVal) {
-        alert(`Saldo deposit pelanggan tidak cukup untuk membayar DP! Saldo saat ini: Rp ${availableBalance.toLocaleString()}, Nominal DP: Rp ${dpVal.toLocaleString()}`);
+        showToast(`Saldo deposit tidak cukup untuk DP! Saldo: Rp ${availableBalance.toLocaleString('id-ID')}, DP: Rp ${dpVal.toLocaleString('id-ID')}`);
         return;
       }
+    }
+
+    if (!isEditingExisting) {
+      const mergedOrdersMap = new Map<string, Order>();
+      for (const o of [...LaughDryDatabase.getOrders(), ...orders]) {
+        if (o && o.id) mergedOrdersMap.set(o.id, o);
+      }
+      const entryDate = customEntryDate ? new Date(customEntryDate) : new Date();
+      const dupMatches = findDuplicateOrders(
+        {
+          customerName: selectedCustomer.name,
+          customerId: selectedCustomer.id,
+          branchId: currentUser.branchId,
+          items: enrichedCartItems,
+          referenceTime: entryDate,
+        },
+        Array.from(mergedOrdersMap.values()),
+        DUPLICATE_ORDER_WINDOW_MINUTES
+      );
+      if (dupMatches.length > 0) {
+        setDuplicateOrderMatches(dupMatches);
+        setDuplicateOrderReason('');
+        setDuplicateOrderReasonError('');
+        setDuplicateConfirmTarget('checkout');
+        setConfirmedDuplicateMeta(null);
+        setShowDuplicateOrderModal(true);
+        return;
+      }
+      setConfirmedDuplicateMeta(null);
     }
 
     setShowCheckoutConfirmModal(true);
@@ -2633,13 +2681,6 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
     const isEditingExisting = !!activeInvoice && orders.some(o => o.id === activeInvoice.id);
     const existingOrder = isEditingExisting ? orders.find(o => o.id === activeInvoice.id) : null;
-
-    // Guard: Paid orders cannot be edited directly — preserve ledger integrity
-    if (isEditingExisting && existingOrder && (existingOrder.paidAmount || 0) > 0 && currentUser.role !== 'owner') {
-      showToast('⛔ Order sudah memiliki pembayaran. Gunakan alur Koreksi Transaksi / persetujuan Owner.');
-      setShowCheckoutConfirmModal(false);
-      return;
-    }
 
     const entryDate = customEntryDate ? new Date(customEntryDate) : new Date();
     const serviceHoursList = cartItems
@@ -2683,10 +2724,16 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     const finalRemainingAmount = Math.max(0, totalCartAmount - finalPaidAmount);
     const finalPaymentMethod = finalPaymentStatus === 'Bayar DP' ? dpPaymentMethod : paymentMethod;
 
+    const trackingToken =
+      isEditingExisting && isValidTrackingToken(existingOrder?.trackingToken)
+        ? existingOrder!.trackingToken!
+        : generateTrackingToken();
+
     const newOrder: Order = {
       id: orderId,
       schemaVersion: CURRENT_SCHEMA_VERSION,
       invoiceNumber: invoiceNum,
+      trackingToken,
       ...(isProvisionalInvoice ? { provisionalInvoiceNumber: invoiceNum, officialInvoiceClaimed: false } : {}),
       customerId: selectedCustomer.id,
       customerName: selectedCustomer.name,
@@ -2715,9 +2762,15 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         : (finalPaymentStatus === 'Bayar DP' ? entryDate.toISOString() : undefined),
       pointsEarned: earnedPoints,
       pointsRedeemed: redeemPointsCost,
-      ...(finalPaymentMethod === 'QRIS' && qrisCheckoutReference.trim()
-        ? { qrisReference: qrisCheckoutReference.trim().slice(0, 100), needsReconciliation: true }
-        : (finalPaymentMethod === 'QRIS' ? { needsReconciliation: true } : {})),
+      ...(finalPaymentMethod === 'QRIS'
+        ? { needsReconciliation: false, ...(qrisCheckoutReference.trim() ? { qrisReference: qrisCheckoutReference.trim().slice(0, 100) } : {}) }
+        : {}),
+      ...(!isEditingExisting && confirmedDuplicateMeta
+        ? {
+            duplicateOverrideReason: confirmedDuplicateMeta.reason.slice(0, 500),
+            duplicateOfInvoice: confirmedDuplicateMeta.matchedInvoices.slice(0, 200),
+          }
+        : {}),
       cashierId: auth.currentUser?.uid || currentUser.id,
       cashierName: currentUser.name,
       inputCashierName: isEditingExisting && existingOrder?.inputCashierName ? existingOrder.inputCashierName : currentUser.name,
@@ -2833,6 +2886,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       loadDB();
       showToast(`Order ${invoiceNum} Sukses Diperbarui!`);
     } else {
+      // Publish snapshot tracking lebih awal agar link nota/WA langsung aktif sebelum tombol "Selesai" ditekan
+      LaughDryDatabase.syncOrderTrackingSnapshot(newOrder);
+
       // Transaksi baru ditahan sementara di pendingNewTransaction sampai kasir menekan tombol "Selesai"
       setPendingNewTransaction({
         order: newOrder,
@@ -2872,11 +2928,60 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     setPaymentMethod('Cash');
     setDpAmountInput('');
     setDpPaymentMethod('Cash');
+    setShowDuplicateOrderModal(false);
+    setDuplicateOrderMatches([]);
+    setDuplicateOrderReason('');
+    setDuplicateOrderReasonError('');
+    setConfirmedDuplicateMeta(null);
   };
 
-  const finalizePendingNewTransaction = () => {
+  const finalizePendingNewTransaction = (overrideReason?: string, overrideInvoices?: string) => {
     if (!pendingNewTransaction) return;
-    const { order: newOrder, updatedCustomers, filteredDeposits, auditAction, auditDetails } = pendingNewTransaction;
+    const { order: rawNewOrder, updatedCustomers, filteredDeposits, auditAction, auditDetails } = pendingNewTransaction;
+
+    const latestOrders = LaughDryDatabase.getOrders();
+    const effectiveOverrideReason = (typeof overrideReason === 'string' && overrideReason.trim()
+      ? overrideReason.trim()
+      : (rawNewOrder.duplicateOverrideReason || '')).slice(0, 500);
+    const effectiveOverrideInvoices = (typeof overrideInvoices === 'string' && overrideInvoices.trim()
+      ? overrideInvoices.trim()
+      : (rawNewOrder.duplicateOfInvoice || '')).slice(0, 200);
+
+    // Guard terakhir sebelum menyimpan ke database (antisipasi transaksi ganda yang masuk bersamaan)
+    if (!effectiveOverrideReason) {
+      const mergedMap = new Map<string, Order>();
+      for (const o of [...latestOrders, ...orders]) {
+        if (o && o.id) mergedMap.set(o.id, o);
+      }
+      const lateMatches = findDuplicateOrders(
+        {
+          customerName: rawNewOrder.customerName,
+          customerId: rawNewOrder.customerId,
+          branchId: rawNewOrder.branchId,
+          items: rawNewOrder.items,
+          referenceTime: rawNewOrder.createdAt,
+          excludeOrderId: rawNewOrder.id,
+        },
+        Array.from(mergedMap.values()),
+        DUPLICATE_ORDER_WINDOW_MINUTES
+      );
+      if (lateMatches.length > 0) {
+        setDuplicateOrderMatches(lateMatches);
+        setDuplicateOrderReason('');
+        setDuplicateOrderReasonError('');
+        setDuplicateConfirmTarget('finalize');
+        setShowDuplicateOrderModal(true);
+        return;
+      }
+    }
+
+    const newOrder: Order = effectiveOverrideReason
+      ? {
+          ...rawNewOrder,
+          duplicateOverrideReason: effectiveOverrideReason,
+          ...(effectiveOverrideInvoices ? { duplicateOfInvoice: effectiveOverrideInvoices } : {}),
+        }
+      : rawNewOrder;
 
     LaughDryDatabase.saveCustomers(updatedCustomers);
     setCustomers(updatedCustomers);
@@ -2885,7 +2990,6 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       LaughDryDatabase.saveDeposits(filteredDeposits);
     }
 
-    const latestOrders = LaughDryDatabase.getOrders();
     const alreadyExists = latestOrders.some(o => o.id === newOrder.id);
     const activeOrders = alreadyExists
       ? latestOrders.map(o => o.id === newOrder.id ? newOrder : o)
@@ -2907,7 +3011,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           paidAt: newOrder.paymentDate || newOrder.createdAt,
           cashierId: auth.currentUser?.uid || currentUser.id,
           cashierName: currentUser.name,
-          needsReconciliation: newOrder.paymentMethod === 'QRIS',
+          needsReconciliation: false,
           ...(newOrder.qrisReference ? { referenceNumber: newOrder.qrisReference } : {}),
           note: newOrder.paymentStatus === 'Bayar DP' ? 'Pembayaran DP transaksi baru' : 'Pembayaran lunas transaksi baru',
         }
@@ -2950,8 +3054,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       auth.currentUser?.uid || currentUser.id,
       currentUser.name,
       currentUser.role,
-      auditAction,
-      auditDetails
+      effectiveOverrideReason ? 'ORDER_DUPLICATE_CONFIRMED' : auditAction,
+      effectiveOverrideReason
+        ? `${auditDetails} [Dikonfirmasi transaksi ganda dari nota: ${effectiveOverrideInvoices || '-'}]`
+        : auditDetails,
+      effectiveOverrideReason ? { reason: effectiveOverrideReason } : undefined
     );
 
     setPendingNewTransaction(null);
@@ -2966,7 +3073,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     showToast(`✅ Order ${newOrder.invoiceNumber} Selesai & Masuk ke Antrean!`);
   };
 
-  // QRIS Statis outlet (tanpa gateway pembayaran otomatis; kasir wajib catat nomor referensi mutasi/RRN)
+  // QRIS Statis outlet (langsung konfirmasi lunas tanpa kode referensi wajib atau persetujuan Owner)
   const openLocalQRISPayment = () => {
     const rawQr = settings.qrisStaticQrUrl && settings.qrisStaticQrUrl.trim() !== ''
       ? settings.qrisStaticQrUrl.trim()
@@ -3303,10 +3410,6 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     const orderToPaid = orders.find(o => o.id === orderId);
     if (!orderToPaid) return false;
     const cleanedQrisRef = (qrisRefInput || '').trim().slice(0, 100);
-    if (chosenMethod === 'QRIS' && cleanedQrisRef.length < 4) {
-      showToast('Masukkan nomor referensi / RRN QRIS minimal 4 karakter.');
-      return false;
-    }
 
     const existingPayments = LaughDryDatabase.getOrderPayments(orderId);
     const derivedBefore = deriveOrderPaymentState(orderToPaid.total ?? orderToPaid.totalAmount, existingPayments);
@@ -3329,7 +3432,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       const customerToUpdate = currentCustomers.find(c => c.id === custId);
       if (customerToUpdate) {
         if (toIntRupiah(customerToUpdate.depositBalance) < amountToPay) {
-          alert(`Saldo Deposit pelanggan tidak mencukupi! Saldo saat ini: Rp ${toIntRupiah(customerToUpdate.depositBalance).toLocaleString('id-ID')}, Tagihan yang harus dibayar: Rp ${amountToPay.toLocaleString('id-ID')}`);
+          showToast(`Saldo Deposit tidak mencukupi! Saldo: Rp ${toIntRupiah(customerToUpdate.depositBalance).toLocaleString('id-ID')}, Tagihan: Rp ${amountToPay.toLocaleString('id-ID')}`);
           return false;
         }
         customerToUpdate.depositBalance = toIntRupiah(customerToUpdate.depositBalance) - amountToPay;
@@ -3346,7 +3449,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           note: `Pelunasan order ${orderToPaid.invoiceNumber}`,
         }).catch(err => console.warn('[executeReadyToSelesai] deposit mutation sync warning:', err));
       } else {
-        alert("Pelanggan tidak ditemukan untuk melakukan pembayaran deposit!");
+        showToast("Pelanggan tidak ditemukan untuk melakukan pembayaran deposit!");
         return false;
       }
     }
@@ -3362,7 +3465,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       kind: settlementKind,
       cashierId: auth.currentUser?.uid || currentUser.id,
       cashierName: currentUser.name,
-      needsReconciliation: chosenMethod === 'QRIS',
+      needsReconciliation: false,
       ...(chosenMethod === 'QRIS' && cleanedQrisRef ? { referenceNumber: cleanedQrisRef } : {}),
       note: isDP
         ? `Pelunasan sisa DP via ${chosenMethod}${cleanedQrisRef ? ` (Ref: ${cleanedQrisRef})` : ''}`
@@ -3389,7 +3492,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           paymentMethod: isDP ? o.paymentMethod : chosenMethod,
           paidAmount: toIntRupiah(o.total ?? o.totalAmount),
           remainingAmount: 0,
-          needsReconciliation: o.needsReconciliation || chosenMethod === 'QRIS',
+          needsReconciliation: false,
           ...(chosenMethod === 'QRIS' && cleanedQrisRef ? { qrisReference: cleanedQrisRef } : {}),
           updatedAt: nowIso,
           paymentDate: nowIso,
@@ -3586,11 +3689,6 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     const newTotalAmount = newTotals.total;
     const delta = newTotalAmount - paidBefore;
 
-    if (isCorrectionMode && delta !== 0 && correctionMethod === 'QRIS' && correctionQrisRef.trim().length < 4) {
-      setCorrectionError('Masukkan nomor referensi / RRN QRIS minimal 4 karakter untuk selisih koreksi.');
-      return;
-    }
-
     const countVal = editingClothesCount === '' ? undefined : parseInt(editingClothesCount, 10);
     const nowIso = new Date().toISOString();
 
@@ -3613,7 +3711,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         paidAt: nowIso,
         cashierId: auth.currentUser?.uid || currentUser.id,
         cashierName: currentUser.name,
-        needsReconciliation: correctionMethod === 'QRIS',
+        needsReconciliation: false,
         ...(correctionMethod === 'QRIS' && correctionQrisRef.trim() ? { referenceNumber: correctionQrisRef.trim() } : {}),
         note: `Refund selisih koreksi: ${trimmedReason}`,
       };
@@ -3756,42 +3854,6 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     }
 
     const nowIso = new Date().toISOString();
-    const hasPayments = (orderToDelete.paidAmount || 0) > 0 || LaughDryDatabase.getOrderPayments(orderId).length > 0;
-
-    // Kasir tidak boleh langsung menghapus order yang sudah memiliki pembayaran -> ajukan pending_void untuk persetujuan Owner
-    if (hasPayments && currentUser.role !== 'owner') {
-      const updatedOrders = orders.map(o => {
-        if (o.id === orderId) {
-          return {
-            ...o,
-            status: OrderStatus.PENDING_VOID,
-            voidPreviousStatus: o.status,
-            voidReason: trimmedReason,
-            voidRequestedAt: nowIso,
-            voidRequestedBy: auth.currentUser?.uid || currentUser.id,
-            voidRequestedByName: currentUser.name,
-            updatedAt: nowIso,
-          };
-        }
-        return o;
-      });
-      LaughDryDatabase.saveOrders(updatedOrders);
-      setOrders(updatedOrders);
-      LaughDryDatabase.logActivity(
-        auth.currentUser?.uid || currentUser.id,
-        currentUser.name,
-        currentUser.role,
-        'VOID_REQUESTED',
-        `Mengajukan void transaksi berbayar ${orderToDelete.invoiceNumber} [${orderId}] (dibayar Rp ${toIntRupiah(orderToDelete.paidAmount).toLocaleString('id-ID')}). Alasan: ${trimmedReason}`
-      );
-      loadDB();
-      showToast(`⏳ Pengajuan void ${orderToDelete.invoiceNumber} dikirim ke Owner untuk persetujuan & refund.`);
-      setDeletingOrderId(null);
-      setDeleteReason('');
-      setDeleteReasonError('');
-      setShowDeleteConfirmOrderModal(false);
-      return;
-    }
 
     const updatedOrders = orders.map(o => {
       if (o.id === orderId) {
@@ -3933,12 +3995,14 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       return;
     }
     if (confirm("Apakah Anda yakin ingin menghapus semua antrean cucian aktif di cabang ini?")) {
-      const remainingOrders = orders.filter(o => 
-        o.branchId !== currentUser.branchId || 
-        [OrderStatus.SELESAI, OrderStatus.DIBATALKAN, OrderStatus.DIHAPUS].includes(o.status)
-      );
-      LaughDryDatabase.saveOrders(remainingOrders);
-      setOrders(remainingOrders);
+      const idsToDelete = orders
+        .filter(o =>
+          o.branchId === currentUser.branchId &&
+          ![OrderStatus.SELESAI, OrderStatus.DIBATALKAN, OrderStatus.DIHAPUS].includes(o.status)
+        )
+        .map(o => o.id);
+      LaughDryDatabase.deleteOrdersByIds(idsToDelete);
+      setOrders(LaughDryDatabase.getOrders());
       LaughDryDatabase.logActivity(currentUser.id, currentUser.name, currentUser.role, 'QUEUE_CLEAR_ALL', `Menghapus semua antrean cucian aktif di Cabang Utama`);
       loadDB();
       showToast("Semua antrean cucian aktif berhasil dihapus!");
@@ -5863,7 +5927,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     >
                       <option value="all">📅 Semua Bulan</option>
                       {(() => {
-                        const completedOrdersForFilter = orders.filter(o => o.branchId === currentUser.branchId && o.status === OrderStatus.SELESAI);
+                        const completedOrdersForFilter = orders.filter(o => (o.branchId === currentUser.branchId || (effectiveRole === 'owner' && !o.branchId)) && o.status === OrderStatus.SELESAI);
                         const monthsSet = new Set<string>();
                         completedOrdersForFilter.forEach(o => {
                           monthsSet.add(getOrderCompletedMonth(o));
@@ -6148,7 +6212,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                 {/* Virtualized List Container */}
                 <div className="border border-slate-100 rounded-2xl overflow-hidden bg-white">
                   {(() => {
-                    const completedOrders = orders.filter(o => o.branchId === currentUser.branchId && o.status === OrderStatus.SELESAI);
+                    const completedOrders = orders.filter(o => (o.branchId === currentUser.branchId || (effectiveRole === 'owner' && !o.branchId)) && o.status === OrderStatus.SELESAI);
                     
                     // Apply filters
                     const filteredCompleted = completedOrders.filter(o => {
@@ -6840,7 +6904,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     type="button"
                     onClick={() => {
                       if (!isPrinterConnected) {
-                        alert("⚠️ Printer Bluetooth belum terhubung! Silakan gunakan tombol 'Sambung Bluetooth' di bagian atas layar untuk mengkoneksikan printer.");
+                        showToast("⚠️ Printer Bluetooth belum terhubung! Klik 'Sambung Bluetooth' di atas layar.");
                         return;
                       }
                       const txt = generateTextReceipt(activeInvoice, settings, currentUser, receiptTemplateMode);
@@ -6914,13 +6978,14 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
               <button
                 type="button"
                 onClick={() => {
-                  const match = orders.find(o => o.invoiceNumber === scannerInput);
+                  const needle = scannerInput.trim().toUpperCase();
+                  const match = orders.find(o => (o.invoiceNumber || '').trim().toUpperCase() === needle);
                   if (match) {
                     setShowScannerSim(false);
                     setActiveInvoice(match);
                     setShowInvoiceModal(true);
                   } else {
-                    alert("Nomor invoice tidak ditemukan di PostgreSQL!");
+                    showToast("Nomor nota tidak ditemukan!");
                   }
                 }}
                 className="flex-1 py-2 bg-sky-500 hover:bg-sky-600 text-slate-950 font-extrabold rounded-lg"
@@ -7288,7 +7353,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   {[
                     { m: 'Cash', label: '💵 CASH / TUNAI', desc: 'Pembayaran fisik uang tunai langsung ke kasir' },
                     { m: 'Transfer', label: '🏦 TRANSFER BANK', desc: 'Transfer rekening bank usaha laundry' },
-                    { m: 'QRIS', label: '📱 QRIS STATIS', desc: 'Scan QRIS outlet & catat nomor referensi untuk rekonsiliasi' },
+                    { m: 'QRIS', label: '📱 QRIS', desc: 'Pembayaran langsung via QRIS outlet (tanpa kode referensi)' },
                     { m: 'Deposit', label: '💳 SALDO DEPOSIT', desc: 'Potong dari saldo deposit member aktif' }
                   ].map(opt => {
                     const isDeposit = opt.m === 'Deposit';
@@ -7341,11 +7406,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                 </div>
               </>
             ) : (
-              // QRIS Statis Screen (verifikasi manual dengan nomor referensi & tanda perlu rekonsiliasi)
+              // QRIS Outlet Screen (langsung konfirmasi tanpa input kode referensi atau persetujuan Owner)
               <div className="text-center space-y-4 py-2 animate-fadeIn">
                 <div className="flex items-center justify-between border-b border-slate-100 pb-2.5">
-                  <span className="font-extrabold text-[10px] bg-sky-50 text-sky-800 px-2 py-1 rounded-md uppercase tracking-wider">QRIS Statis Outlet</span>
-                  <span className="text-[9px] text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md font-bold">Perlu Rekonsiliasi</span>
+                  <span className="font-extrabold text-[10px] bg-sky-50 text-sky-800 px-2 py-1 rounded-md uppercase tracking-wider">QRIS Outlet</span>
+                  <span className="text-[9px] text-emerald-800 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-md font-bold">Langsung Lunas</span>
                 </div>
 
                 <div className="space-y-3 flex flex-col items-center">
@@ -7353,15 +7418,15 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     {qrisStaticPreviewUrl ? (
                       <CloudImage
                         src={qrisStaticPreviewUrl}
-                        alt="QRIS Statis Outlet"
+                        alt="QRIS Outlet"
                         className="w-48 h-48 rounded object-contain"
                       />
                     ) : (
                       <div className="w-48 h-48 bg-white rounded border border-dashed border-slate-300 flex flex-col items-center justify-center p-3 gap-2">
                         <QrCode className="w-16 h-16 text-slate-400" />
-                        <span className="text-[10px] font-extrabold text-slate-700">Scan Standee QRIS Outlet</span>
+                        <span className="text-[10px] font-extrabold text-slate-700">Scan QRIS Outlet</span>
                         <span className="text-[9px] text-slate-500 leading-tight">
-                          Gambar QRIS statis belum diunggah di pengaturan Owner.
+                          Pembayaran dapat langsung dikonfirmasi setelah pelanggan membayar via QRIS.
                         </span>
                         {settings.qrisMerchantId && (
                           <span className="text-[9px] font-mono text-slate-500">NMID: {settings.qrisMerchantId}</span>
@@ -7375,38 +7440,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     <p className="text-lg font-black text-slate-900 mt-0.5">Rp {totalCartAmount.toLocaleString('id-ID')}</p>
                   </div>
 
-                  <div className="w-full text-left space-y-1">
-                    <label className="text-[10px] font-extrabold text-slate-700 uppercase block">
-                      Nomor Referensi / RRN QRIS (Wajib)
-                    </label>
-                    <input
-                      type="text"
-                      value={qrisReferenceDraft}
-                      onChange={(e) => setQrisReferenceDraft(e.target.value)}
-                      placeholder="Contoh: 123456789012"
-                      maxLength={100}
-                      className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-mono font-bold focus:outline-none focus:border-sky-500"
-                    />
-                    <p className="text-[9.5px] text-amber-700 font-medium">
-                      Pembayaran ditandai <strong>Perlu Rekonsiliasi</strong> hingga diverifikasi Owner pada mutasi merchant.
-                    </p>
-                  </div>
-
                   <button
                     type="button"
-                    disabled={qrisReferenceDraft.trim().length < 4}
                     onClick={() => {
-                      setQrisCheckoutReference(qrisReferenceDraft.trim());
+                      setQrisCheckoutReference('');
+                      setQrisReferenceDraft('');
                       setPaymentMethod('QRIS');
                       setPaidStatus('Lunas');
                       setShowPaymentChoiceModal(false);
                       setQrisModalStatus('idle');
-                      showToast('🟢 QRIS Statis dipilih (Wajib Rekonsiliasi Owner)!');
+                      showToast('🟢 Pembayaran QRIS dipilih — status LUNAS!');
                     }}
-                    className="w-full py-2.5 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 disabled:opacity-40 disabled:cursor-not-allowed font-extrabold text-[11px] text-white rounded-xl shadow-md transition cursor-pointer flex items-center justify-center gap-1.5"
+                    className="w-full py-2.5 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 font-extrabold text-[11px] text-white rounded-xl shadow-md transition cursor-pointer flex items-center justify-center gap-1.5"
                     id="btn-confirm-qris-local"
                   >
-                    ✅ SIMPAN REFERENSI &amp; TANDAI LUNAS
+                    ✅ KONFIRMASI LUNAS VIA QRIS
                   </button>
                 </div>
 
@@ -7546,6 +7594,131 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       )}
 
       {/* ========================================================= */}
+      {/* POPUP KONFIRMASI TRANSAKSI GANDA (ANTI-DUPLIKAT)          */}
+      {/* ========================================================= */}
+      {showDuplicateOrderModal && duplicateOrderMatches.length > 0 && (() => {
+        const matchedInvoicesText = duplicateOrderMatches.map(m => m.order.invoiceNumber).join(', ');
+        return (
+          <div className="fixed inset-0 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4 z-[70]" id="duplicate-order-confirm-modal">
+            <div className="bg-white rounded-3xl p-5 sm:p-6 max-w-md w-full border border-amber-200 shadow-2xl space-y-4 animate-scaleIn">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-2xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div className="space-y-0.5 text-left">
+                  <span className="text-[10px] font-black uppercase tracking-wider text-amber-700 block">
+                    Peringatan Transaksi Ganda
+                  </span>
+                  <h4 className="font-extrabold text-slate-900 text-sm">
+                    Transaksi Identik Terdeteksi
+                  </h4>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    Sudah ada transaksi dengan <strong>nama pelanggan</strong> dan <strong>layanan yang sama persis</strong> dalam {DUPLICATE_ORDER_WINDOW_MINUTES} menit terakhir.
+                  </p>
+                </div>
+              </div>
+
+              <div className="max-h-40 overflow-y-auto space-y-2 pr-0.5">
+                {duplicateOrderMatches.map(({ order: matchedOrd, elapsedSeconds }) => (
+                  <div
+                    key={matchedOrd.id}
+                    className="p-3 bg-amber-50/70 border border-amber-200/80 rounded-2xl text-[11px] space-y-1 text-left"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-mono font-black text-slate-900">{matchedOrd.invoiceNumber}</span>
+                      <span className="text-[10px] font-bold text-amber-800 bg-amber-100 px-2 py-0.5 rounded-full">
+                        {formatElapsedSinceOrder(elapsedSeconds)}
+                      </span>
+                    </div>
+                    <div className="font-bold text-slate-800">{matchedOrd.customerName}</div>
+                    <div className="text-slate-600 leading-snug">
+                      {formatMatchedServicesSummary(matchedOrd.items)}
+                    </div>
+                    <div className="flex items-center justify-between pt-1 border-t border-amber-200/60">
+                      <span className="text-[10px] font-semibold text-slate-500">Status: {matchedOrd.status}</span>
+                      <span className="font-mono font-black text-slate-900">
+                        Rp {toIntRupiah(matchedOrd.total ?? matchedOrd.totalAmount).toLocaleString('id-ID')}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="space-y-1.5 text-left">
+                <label className="block text-[10.5px] font-extrabold text-slate-700 uppercase tracking-wide">
+                  Alasan Membuat Transaksi Ganda <span className="text-rose-600">*</span>
+                </label>
+                <textarea
+                  rows={3}
+                  maxLength={500}
+                  autoFocus
+                  value={duplicateOrderReason}
+                  onChange={(e) => {
+                    setDuplicateOrderReason(e.target.value);
+                    if (duplicateOrderReasonError && e.target.value.trim().length >= MIN_DUPLICATE_REASON_LENGTH) {
+                      setDuplicateOrderReasonError('');
+                    }
+                  }}
+                  placeholder="Contoh: Pelanggan membawa kantong cucian kedua dengan berat & layanan yang sama..."
+                  className={`w-full bg-slate-50 border rounded-xl p-2.5 text-xs font-semibold text-slate-800 focus:bg-white focus:outline-none transition resize-none ${
+                    duplicateOrderReasonError
+                      ? 'border-rose-400 focus:border-rose-500 ring-1 ring-rose-200'
+                      : 'border-slate-200 focus:border-amber-500'
+                  }`}
+                />
+                <div className="flex items-center justify-between text-[10px]">
+                  {duplicateOrderReasonError ? (
+                    <span className="text-rose-600 font-bold">{duplicateOrderReasonError}</span>
+                  ) : (
+                    <span className="text-slate-400 font-medium">Wajib diisi (min. {MIN_DUPLICATE_REASON_LENGTH} karakter) untuk riwayat audit</span>
+                  )}
+                  <span className="text-slate-400 font-mono">{duplicateOrderReason.length}/500</span>
+                </div>
+              </div>
+
+              <div className="flex gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDuplicateOrderModal(false);
+                    setDuplicateOrderReason('');
+                    setDuplicateOrderReasonError('');
+                    setConfirmedDuplicateMeta(null);
+                  }}
+                  className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-xs transition cursor-pointer"
+                >
+                  Batal (Periksa Ulang)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const trimmed = duplicateOrderReason.trim();
+                    if (trimmed.length < MIN_DUPLICATE_REASON_LENGTH) {
+                      setDuplicateOrderReasonError(`Isi alasan minimal ${MIN_DUPLICATE_REASON_LENGTH} karakter.`);
+                      return;
+                    }
+                    setConfirmedDuplicateMeta({ reason: trimmed, matchedInvoices: matchedInvoicesText });
+                    setShowDuplicateOrderModal(false);
+                    setDuplicateOrderReason('');
+                    setDuplicateOrderReasonError('');
+                    if (duplicateConfirmTarget === 'finalize') {
+                      finalizePendingNewTransaction(trimmed, matchedInvoicesText);
+                    } else {
+                      setShowCheckoutConfirmModal(true);
+                    }
+                  }}
+                  className="flex-1 py-2.5 bg-amber-600 hover:bg-amber-700 text-white font-black rounded-xl text-xs transition shadow-md cursor-pointer active:scale-95"
+                  id="btn-confirm-duplicate-order"
+                >
+                  Tetap Buat Transaksi
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ========================================================= */}
       {/* NEW: POPUP PILIHAN PRINT NOTA ATAU KIRIM WHATSAPP */}
       {/* ========================================================= */}
       {showInvoiceChoiceModal && activeInvoice && (() => {
@@ -7607,7 +7780,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   <>
                     <button
                       type="button"
-                      onClick={finalizePendingNewTransaction}
+                      onClick={() => finalizePendingNewTransaction()}
                       className="w-full py-3 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white font-black rounded-xl text-center text-xs transition cursor-pointer shadow-md flex items-center justify-center gap-1.5"
                       id="btn-invoice-choice-selesai"
                     >
@@ -7652,8 +7825,12 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           <div className="bg-slate-900 border border-slate-800 rounded-3xl p-5 max-w-sm w-full shadow-2xl space-y-4 my-8 animate-fadeIn">
             <div className="flex items-center justify-between border-b border-slate-800 pb-2.5">
               <div>
-                <h4 className="text-xs font-bold text-sky-400 uppercase tracking-wider">🖨️ Template Print POS-58 mm</h4>
-                <p className="text-[9px] text-slate-400">Dimensi presisi 58mm printer bluetooth kasir HP</p>
+                <h4 className="text-xs font-bold text-sky-400 uppercase tracking-wider">
+                  🖨️ Template Print POS-{resolvePaperSize(settings.paperSize)} mm
+                </h4>
+                <p className="text-[9px] text-slate-400">
+                  {getPaperColumns(settings.paperSize)} karakter/baris • sinkron dengan hasil cetak fisik
+                </p>
               </div>
               <button
                 type="button"
@@ -7846,7 +8023,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             contentEditable={true}
                             suppressContentEditableWarning={true}
                           >
-                            {s.showPrefix ? `Tgl   : ${new Date(activeInvoice.createdAt).toLocaleDateString('id-ID')}` : new Date(activeInvoice.createdAt).toLocaleDateString('id-ID')}
+                            {s.showPrefix ? `Tgl   : ${formatReceiptDateTime(activeInvoice.createdAt)}` : formatReceiptDateTime(activeInvoice.createdAt)}
                           </div>
                         );
 
@@ -7945,7 +8122,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             contentEditable={true}
                             suppressContentEditableWarning={true}
                           >
-                            {s.showPrefix ? `Aroma : ${getPerfumeEmoji(activeInvoice.perfume)} ${activeInvoice.perfume.toUpperCase()}` : `${getPerfumeEmoji(activeInvoice.perfume)} ${activeInvoice.perfume.toUpperCase()}`}
+                            {s.showPrefix ? `Aroma : ${toSafeThermalAscii(activeInvoice.perfume).toUpperCase()}` : toSafeThermalAscii(activeInvoice.perfume).toUpperCase()}
                           </div>
                         );
 
@@ -8070,20 +8247,20 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                 {s.showPrefix ? (
                                   <>
                                     <span>TOTAL BIAYA:</span>
-                                    <span>Rp {activeInvoice.totalAmount.toLocaleString()}</span>
+                                    <span>{formatReceiptRupiah(activeInvoice.totalAmount)}</span>
                                   </>
                                 ) : (
-                                  <span className="w-full text-center block">Rp {activeInvoice.totalAmount.toLocaleString()}</span>
+                                  <span className="w-full block">{formatReceiptRupiah(activeInvoice.totalAmount)}</span>
                                 )}
                               </div>
                               <div className="flex justify-between text-[8px] text-black">
                                 {s.showPrefix ? (
                                   <>
                                     <span>PAID STATE:</span>
-                                    <span>{activeInvoice.paymentStatus === 'Lunas' ? 'LUNAS (Rp 0)' : `BILL (Rp ${activeInvoice.totalAmount.toLocaleString()})`}</span>
+                                    <span>{activeInvoice.paymentStatus === 'Lunas' ? 'LUNAS (Rp 0)' : `BILL (${formatReceiptRupiah(activeInvoice.totalAmount)})`}</span>
                                   </>
                                 ) : (
-                                  <span className="w-full text-center block">{activeInvoice.paymentStatus === 'Lunas' ? 'LUNAS (Rp 0)' : `BILL (Rp ${activeInvoice.totalAmount.toLocaleString()})`}</span>
+                                  <span className="w-full block">{activeInvoice.paymentStatus === 'Lunas' ? 'LUNAS (Rp 0)' : `BILL (${formatReceiptRupiah(activeInvoice.totalAmount)})`}</span>
                                 )}
                               </div>
                               {activeInvoice.paymentStatus === 'Bayar DP' && (
@@ -8296,7 +8473,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                 type="button"
                 onClick={() => {
                   if (!isPrinterConnected) {
-                    alert("⚠️ Printer Bluetooth belum terhubung! Silakan gunakan tombol 'Sambung Bluetooth' di bagian atas layar untuk mengkoneksikan printer secara langsung.");
+                    showToast("⚠️ Printer Bluetooth belum terhubung! Klik 'Sambung Bluetooth' di atas layar.");
                     return;
                   }
                   const txt = generateTextReceipt(activeInvoice, settings, currentUser, receiptTemplateMode);
@@ -8355,7 +8532,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
               {pendingNewTransaction && pendingNewTransaction.order.id === activeInvoice.id && (
                 <button
                   type="button"
-                  onClick={finalizePendingNewTransaction}
+                  onClick={() => finalizePendingNewTransaction()}
                   className="w-full py-2.5 bg-emerald-500 hover:bg-emerald-600 text-white font-black rounded-xl text-center text-xs transition flex items-center justify-center gap-1.5 cursor-pointer shadow-md"
                   id="btn-thermal-selesai"
                 >
@@ -8717,10 +8894,18 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       key={size.id}
                       type="button"
                       onClick={() => {
-                        setPrinterPaperSize(size.id as PaperSize);
-                        localStorage.setItem('laughdry_paper_size', size.id.toString());
-                        GlobalPrinterManager.paperSize = size.id as PaperSize;
-                        showToast(`Ukuran kertas struk diatur ke: ${size.id}mm`);
+                        const nextSize = size.id as PaperSize;
+                        setPrinterPaperSize(nextSize);
+                        localStorage.setItem('laughdry_paper_size', String(nextSize));
+                        GlobalPrinterManager.setPaperSize(nextSize);
+                        if (currentUser.role === 'owner' || effectiveRole === 'owner') {
+                          const updated = { ...settings, paperSize: nextSize };
+                          LaughDryDatabase.saveSettings(updated);
+                          setSettings(updated);
+                        } else {
+                          setSettings((prev: any) => ({ ...prev, paperSize: nextSize }));
+                        }
+                        showToast(`Ukuran kertas struk diatur ke: ${nextSize}mm`);
                       }}
                       className={`p-3 rounded-2xl border text-left flex flex-col justify-between transition cursor-pointer ${
                         isSel
@@ -9606,7 +9791,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                 onClick={() => {
                   const weightVal = parseFloat(kiloanWeightInputText);
                   if (isNaN(weightVal) || weightVal <= 0) {
-                    alert("Harap masukkan angka berat kg yang valid!");
+                    showToast("Harap masukkan angka berat kg yang valid!");
                     return;
                   }
                   addToCart(kiloanWeightModalService, weightVal);
@@ -10121,15 +10306,6 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                 </button>
                               ))}
                             </div>
-                            {correctionMethod === 'QRIS' && (
-                              <input
-                                type="text"
-                                value={correctionQrisRef}
-                                onChange={(e) => setCorrectionQrisRef(e.target.value)}
-                                placeholder="Nomor referensi refund QRIS (min. 4 karakter)"
-                                className="w-full bg-white border border-amber-300 rounded-xl px-2.5 py-1.5 text-xs font-mono"
-                              />
-                            )}
                           </div>
                         )}
                       </div>
@@ -10771,33 +10947,18 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       )}
                     </div>
 
-                    <div className="space-y-1 text-left">
-                      <label className="text-[10px] font-extrabold text-slate-700 uppercase block">
-                        Nomor Referensi / RRN QRIS (Wajib)
-                      </label>
-                      <input
-                        type="text"
-                        value={qrisReferenceDraft}
-                        onChange={(e) => setQrisReferenceDraft(e.target.value)}
-                        placeholder="Contoh: 123456789012"
-                        maxLength={100}
-                        className="w-full bg-white border border-slate-300 rounded-xl px-3 py-2 text-xs font-mono font-bold focus:outline-none focus:border-sky-500"
-                      />
-                    </div>
-
                     <div className="space-y-2">
                       <button
                         type="button"
-                        disabled={qrisReferenceDraft.trim().length < 4}
                         onClick={() => {
-                          const ok = executeReadyToSelesai(paymentTransitionOrderId, 'QRIS', qrisReferenceDraft.trim());
+                          const ok = executeReadyToSelesai(paymentTransitionOrderId, 'QRIS');
                           if (ok) {
                             setQrisReferenceDraft('');
                           }
                         }}
-                        className="w-full py-2.5 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-black text-xs rounded-xl shadow-xs transition cursor-pointer text-center"
+                        className="w-full py-2.5 bg-emerald-500 hover:bg-emerald-600 text-white font-black text-xs rounded-xl shadow-xs transition cursor-pointer text-center"
                       >
-                        ✅ Konfirmasi Referensi &amp; Pelunasan QRIS
+                        ✅ Konfirmasi Pelunasan QRIS
                       </button>
 
                       <button
@@ -11435,7 +11596,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
               {pendingNewTransaction && whatsAppPreviewModal.order?.id === pendingNewTransaction.order.id && (
                 <button
                   type="button"
-                  onClick={finalizePendingNewTransaction}
+                  onClick={() => finalizePendingNewTransaction()}
                   className="w-full py-2.5 bg-gradient-to-r from-emerald-500 to-teal-600 hover:from-emerald-600 hover:to-teal-700 text-white rounded-xl font-black text-xs transition cursor-pointer flex items-center justify-center gap-1.5 shadow-md"
                   id="btn-wa-preview-selesai"
                 >

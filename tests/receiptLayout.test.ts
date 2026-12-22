@@ -83,3 +83,20 @@ test('createReceiptDividerTracker prevents leading, consecutive, and trailing du
     'qris_block',
   ]);
 });
+
+test('resolvePaperSize and getPaperColumns default safely to 58mm (32 cols)', async () => {
+  const { resolvePaperSize, getPaperColumns, formatReceiptRupiah, toSafeThermalAscii, wrapReceiptText } = await import('../src/domain/receiptLayout');
+  assert.equal(resolvePaperSize(undefined), 58);
+  assert.equal(resolvePaperSize(58), 58);
+  assert.equal(resolvePaperSize(80), 80);
+  assert.equal(resolvePaperSize('80'), 80);
+  assert.equal(resolvePaperSize('invalid'), 58);
+  assert.equal(getPaperColumns(58), 32);
+  assert.equal(getPaperColumns(80), 48);
+  assert.equal(formatReceiptRupiah(24000), 'Rp 24.000');
+  assert.equal(toSafeThermalAscii('🌸 FLORAL'), 'FLORAL');
+  assert.deepEqual(
+    wrapReceiptText('Notes: "Tas hijau alfamart uk sedang"', 32),
+    ['Notes: "Tas hijau alfamart uk', 'sedang"']
+  );
+});

@@ -2,6 +2,29 @@ import React, { useState } from 'react';
 import { Expense, User, ExpenseCategory } from '../types';
 import { LaughDryDatabase } from '../data/mockDatabase';
 import { hasPermission } from '../utils/rbac';
+import { toIntRupiah } from '../domain/pricing';
+
+const safeToIsoDate = (dateInput?: string): string => {
+  if (!dateInput) return new Date().toISOString();
+  const parsed = new Date(dateInput);
+  return Number.isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
+};
+
+const safeFormatDateId = (dateInput?: string): string => {
+  if (!dateInput) return '-';
+  const parsed = new Date(dateInput);
+  if (Number.isNaN(parsed.getTime())) return '-';
+  return parsed.toLocaleDateString('id-ID', { day: '2-digit', month: 'short' });
+};
+
+const parseIndonesianRupiah = (raw: string): number => {
+  const cleaned = String(raw || '').trim().replace(/[^\d.,]/g, '');
+  if (!cleaned) return 0;
+  // Treat dots/commas as thousand separators unless there's a trailing 1-2 digit decimal
+  const normalized = cleaned.replace(/[.,](\d{1,2})$/, '.$1').replace(/[.,](?=\d{3}\b)/g, '');
+  const num = Number(normalized);
+  return Number.isFinite(num) ? Math.round(num) : 0;
+};
 
 interface ExpenseManagementProps {
   expenses: Expense[];
@@ -40,27 +63,29 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
       onShowToast('⛔ Akses ditolak: izin Tulis Pengeluaran tidak aktif.');
       return;
     }
-    if (!expenseForm.description || !expenseForm.amount) {
-      alert("Lengkapi deskripsi dan jumlah nominal pengeluaran!");
+    if (!expenseForm.description.trim() || !expenseForm.amount) {
+      onShowToast("Lengkapi deskripsi dan jumlah nominal pengeluaran!");
       return;
     }
 
-    const amountSanitized = expenseForm.amount.replace(/[,.]/g, '');
-    const amountVal = parseFloat(amountSanitized);
-    if (isNaN(amountVal) || amountVal <= 0) {
-      alert("Masukkan nominal rupiah pengeluaran yang valid!");
+    const amountVal = parseIndonesianRupiah(expenseForm.amount);
+    if (!Number.isFinite(amountVal) || amountVal <= 0) {
+      onShowToast("Masukkan nominal rupiah pengeluaran yang valid!");
       return;
     }
+
+    const trimmedDesc = expenseForm.description.trim();
+    const latestExpenses = LaughDryDatabase.getExpenses();
 
     if (editingExpense) {
-      const updatedExpenses = expenses.map(e => {
+      const updatedExpenses = latestExpenses.map(e => {
         if (e.id === editingExpense.id) {
           return {
             ...e,
-            description: expenseForm.description,
+            description: trimmedDesc,
             category: expenseForm.category,
             amount: amountVal,
-            date: expenseForm.date ? new Date(expenseForm.date).toISOString() : e.date,
+            date: expenseForm.date ? safeToIsoDate(expenseForm.date) : e.date,
             paymentMethod: expenseForm.paymentMethod,
           };
         }
@@ -68,14 +93,14 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
       });
 
       LaughDryDatabase.saveExpenses(updatedExpenses);
-      setExpenses(updatedExpenses);
+      setExpenses(LaughDryDatabase.getExpenses());
 
       LaughDryDatabase.logActivity(
         currentUser.id,
         currentUser.name,
         currentUser.role,
         'EXPENSE_UPDATE',
-        `Mengubah pengeluaran [${editingExpense.category}] "${editingExpense.description}" menjadi "${expenseForm.description}" Rp ${amountVal.toLocaleString()} (${expenseForm.paymentMethod})`
+        `Mengubah pengeluaran [${editingExpense.category}] "${editingExpense.description}" menjadi "${trimmedDesc}" Rp ${amountVal.toLocaleString('id-ID')} (${expenseForm.paymentMethod})`
       );
 
       setEditingExpense(null);
@@ -93,26 +118,25 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
 
     const newExpense: Expense = {
       id: `exp-${Date.now()}`,
-      description: expenseForm.description,
+      description: trimmedDesc,
       category: expenseForm.category,
       amount: amountVal,
       branchId: currentUser.branchId,
-      date: expenseForm.date ? new Date(expenseForm.date).toISOString() : new Date().toISOString(),
+      date: safeToIsoDate(expenseForm.date),
       recordedBy: currentUser.name,
       paymentMethod: expenseForm.paymentMethod,
     };
 
-    const currentExpenses = LaughDryDatabase.getExpenses();
-    const updatedExpenses = [newExpense, ...currentExpenses];
+    const updatedExpenses = [newExpense, ...latestExpenses];
     LaughDryDatabase.saveExpenses(updatedExpenses);
-    setExpenses(updatedExpenses);
+    setExpenses(LaughDryDatabase.getExpenses());
 
     LaughDryDatabase.logActivity(
         currentUser.id,
         currentUser.name,
         currentUser.role,
         'EXPENSE_CREATE',
-        `Mencatat pengeluaran [${expenseForm.category}] ${expenseForm.description} sebesar Rp ${amountVal.toLocaleString()} [${expenseForm.paymentMethod}]`
+        `Mencatat pengeluaran [${expenseForm.category}] ${trimmedDesc} sebesar Rp ${amountVal.toLocaleString('id-ID')} [${expenseForm.paymentMethod}]`
     );
 
     setExpenseForm({
@@ -158,11 +182,11 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
       onShowToast('⛔ Akses ditolak: izin Tulis Pengeluaran tidak aktif.');
       return;
     }
-    const exp = expenses.find(e => e.id === expenseId);
+    const latestExpenses = LaughDryDatabase.getExpenses();
+    const exp = latestExpenses.find(e => e.id === expenseId) || expenses.find(e => e.id === expenseId);
     if (!exp) return;
-    const updated = expenses.filter(e => e.id !== expenseId);
-    LaughDryDatabase.saveExpenses(updated);
-    setExpenses(updated);
+    LaughDryDatabase.deleteExpenseById(expenseId);
+    setExpenses(LaughDryDatabase.getExpenses());
     LaughDryDatabase.logActivity(
       currentUser.id,
       currentUser.name,
@@ -182,7 +206,7 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
 
   const filteredBranchExps = branchExps.filter(e => {
     const expDate = new Date(e.date);
-    return expDate >= oneWeekAgo;
+    return !Number.isNaN(expDate.getTime()) && expDate >= oneWeekAgo;
   });
 
   const [currentPage, setCurrentPage] = useState(1);
@@ -202,14 +226,18 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
   const sortedBranchExps = [...filteredBranchExps].sort((a, b) => {
     const dir = sortDir === 'asc' ? 1 : -1;
     if (sortBy === 'amount') {
-      return ((Number(a.amount) || 0) - (Number(b.amount) || 0)) * dir;
+      return (toIntRupiah(a.amount) - toIntRupiah(b.amount)) * dir;
     }
     if (sortBy === 'category') {
       const catCmp = (a.category || '').localeCompare(b.category || '', 'id-ID');
       if (catCmp !== 0) return catCmp * dir;
-      return new Date(b.date).getTime() - new Date(a.date).getTime();
+      const tb = new Date(b.date).getTime();
+      const ta = new Date(a.date).getTime();
+      return (Number.isNaN(tb) ? 0 : tb) - (Number.isNaN(ta) ? 0 : ta);
     }
-    const timeDiff = new Date(a.date).getTime() - new Date(b.date).getTime();
+    const ta = new Date(a.date).getTime();
+    const tb = new Date(b.date).getTime();
+    const timeDiff = (Number.isNaN(ta) ? 0 : ta) - (Number.isNaN(tb) ? 0 : tb);
     return timeDiff * dir;
   });
 
@@ -217,7 +245,7 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
   const totalPages = Math.ceil(sortedBranchExps.length / itemsPerPage) || 1;
   const safePage = Math.min(currentPage, totalPages);
   const paginatedExpenses = sortedBranchExps.slice((safePage - 1) * itemsPerPage, safePage * itemsPerPage);
-  const weeklyExpenseTotal = sortedBranchExps.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  const weeklyExpenseTotal = sortedBranchExps.reduce((sum, e) => sum + toIntRupiah(e.amount), 0);
 
   if (!isAuthorized) {
     return (
@@ -406,7 +434,7 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
                       </span>
                     </div>
                     <div className="text-[9.5px] text-slate-400 font-medium flex items-center gap-1.5 truncate mt-0.5">
-                      <span>{new Date(exp.date).toLocaleDateString('id-ID', { day: '2-digit', month: 'short' })}</span>
+                      <span>{safeFormatDateId(exp.date)}</span>
                       <span>&bull;</span>
                       <span className={exp.paymentMethod === 'QRIS' ? 'text-purple-600 font-semibold' : 'text-emerald-600 font-semibold'}>
                         {exp.paymentMethod === 'QRIS' ? 'QRIS' : 'Cash'}
@@ -418,7 +446,7 @@ export const ExpenseManagement: React.FC<ExpenseManagementProps> = ({
 
                   <div className="flex items-center gap-1.5 shrink-0 font-sans">
                     <span className="font-extrabold text-rose-600 text-[11.5px] font-mono whitespace-nowrap">
-                      Rp {exp.amount.toLocaleString('id-ID')}
+                      Rp {toIntRupiah(exp.amount).toLocaleString('id-ID')}
                     </span>
                     <div className="flex items-center gap-0.5">
                       <button

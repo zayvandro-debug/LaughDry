@@ -18,14 +18,28 @@ export default function AttendanceMap({
   const mapContainerRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<any>(null);
 
+  const safeRadius = Number.isFinite(radiusMeters) && radiusMeters > 0 ? radiusMeters : 2000;
+  const formattedRadius =
+    safeRadius >= 1000
+      ? `${Number((safeRadius / 1000).toFixed(1))} KM`
+      : `${Math.round(safeRadius)} M`;
+
   useEffect(() => {
+    const hasValidCoords =
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      Number.isFinite(branchLat) &&
+      Number.isFinite(branchLng);
+    if (!hasValidCoords) return;
+
     let isMounted = true;
-    let checkLInterval: any = null;
+    let checkLInterval: ReturnType<typeof setInterval> | null = null;
+    let pollAttempts = 0;
+    const MAX_POLL_ATTEMPTS = 50; // 5 seconds max
 
     const initMapInstance = (L: any) => {
       if (!isMounted || !mapContainerRef.current) return;
       try {
-        // If the map has not been initialized yet, build it
         if (!mapRef.current) {
           mapRef.current = L.map(mapContainerRef.current, {
             zoomControl: false,
@@ -36,7 +50,6 @@ export default function AttendanceMap({
             maxZoom: 18,
           }).addTo(mapRef.current);
         } else {
-          // Map elements already exist, clear existing layer elements first
           mapRef.current.eachLayer((layer: any) => {
             if (layer instanceof L.Marker || layer instanceof L.Circle) {
               mapRef.current.removeLayer(layer);
@@ -46,29 +59,24 @@ export default function AttendanceMap({
 
         const map = mapRef.current;
 
-        // Draw the allowed geo-fence limit circle of 2KM
-        const zoneColor = '#4f46e5'; // Premium Indigo
-        const geofenceCircle = L.circle([branchLat, branchLng], {
+        const zoneColor = '#4f46e5';
+        L.circle([branchLat, branchLng], {
           color: zoneColor,
           fillColor: '#818cf8',
           fillOpacity: 0.15,
-          radius: radiusMeters,
+          radius: safeRadius,
           weight: 1.5,
           dashArray: '5, 5'
         }).addTo(map);
 
-        // Branch/Outlet Marker Customization with custom popup text
         const branchMarker = L.marker([branchLat, branchLng]).addTo(map)
-          .bindPopup(`<div style="font-family: sans-serif; font-size: 11px;"><strong style="color: #4f46e5;">Oultet Laundry</strong><br/>Koordinat Pusat Geofence</div>`);
+          .bindPopup(`<div style="font-family: sans-serif; font-size: 11px;"><strong style="color: #4f46e5;">Outlet Laundry</strong><br/>Koordinat Pusat Geofence</div>`);
 
-        // Employee current position Marker
         const employeeMarker = L.marker([lat, lng]).addTo(map)
           .bindPopup(`<div style="font-family: sans-serif; font-size: 11px;"><strong style="color: #64748b;">Lokasi Anda</strong><br/>Presensi Disini</div>`);
 
-        // Automatically pad & scale viewport to show both points perfectly
         const bounds = L.featureGroup([branchMarker, employeeMarker]).getBounds();
         map.fitBounds(bounds.pad(0.2));
-
       } catch (error) {
         console.error("Failed to render Leaflet map:", error);
       }
@@ -81,7 +89,6 @@ export default function AttendanceMap({
         return;
       }
 
-      // Add CSS if not present
       if (!document.getElementById('leaflet-css-link')) {
         const link = document.createElement('link');
         link.id = 'leaflet-css-link';
@@ -91,7 +98,6 @@ export default function AttendanceMap({
         document.head.appendChild(link);
       }
 
-      // Add JS if not present
       if (!document.getElementById('leaflet-js-script')) {
         const script = document.createElement('script');
         script.id = 'leaflet-js-script';
@@ -108,14 +114,16 @@ export default function AttendanceMap({
         };
         document.head.appendChild(script);
       } else {
-        // script wrapper element exists but L might be loading, let's poll
         checkLInterval = setInterval(() => {
+          pollAttempts += 1;
           const polledL = (window as any).L;
           if (polledL) {
-            clearInterval(checkLInterval);
+            if (checkLInterval) clearInterval(checkLInterval);
             if (isMounted) {
               initMapInstance(polledL);
             }
+          } else if (pollAttempts >= MAX_POLL_ATTEMPTS) {
+            if (checkLInterval) clearInterval(checkLInterval);
           }
         }, 100);
       }
@@ -126,8 +134,16 @@ export default function AttendanceMap({
     return () => {
       isMounted = false;
       if (checkLInterval) clearInterval(checkLInterval);
+      if (mapRef.current) {
+        try {
+          mapRef.current.remove();
+        } catch (err) {
+          console.warn('Leaflet cleanup skipped:', err);
+        }
+        mapRef.current = null;
+      }
     };
-  }, [lat, lng, branchLat, branchLng, radiusMeters]);
+  }, [lat, lng, branchLat, branchLng, safeRadius]);
 
   return (
     <div className="space-y-1.5">
@@ -135,7 +151,7 @@ export default function AttendanceMap({
         <span className="text-[10px] font-black uppercase text-slate-500 tracking-wider">Peta Visualisasi Radius Presensi (Leaflet Live)</span>
         <div className="flex items-center gap-1.5">
           <span className="inline-block w-2 h-2 rounded-full bg-indigo-500 animate-pulse"></span>
-          <span className="text-[10px] font-bold text-indigo-600">Batas Toleransi: 2 KM</span>
+          <span className="text-[10px] font-bold text-indigo-600">Batas Toleransi: {formattedRadius}</span>
         </div>
       </div>
       <div className="relative rounded-2xl overflow-hidden border border-slate-200 shadow-sm bg-slate-100">

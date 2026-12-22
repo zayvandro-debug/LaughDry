@@ -43,7 +43,8 @@ async function startServer() {
       req.query.mode === "customer" ||
       req.query.t !== undefined ||
       req.query.phone !== undefined ||
-      req.query.invoice !== undefined;
+      req.query.invoice !== undefined ||
+      req.query.nota !== undefined;
     res.json({
       isCustomerOnly,
       hostname,

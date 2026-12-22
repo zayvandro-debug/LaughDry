@@ -28,7 +28,6 @@ import FirebaseGate from './components/FirebaseGate';
 import OwnerDashboard from './components/OwnerDashboard';
 import EmployeeConsole from './components/EmployeeConsole';
 import CustomerTracking from './components/CustomerTracking';
-import PRDDocument from './components/PRDDocument';
 import CloudImage from './components/CloudImage';
 import RoleSelectionScreen, { OwnerRoleIllustration, CashierRoleIllustration } from './components/RoleSelectionScreen';
 import logoImg from './assets/images/logo_laughdry_1781839107009.jpg';
@@ -48,7 +47,7 @@ export default function App() {
   const [isCustomerOnly, setIsCustomerOnly] = useState<boolean>(() => {
     const queryParams = new URLSearchParams(window.location.search);
 
-    if (queryParams.has('t') || queryParams.has('phone') || queryParams.has('invoice')) {
+    if (queryParams.has('t') || queryParams.has('phone') || queryParams.has('invoice') || queryParams.has('nota')) {
       return true;
     }
 
@@ -95,7 +94,7 @@ export default function App() {
   }, []);
   const [activeConsole, setActiveConsole] = useState<'owner' | 'karyawan' | 'pelanggan'>(() => {
     const queryParams = new URLSearchParams(window.location.search);
-    if (queryParams.has('t') || queryParams.has('phone') || queryParams.has('invoice')) {
+    if (queryParams.has('t') || queryParams.has('phone') || queryParams.has('invoice') || queryParams.has('nota')) {
       return 'pelanggan';
     }
     if (typeof window !== 'undefined') {
@@ -127,7 +126,7 @@ export default function App() {
   // User Role Selection State: strictly constrained by Firebase Auth + Firestore authorization
   const [selectedRole, setSelectedRole] = useState<'owner' | 'karyawan' | null>(() => {
     const queryParams = new URLSearchParams(window.location.search);
-    if (queryParams.has('t') || queryParams.has('phone') || queryParams.has('invoice')) {
+    if (queryParams.has('t') || queryParams.has('phone') || queryParams.has('invoice') || queryParams.has('nota')) {
       return null;
     }
     if (typeof window !== 'undefined') {
@@ -157,6 +156,13 @@ export default function App() {
   });
 
   const logoInputRef = useRef<HTMLInputElement>(null);
+  const [appToast, setAppToast] = useState<string | null>(null);
+  const showAppToast = (message: string) => {
+    setAppToast(message);
+    window.setTimeout(() => {
+      setAppToast((prev) => (prev === message ? null : prev));
+    }, 3500);
+  };
 
   const handleLogoClick = () => {
     logoInputRef.current?.click();
@@ -167,7 +173,7 @@ export default function App() {
     if (!file) return;
 
     if (file.size > 4 * 1024 * 1024) {
-      alert("Ukuran gambar logo tidak boleh melebihi 4MB!");
+      showAppToast("Ukuran gambar logo tidak boleh melebihi 4MB!");
       return;
     }
 
@@ -183,9 +189,9 @@ export default function App() {
       };
       LaughDryDatabase.saveSettings(updatedSettings);
       setSettings(updatedSettings);
-      alert("🎉 Logo Header berhasil dikompres dan disimpan ke Cloud!");
+      showAppToast("Logo Header berhasil dikompres dan disimpan ke Cloud!");
     } catch (err: any) {
-      alert(err?.message || "Gagal mengunggah logo ke Cloud.");
+      showAppToast(err?.message || "Gagal mengunggah logo ke Cloud.");
     } finally {
       e.target.value = '';
     }
@@ -1108,6 +1114,12 @@ export default function App() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {appToast && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[120] bg-slate-900 text-white text-xs font-bold px-4 py-2.5 rounded-2xl shadow-2xl border border-slate-700 max-w-[92vw] text-center">
+          {appToast}
         </div>
       )}
 

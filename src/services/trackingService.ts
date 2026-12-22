@@ -77,6 +77,25 @@ export function isValidTrackingToken(token?: string | null): boolean {
 }
 
 /**
+ * Normalize an invoice number into a safe Firestore doc ID for /tracking_by_invoice/{invoiceDocId}.
+ */
+export function sanitizeTrackingInvoiceId(invoiceNumber?: string | null): string {
+  if (!invoiceNumber || typeof invoiceNumber !== 'string') return '';
+  return invoiceNumber
+    .trim()
+    .toUpperCase()
+    .replace(/[^A-Z0-9_.\-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 128);
+}
+
+export function isValidTrackingInvoiceId(invoiceDocId?: string | null): boolean {
+  if (!invoiceDocId || typeof invoiceDocId !== 'string') return false;
+  return /^[a-zA-Z0-9_.\-]{1,128}$/.test(invoiceDocId);
+}
+
+/**
  * Build public tracking URL carrying ONLY ?t=TOKEN (zero customer phone or owner UID PII).
  */
 export function buildTokenTrackingUrl(token: string, baseTrackingUrl?: string): string {
@@ -90,7 +109,30 @@ export function buildTokenTrackingUrl(token: string, baseTrackingUrl?: string): 
     url.searchParams.delete('owner');
     url.searchParams.delete('phone');
     url.searchParams.delete('invoice');
+    url.searchParams.delete('nota');
     url.searchParams.set('t', cleanToken);
+    return url.toString();
+  } catch {
+    return base;
+  }
+}
+
+/**
+ * Build fallback public tracking URL using ?invoice=NO_NOTA (zero phone/owner PII).
+ */
+export function buildInvoiceTrackingUrl(invoiceNumber: string, baseTrackingUrl?: string): string {
+  const cleanInvoice = (invoiceNumber || '').trim();
+  const base = (baseTrackingUrl || '').trim();
+  if (!base || !cleanInvoice) {
+    return base;
+  }
+  try {
+    const url = new URL(base);
+    url.searchParams.delete('owner');
+    url.searchParams.delete('phone');
+    url.searchParams.delete('t');
+    url.searchParams.delete('nota');
+    url.searchParams.set('invoice', cleanInvoice);
     return url.toString();
   } catch {
     return base;
@@ -186,7 +228,17 @@ export async function publishTrackingSnapshot(
     return snapshot.token;
   }
 
-  await setDoc(doc(db, 'tracking', snapshot.token), sanitizeFirestoreData(snapshot));
+  const cleanData = sanitizeFirestoreData(snapshot);
+  await setDoc(doc(db, 'tracking', snapshot.token), cleanData);
+
+  const invoiceDocId = sanitizeTrackingInvoiceId(snapshot.invoiceNumber);
+  if (isValidTrackingInvoiceId(invoiceDocId)) {
+    try {
+      await setDoc(doc(db, 'tracking_by_invoice', invoiceDocId), cleanData);
+    } catch (err) {
+      console.warn(`[trackingService] Gagal sinkron tracking_by_invoice (${invoiceDocId}):`, err);
+    }
+  }
   return snapshot.token;
 }
 
@@ -228,6 +280,41 @@ export async function getPublicTrackingSnapshot(token: string): Promise<{
     }
   } catch {
     // rating subdoc might not exist yet
+  }
+
+  return { snapshot, existingRating };
+}
+
+/**
+ * Public unauthenticated GET by exact sanitized invoice number (/tracking_by_invoice/{invoiceDocId}).
+ * Enables customers to check order status directly with their Nomor Nota without login.
+ */
+export async function getPublicTrackingByInvoice(invoiceNumber: string): Promise<{
+  snapshot: PublicTrackingSnapshot | null;
+  existingRating: PublicTrackingRating | null;
+}> {
+  const invoiceDocId = sanitizeTrackingInvoiceId(invoiceNumber);
+  if (!isValidTrackingInvoiceId(invoiceDocId)) {
+    return { snapshot: null, existingRating: null };
+  }
+
+  const snapDoc = await getDoc(doc(db, 'tracking_by_invoice', invoiceDocId));
+  if (!snapDoc.exists()) {
+    return { snapshot: null, existingRating: null };
+  }
+
+  const snapshot = snapDoc.data() as PublicTrackingSnapshot;
+  let existingRating: PublicTrackingRating | null = null;
+
+  if (isValidTrackingToken(snapshot.token)) {
+    try {
+      const ratingDoc = await getDoc(doc(db, `tracking/${snapshot.token}/rating`, 'customer'));
+      if (ratingDoc.exists()) {
+        existingRating = ratingDoc.data() as PublicTrackingRating;
+      }
+    } catch {
+      // rating subdoc might not exist yet
+    }
   }
 
   return { snapshot, existingRating };

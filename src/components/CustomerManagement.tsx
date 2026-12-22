@@ -3,6 +3,7 @@ import { Search, Phone, Star, UserCheck, BookOpen, Smartphone } from 'lucide-rea
 import { Customer, User } from '../types';
 import { LaughDryDatabase } from '../data/mockDatabase';
 import { pickDeviceContact } from '../utils/contactPicker';
+import { toIntRupiah } from '../domain/pricing';
 
 interface CustomerManagementProps {
   customers: Customer[];
@@ -69,15 +70,11 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
         }));
         onShowToast("✅ Berhasil mengambil kontak dari HP!");
       } else if (res.error) {
-        if (!res.error.toLowerCase().includes('dibatalkan')) {
-          alert(res.error);
-        } else {
-          onShowToast(res.error);
-        }
+        onShowToast(res.error);
       }
     } catch (err: any) {
       console.warn("Contact picker error:", err);
-      alert("Gagal mengambil kontak dari HP: " + (err.message || 'Pastikan izin kontak telah diberikan.'));
+      onShowToast("Gagal mengambil kontak dari HP: " + (err.message || 'Pastikan izin kontak telah diberikan.'));
     }
   };
   const [topUpCustomer, setTopUpCustomer] = useState<Customer | null>(null);
@@ -86,11 +83,11 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
   const [selectedMobileCustomer, setSelectedMobileCustomer] = useState<Customer | null>(null);
 
   const executeDeleteCustomer = (customerId: string) => {
-    const cust = customers.find(c => c.id === customerId);
+    const latestCustomers = LaughDryDatabase.getCustomers();
+    const cust = latestCustomers.find(c => c.id === customerId) || customers.find(c => c.id === customerId);
     if (!cust) return;
-    const updated = customers.filter(c => c.id !== customerId);
-    LaughDryDatabase.saveCustomers(updated);
-    setCustomers(updated);
+    LaughDryDatabase.deleteCustomerById(customerId);
+    setCustomers(LaughDryDatabase.getCustomers());
     LaughDryDatabase.logActivity(
       currentUser.id,
       currentUser.name,
@@ -105,37 +102,61 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
 
   const handleSaveModalCustomer = (e: React.FormEvent) => {
     e.preventDefault();
+    const trimmedName = customerModalForm.name.trim();
+    const trimmedPhone = customerModalForm.phone.trim();
+    const trimmedAddress = customerModalForm.address.trim();
+
+    if (!trimmedName || !trimmedPhone) {
+      onShowToast("Lengkapi nama dan nomor telepon pelanggan!");
+      return;
+    }
+
+    const latestCustomers = LaughDryDatabase.getCustomers();
+    const normalizedPhone = trimmedPhone.replace(/\D/g, '');
+
     if (editingCustomer?.id === 'new') {
+      const duplicate = latestCustomers.find(c => (c.phone || '').replace(/\D/g, '') === normalizedPhone && normalizedPhone.length > 0);
+      if (duplicate) {
+        onShowToast(`Nomor telepon ini sudah terdaftar atas nama ${duplicate.name}!`);
+        return;
+      }
       const newCust: Customer = {
         id: `cust-${Date.now()}`,
-        name: customerModalForm.name,
-        phone: customerModalForm.phone,
-        address: customerModalForm.address,
+        name: trimmedName,
+        phone: trimmedPhone,
+        address: trimmedAddress,
         depositBalance: 0,
         loyaltyPoints: 0,
         createdAt: new Date().toISOString(),
         lastActive: new Date().toISOString(),
       };
-      const updated = [...customers, newCust];
+      const updated = [...latestCustomers, newCust];
       LaughDryDatabase.saveCustomers(updated);
-      setCustomers(updated);
+      setCustomers(LaughDryDatabase.getCustomers());
       setEditingCustomer(null);
       onShowToast("Registrasi pelanggan baru sukses!");
     } else if (editingCustomer) {
-      const updated = customers.map(c => {
+      const duplicate = latestCustomers.find(
+        c => c.id !== editingCustomer.id && (c.phone || '').replace(/\D/g, '') === normalizedPhone && normalizedPhone.length > 0
+      );
+      if (duplicate) {
+        onShowToast(`Nomor telepon ini sudah digunakan oleh ${duplicate.name}!`);
+        return;
+      }
+      const updated = latestCustomers.map(c => {
         if (c.id === editingCustomer.id) {
           return {
             ...c,
-            name: customerModalForm.name,
-            phone: customerModalForm.phone,
-            address: customerModalForm.address,
+            name: trimmedName,
+            phone: trimmedPhone,
+            address: trimmedAddress,
             lastActive: new Date().toISOString(),
           };
         }
         return c;
       });
       LaughDryDatabase.saveCustomers(updated);
-      setCustomers(updated);
+      setCustomers(LaughDryDatabase.getCustomers());
       setEditingCustomer(null);
       onShowToast("Informasi profil pelanggan berhasil diperbarui!");
     }
@@ -145,48 +166,58 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
   const handleTopUpSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!topUpCustomer) return;
-    const amountVal = parseFloat(topUpModalAmount);
-    if (isNaN(amountVal) || amountVal <= 0) {
-      alert("Masukkan jumlah top up valid!");
+    const rawNum = Number(topUpModalAmount);
+    const amountVal = Number.isFinite(rawNum) ? Math.round(rawNum) : 0;
+    if (!Number.isFinite(rawNum) || amountVal <= 0) {
+      onShowToast("Masukkan jumlah top up valid!");
       return;
     }
 
-    const updated = customers.map(c => {
-      if (c.id === topUpCustomer.id) {
+    const latestCustomers = LaughDryDatabase.getCustomers();
+    const target = latestCustomers.find(c => c.id === topUpCustomer.id);
+    if (!target) {
+      onShowToast("Data pelanggan tidak ditemukan!");
+      setTopUpCustomer(null);
+      return;
+    }
+
+    const newBalance = toIntRupiah(target.depositBalance) + amountVal;
+    const updated = latestCustomers.map(c => {
+      if (c.id === target.id) {
         return {
           ...c,
-          depositBalance: c.depositBalance + amountVal,
+          depositBalance: newBalance,
           lastActive: new Date().toISOString(),
         };
       }
       return c;
     });
     LaughDryDatabase.saveCustomers(updated);
-    setCustomers(updated);
+    setCustomers(LaughDryDatabase.getCustomers());
 
     const activeMutations = LaughDryDatabase.getDeposits();
     const mut = {
       id: `mut-${Date.now()}`,
-      customerId: topUpCustomer.id,
-      customerName: topUpCustomer.name,
+      customerId: target.id,
+      customerName: target.name,
       type: 'top_up' as 'top_up',
       amount: amountVal,
-      balanceAfter: topUpCustomer.depositBalance + amountVal,
+      balanceAfter: newBalance,
       date: new Date().toISOString(),
     };
     LaughDryDatabase.saveDeposits([mut, ...activeMutations]);
 
     setTopUpCustomer(null);
     setTopUpModalAmount('');
-    onShowToast(`Berhasil Top Up Deposit Rp ${amountVal.toLocaleString()} untuk ${topUpCustomer.name}!`);
+    onShowToast(`Berhasil Top Up Deposit Rp ${amountVal.toLocaleString('id-ID')} untuk ${target.name}!`);
     loadDB();
   };
 
   const query = customerSearch.toLowerCase().trim();
   const filtered = customers.filter(c =>
-    c.name.toLowerCase().includes(query) ||
-    c.phone.includes(query) ||
-    (c.address && c.address.toLowerCase().includes(query))
+    (c.name || '').toLowerCase().includes(query) ||
+    (c.phone || '').includes(query) ||
+    (c.address ? c.address.toLowerCase().includes(query) : false)
   );
 
   return (
@@ -317,7 +348,7 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
 
                       <div className="p-2.5 bg-sky-50/50 border border-sky-100 rounded-xl flex items-center justify-between">
                         <span className="text-[9.5px] text-sky-850 font-bold uppercase tracking-wider">Saldo Deposit:</span>
-                        <span className="font-black text-sky-700 text-xs">Rp {c.depositBalance.toLocaleString('id-ID')}</span>
+                        <span className="font-black text-sky-700 text-xs">Rp {toIntRupiah(c.depositBalance).toLocaleString('id-ID')}</span>
                       </div>
                     </div>
 
@@ -450,7 +481,7 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
                 <span className="text-[9px] text-slate-400 font-bold uppercase">Saldo Deposito Kita</span>
                 <div className="p-3 bg-sky-50/60 border border-sky-100 rounded-2xl flex items-center justify-between mt-1">
                   <span className="text-[10px] text-sky-850 font-bold uppercase">Sisa Saldo:</span>
-                  <span className="font-black text-sky-700 text-sm">Rp {selectedMobileCustomer.depositBalance.toLocaleString('id-ID')}</span>
+                  <span className="font-black text-sky-700 text-sm">Rp {toIntRupiah(selectedMobileCustomer.depositBalance).toLocaleString('id-ID')}</span>
                 </div>
               </div>
             </div>
@@ -582,7 +613,7 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
             <div className="my-3 p-3 bg-slate-50 border border-slate-150 rounded-2xl">
               <div className="font-bold text-slate-850 text-xs">{topUpCustomer.name}</div>
               <div className="text-[10px] text-slate-400 font-bold mt-0.5">
-                Saldo Saat Ini: <span className="text-sky-700 font-black">Rp {topUpCustomer.depositBalance.toLocaleString()}</span>
+                Saldo Saat Ini: <span className="text-sky-700 font-black">Rp {toIntRupiah(topUpCustomer.depositBalance).toLocaleString('id-ID')}</span>
               </div>
             </div>
 
