@@ -109,6 +109,7 @@ import {
   MIN_DUPLICATE_REASON_LENGTH,
 } from '../domain/duplicateOrderGuard';
 import { generateTrackingToken, isValidTrackingToken } from '../services/trackingService';
+import { normalizeOrderStatus, safeTimestampMs } from '../domain/syncMerge';
 
 const getPerfumeEmoji = (name: string): string => {
   const norm = (name || '').toLowerCase();
@@ -125,13 +126,29 @@ const IndonesianMonths = [
   'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
 ];
 
+function getOrderLocalDateKey(dateVal?: string | null): string {
+  if (!dateVal || typeof dateVal !== 'string') return '';
+  const ms = safeTimestampMs(dateVal);
+  if (ms > 0) {
+    const d = new Date(ms);
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+  return /^\d{4}-\d{2}-\d{2}/.test(dateVal) ? dateVal.slice(0, 10) : '';
+}
+
 function getOrderCompletedMonth(o: Order) {
   const dateStr = o.completedAt || o.updatedAt || o.createdAt;
-  try {
-    return dateStr.slice(0, 7); // e.g. "2026-06"
-  } catch {
-    return new Date().toISOString().slice(0, 7);
+  const dateKey = getOrderLocalDateKey(dateStr);
+  if (dateKey && dateKey.length >= 7) {
+    return dateKey.slice(0, 7);
   }
+  if (typeof dateStr === 'string' && /^\d{4}-\d{2}/.test(dateStr)) {
+    return dateStr.slice(0, 7);
+  }
+  return new Date().toISOString().slice(0, 7);
 }
 
 function formatYearMonth(yearMonthStr: string) {
@@ -1202,7 +1219,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   useEffect(() => {
     if (activeMenuTab !== 'transaksi_selesai') return;
     if (selesaiSubView === 'deleted') {
-      LaughDryDatabase.loadDeletedOrders(200)
+      LaughDryDatabase.loadDeletedOrders(500)
         .then(() => {
           setOrders(LaughDryDatabase.getOrders());
         })
@@ -1210,7 +1227,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
           console.warn('Gagal memuat ulang riwayat transaksi dihapus:', err);
         });
     } else {
-      LaughDryDatabase.loadCompletedOrders(200)
+      LaughDryDatabase.loadCompletedOrders(500)
         .then(() => {
           setOrders(LaughDryDatabase.getOrders());
         })
@@ -5835,7 +5852,18 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
       {/* ==================== TAB: TRANSAKSI SELESAI ==================== */}
       {activeMenuTab === 'transaksi_selesai' && (() => {
-        const deletedOrdersForBranch = orders.filter(o => o.branchId === currentUser.branchId && o.status === OrderStatus.DIHAPUS);
+        const hasCrossBranchView =
+          effectiveRole === 'owner' ||
+          Boolean(currentUser.allowCrossBranch) ||
+          Boolean(currentUser.permissions?.includes('cross_branch') || currentUser.permissions?.includes('all'));
+        const matchesVisibleBranch = (o: Order) =>
+          hasCrossBranchView || !o.branchId || o.branchId === currentUser.branchId;
+        const deletedOrdersForBranch = orders.filter(
+          (o) => matchesVisibleBranch(o) && normalizeOrderStatus(o.status) === OrderStatus.DIHAPUS
+        );
+        const completedOrdersVisible = orders.filter(
+          (o) => matchesVisibleBranch(o) && normalizeOrderStatus(o.status) === OrderStatus.SELESAI
+        );
         const isDeletedView = selesaiSubView === 'deleted';
 
         return (
@@ -5862,9 +5890,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     <>
                       <h3 className="text-xs font-black text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
                         <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-ping"></span>
-                        Daftar Transaksi Selesai (Cabang Utama)
+                        Daftar Transaksi Selesai ({completedOrdersVisible.length})
                       </h3>
-                      <p className="text-[10px] text-slate-400 font-semibold mt-0.5">Pengarsipan data pesanan yang telah diserahkan ke pelanggan</p>
+                      <p className="text-[10px] text-slate-400 font-semibold mt-0.5">
+                        {hasCrossBranchView ? 'Semua cabang' : 'Cabang aktif'} • Pengarsipan data pesanan yang telah diserahkan ke pelanggan
+                      </p>
                     </>
                   )}
                 </div>
@@ -5927,9 +5957,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     >
                       <option value="all">📅 Semua Bulan</option>
                       {(() => {
-                        const completedOrdersForFilter = orders.filter(o => (o.branchId === currentUser.branchId || (effectiveRole === 'owner' && !o.branchId)) && o.status === OrderStatus.SELESAI);
                         const monthsSet = new Set<string>();
-                        completedOrdersForFilter.forEach(o => {
+                        completedOrdersVisible.forEach(o => {
                           monthsSet.add(getOrderCompletedMonth(o));
                         });
                         return Array.from(monthsSet).sort((a,b) => b.localeCompare(a)).map(m => (
@@ -6029,8 +6058,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                         if (deletedSearchQuery.trim()) {
                           const q = deletedSearchQuery.toLowerCase();
                           return (
-                            o.invoiceNumber.toLowerCase().includes(q) ||
-                            o.customerName.toLowerCase().includes(q) ||
+                            (o.invoiceNumber || '').toLowerCase().includes(q) ||
+                            (o.customerName || '').toLowerCase().includes(q) ||
                             (o.customerPhone && o.customerPhone.toLowerCase().includes(q)) ||
                             (o.deleteReason && o.deleteReason.toLowerCase().includes(q))
                           );
@@ -6038,9 +6067,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                         return true;
                       })
                       .sort((a, b) => {
-                        const dateA = a.deletedAt || a.updatedAt || a.createdAt || '';
-                        const dateB = b.deletedAt || b.updatedAt || b.createdAt || '';
-                        return dateB.localeCompare(dateA);
+                        const dateA = safeTimestampMs(a.deletedAt || a.updatedAt || a.createdAt);
+                        const dateB = safeTimestampMs(b.deletedAt || b.updatedAt || b.createdAt);
+                        return dateB - dateA;
                       });
 
                     if (filteredDeleted.length === 0) {
@@ -6212,14 +6241,14 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                 {/* Virtualized List Container */}
                 <div className="border border-slate-100 rounded-2xl overflow-hidden bg-white">
                   {(() => {
-                    const completedOrders = orders.filter(o => (o.branchId === currentUser.branchId || (effectiveRole === 'owner' && !o.branchId)) && o.status === OrderStatus.SELESAI);
+                    const completedOrders = completedOrdersVisible;
                     
                     // Apply filters
                     const filteredCompleted = completedOrders.filter(o => {
                       if (completedSearchQuery.trim()) {
                         const q = completedSearchQuery.toLowerCase();
-                        return o.invoiceNumber.toLowerCase().includes(q) ||
-                               o.customerName.toLowerCase().includes(q) ||
+                        return (o.invoiceNumber || '').toLowerCase().includes(q) ||
+                               (o.customerName || '').toLowerCase().includes(q) ||
                                (o.customerPhone && o.customerPhone.toLowerCase().includes(q));
                       }
                       return true;
@@ -6228,18 +6257,25 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       return completedSelectedMonth === 'all' || m === completedSelectedMonth;
                     }).filter(o => {
                       const dateStr = o.completedAt || o.updatedAt || o.createdAt;
-                      if (!dateStr) return true;
-                      const oDate = dateStr.split('T')[0];
+                      const oDate = getOrderLocalDateKey(dateStr);
+                      if (!oDate) return true;
                       if (completedStartDate && oDate < completedStartDate) return false;
                       if (completedEndDate && oDate > completedEndDate) return false;
                       return true;
                     });
 
-                    // Sort descending
-                    const sortedFilteredCompleted = filteredCompleted.sort((a, b) => {
-                      const dateA = a.completedAt || a.updatedAt || a.createdAt;
-                      const dateB = b.completedAt || b.updatedAt || b.createdAt;
-                      return dateB.localeCompare(dateA);
+                    // Sort descending safely
+                    const sortedFilteredCompleted = [...filteredCompleted].sort((a, b) => {
+                      const dateA = safeTimestampMs(a.completedAt || a.updatedAt || a.createdAt);
+                      const dateB = safeTimestampMs(b.completedAt || b.updatedAt || b.createdAt);
+                      if (dateB !== dateA) return dateB - dateA;
+                      return (b.invoiceNumber || '').localeCompare(a.invoiceNumber || '');
+                    });
+
+                    const fullMonthCounts: Record<string, number> = {};
+                    sortedFilteredCompleted.forEach(o => {
+                      const m = getOrderCompletedMonth(o);
+                      fullMonthCounts[m] = (fullMonthCounts[m] || 0) + 1;
                     });
 
                     const hasMoreCompleted = sortedFilteredCompleted.length > completedLimit;
@@ -6265,11 +6301,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       );
                     }
 
-                    // Build flat list for virtualization (header shows overall completed count for selected period)
+                    // Build flat list for virtualization (header shows accurate count for that month)
                     const flatList: ({ type: 'header'; month: string; count: number } | { type: 'item'; order: Order })[] = [];
                     sortedMonths.forEach(month => {
                       const monthOrders = groupedCompleted[month];
-                      flatList.push({ type: 'header', month, count: sortedFilteredCompleted.length });
+                      flatList.push({ type: 'header', month, count: fullMonthCounts[month] || monthOrders.length });
                       monthOrders.forEach(o => {
                         flatList.push({ type: 'item', order: o });
                       });
@@ -6440,11 +6476,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                           </div>
                         )}
                         {LaughDryDatabase.getCompletedPaginationState().hasMore && (
-                          <div className="pt-2 text-center pb-8 px-4">
+                          <div className="pt-2 text-center pb-8 px-4 flex flex-col sm:flex-row gap-2">
                             <button
                               type="button"
                               onClick={async () => {
-                                const res = await LaughDryDatabase.loadMoreCompletedOrders(50);
+                                const res = await LaughDryDatabase.loadMoreCompletedOrders(200);
                                 if (res.loadedCount > 0) {
                                   setOrders(LaughDryDatabase.getOrders());
                                   setCompletedLimit(prev => prev + res.loadedCount);
@@ -6452,7 +6488,20 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                               }}
                               className="px-5 py-2.5 bg-sky-50 hover:bg-sky-100 border border-sky-200 text-sky-800 rounded-xl text-xs font-extrabold transition-all shadow-3xs cursor-pointer inline-flex items-center gap-1.5 w-full justify-center"
                             >
-                              ☁️ Muat 50 Riwayat Selesai Berikutnya dari Cloud
+                              ☁️ Muat 200 Riwayat Berikutnya
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                const res = await LaughDryDatabase.loadAllCompletedOrders(15, 200);
+                                setOrders(LaughDryDatabase.getOrders());
+                                if (res.loadedCount > 0) {
+                                  setCompletedLimit(prev => prev + res.loadedCount);
+                                }
+                              }}
+                              className="px-5 py-2.5 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 rounded-xl text-xs font-extrabold transition-all shadow-3xs cursor-pointer inline-flex items-center gap-1.5 w-full justify-center"
+                            >
+                              📥 Muat Semua Riwayat dari Cloud
                             </button>
                           </div>
                         )}

@@ -101,11 +101,39 @@ export function mergeRecordsByUpdatedAt<T extends TimestampedRecord>(
  * - Already-loaded terminal (Selesai/Dibatalkan/Dihapus) orders are preserved unless
  *   explicitly updated inside pending ids.
  */
+export function safeTimestampMs(value?: string | number | Date | null): number {
+  if (value === null || value === undefined || value === '') return 0;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  const parsed = Date.parse(String(value));
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export function normalizeOrderStatus(status?: OrderStatus | string | null): OrderStatus | string {
+  const raw = String(status || '').trim();
+  const lower = raw.toLowerCase();
+  if (lower === 'selesai') return OrderStatus.SELESAI;
+  if (lower === 'dibatalkan' || lower === 'batal') return OrderStatus.DIBATALKAN;
+  if (lower === 'dihapus' || lower === 'hapus') return OrderStatus.DIHAPUS;
+  if (lower === 'antri') return OrderStatus.ANTRI;
+  if (lower === 'dicuci') return OrderStatus.DICUCI;
+  if (lower === 'disetrika/dilipat') return OrderStatus.DISETRIKA_DILIPAT;
+  if (lower === 'dikemas') return OrderStatus.DIKEMAS;
+  if (lower === 'siap diambil') return OrderStatus.SIAP_DIAMBIL;
+  if (lower === 'diserahkan (belum lunas)') return OrderStatus.DISERAHKAN_BELUM_LUNAS;
+  if (lower === 'pending_void') return OrderStatus.PENDING_VOID;
+  return raw;
+}
+
 export function isTerminalOrderStatus(status?: OrderStatus | string | null): boolean {
+  const normalized = normalizeOrderStatus(status);
   return (
-    status === OrderStatus.SELESAI ||
-    status === OrderStatus.DIBATALKAN ||
-    status === OrderStatus.DIHAPUS
+    normalized === OrderStatus.SELESAI ||
+    normalized === OrderStatus.DIBATALKAN ||
+    normalized === OrderStatus.DIHAPUS
   );
 }
 
@@ -140,8 +168,8 @@ export function mergeActiveWindowOrders(
   for (const a of mergedActive) {
     const existingTerminal = mergedMap.get(a.id);
     if (existingTerminal) {
-      const terminalTs = Date.parse(existingTerminal.updatedAt || existingTerminal.completedAt || existingTerminal.createdAt || '') || 0;
-      const activeTs = Date.parse(a.updatedAt || a.createdAt || '') || 0;
+      const terminalTs = safeTimestampMs(existingTerminal.updatedAt || existingTerminal.completedAt || existingTerminal.createdAt);
+      const activeTs = safeTimestampMs(a.updatedAt || a.createdAt);
       if (terminalTs >= activeTs) {
         continue;
       }
@@ -150,7 +178,7 @@ export function mergeActiveWindowOrders(
   }
 
   return Array.from(mergedMap.values()).sort(
-    (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+    (a, b) => safeTimestampMs(b.createdAt || b.updatedAt) - safeTimestampMs(a.createdAt || a.updatedAt)
   );
 }
 

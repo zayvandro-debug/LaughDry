@@ -585,8 +585,7 @@ service cloud.firestore {
       allow update: if isValidId(invoiceDocId)
         && isValidTrackingSnapshotDoc(incoming())
         && incoming().ownerUid == existing().ownerUid
-        && incoming().createdAt == existing().createdAt
-        && incoming().invoiceNumber == existing().invoiceNumber
+        && incoming().invoiceNumber.upper() == existing().invoiceNumber.upper()
         && isAuthorizedUsersDbMember(existing().ownerUid)
         && hasOperationalPermission(existing().ownerUid, 'create_order');
       allow delete: if isValidId(invoiceDocId)

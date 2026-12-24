@@ -391,9 +391,13 @@ export function buildPhoneTrackingRecord(
       ? ctx.logoUrl.slice(0, 500)
       : '';
 
+  const safeMs = (v?: string | null) => {
+    const parsed = v ? Date.parse(v) : NaN;
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
   const sortedOrders = [...customerOrders]
-    .filter((o) => o && o.invoiceNumber && o.status !== 'Dihapus')
-    .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
+    .filter((o) => o && o.invoiceNumber && String(o.status || '').trim().toLowerCase() !== 'dihapus')
+    .sort((a, b) => safeMs(b.createdAt || b.updatedAt || b.completedAt) - safeMs(a.createdAt || a.updatedAt || a.completedAt))
     .slice(0, 50);
 
   const orders: PublicPhoneTrackingOrderSummary[] = sortedOrders.map((order) => {
@@ -466,7 +470,8 @@ export async function publishTrackingSnapshot(
     logoUrl?: string;
     loyaltyPoints?: number;
     loyaltyStampsPerFreeWash?: number;
-  }
+  },
+  options?: { skipInvoiceIndex?: boolean }
 ): Promise<string> {
   if (!ownerUid || ownerUid.startsWith('offline_')) {
     return isValidTrackingToken(order.trackingToken) ? order.trackingToken! : generateTrackingToken();
@@ -484,12 +489,14 @@ export async function publishTrackingSnapshot(
   const cleanData = sanitizeFirestoreData(snapshot);
   await setDoc(doc(db, 'tracking', snapshot.token), cleanData);
 
-  const invoiceDocId = sanitizeTrackingInvoiceId(snapshot.invoiceNumber);
-  if (isValidTrackingInvoiceId(invoiceDocId)) {
-    try {
-      await setDoc(doc(db, 'tracking_by_invoice', invoiceDocId), cleanData);
-    } catch (err) {
-      console.warn(`[trackingService] Gagal sinkron tracking_by_invoice (${invoiceDocId}):`, err);
+  if (!options?.skipInvoiceIndex) {
+    const invoiceDocId = sanitizeTrackingInvoiceId(snapshot.invoiceNumber);
+    if (isValidTrackingInvoiceId(invoiceDocId)) {
+      try {
+        await setDoc(doc(db, 'tracking_by_invoice', invoiceDocId), cleanData);
+      } catch (err) {
+        console.warn(`[trackingService] Gagal sinkron tracking_by_invoice (${invoiceDocId}):`, err);
+      }
     }
   }
   return snapshot.token;

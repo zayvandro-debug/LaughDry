@@ -27,6 +27,7 @@ import { SyncMonitorService, isQuotaErrorMessage } from '../services/syncMonitor
 import {
   mergeActiveWindowOrders,
   mergeRecordsByUpdatedAt,
+  safeTimestampMs,
 } from '../domain/syncMerge';
 import { buildLegacyBackfillPayments, CURRENT_SCHEMA_VERSION, migrateOrderToV2 } from '../domain/migration';
 import {
@@ -58,6 +59,7 @@ import {
   normalizePhoneForTracking,
   publishPhoneTrackingHistory,
   publishTrackingSnapshot,
+  sanitizeTrackingInvoiceId,
 } from '../services/trackingService';
 
 // Let's seed with rich initial data that demonstrates the platform's features instantly.
@@ -394,7 +396,7 @@ export class LaughDryDatabase {
         const { saveIds, deleteIds } = this.getPendingIdsForType('order');
         const migrated = page.orders.map((o) => migrateOrderToV2(o)).filter((o) => this.isValidOrder(o));
         const merged = mergeRecordsByUpdatedAt(migrated, current, saveIds, deleteIds);
-        merged.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+        merged.sort((a, b) => safeTimestampMs(b.createdAt || b.updatedAt) - safeTimestampMs(a.createdAt || a.updatedAt));
         this.saveKey('orders', merged);
         if (typeof window !== 'undefined') {
           window.dispatchEvent(new CustomEvent('laughdry_orders_updated'));
@@ -407,7 +409,22 @@ export class LaughDryDatabase {
     }
   }
 
-  public static async loadCompletedOrders(maxLimit: number = 200): Promise<Order[]> {
+  public static async loadAllCompletedOrders(maxPages: number = 15, pageSize: number = 200): Promise<{
+    loadedCount: number;
+    hasMore: boolean;
+  }> {
+    let totalLoaded = 0;
+    let hasMore = this.completedHasMore;
+    for (let i = 0; i < maxPages && hasMore; i++) {
+      const res = await this.loadMoreCompletedOrders(pageSize);
+      totalLoaded += res.loadedCount;
+      hasMore = res.hasMore;
+      if (res.loadedCount === 0) break;
+    }
+    return { loadedCount: totalLoaded, hasMore };
+  }
+
+  public static async loadCompletedOrders(maxLimit: number = 500): Promise<Order[]> {
     if (this.isFirebaseQuotaExceeded()) {
       return this.getOrders().filter(
         (o) => o.status === OrderStatus.SELESAI || o.status === OrderStatus.DIBATALKAN
@@ -426,7 +443,7 @@ export class LaughDryDatabase {
         const current = this.getOrders();
         const { saveIds, deleteIds } = this.getPendingIdsForType('order');
         const merged = mergeRecordsByUpdatedAt(validCompleted, current, saveIds, deleteIds);
-        merged.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+        merged.sort((a, b) => safeTimestampMs(b.createdAt || b.updatedAt) - safeTimestampMs(a.createdAt || a.updatedAt));
         if (this.hasListChanged(current, merged)) {
           this.saveKey('orders', merged);
           if (typeof window !== 'undefined') {
@@ -461,7 +478,7 @@ export class LaughDryDatabase {
         const current = this.getOrders();
         const { saveIds, deleteIds } = this.getPendingIdsForType('order');
         const merged = mergeRecordsByUpdatedAt(validDeleted, current, saveIds, deleteIds);
-        merged.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+        merged.sort((a, b) => safeTimestampMs(b.createdAt || b.updatedAt) - safeTimestampMs(a.createdAt || a.updatedAt));
         if (this.hasListChanged(current, merged)) {
           this.saveKey('orders', merged);
           if (typeof window !== 'undefined') {
@@ -506,8 +523,8 @@ export class LaughDryDatabase {
       const existing = reset ? [] : this.getArchivedOrders();
       const merged = mergeRecordsByUpdatedAt(page.orders as Order[], existing);
       merged.sort((a, b) =>
-        Date.parse(((b as ArchivedOrder).archivedAt || b.updatedAt || b.createdAt || '')) -
-        Date.parse(((a as ArchivedOrder).archivedAt || a.updatedAt || a.createdAt || ''))
+        safeTimestampMs((b as ArchivedOrder).archivedAt || b.updatedAt || b.createdAt) -
+        safeTimestampMs((a as ArchivedOrder).archivedAt || a.updatedAt || a.createdAt)
       );
       this.saveKey('archived_orders', merged);
       this.debouncedDispatch('laughdry_archived_orders_updated');
@@ -518,18 +535,20 @@ export class LaughDryDatabase {
   }
 
   /**
-   * [PERF] Lightweight change detection: hanya bandingkan id + updatedAt/createdAt
-   * untuk menghindari JSON.stringify seluruh array yang mahal saat data besar.
+   * [PERF] Lightweight change detection: bandingkan id + updatedAt/createdAt + status/completedAt/paymentStatus
+   * agar perubahan status tanpa pembaruan updatedAt tetap memicu refresh UI.
    */
-  private static hasListChanged<T extends { id: string; updatedAt?: string; createdAt?: string }>(
+  private static hasListChanged<T extends { id: string; updatedAt?: string; createdAt?: string; status?: string; completedAt?: string; paymentStatus?: string; deletedAt?: string }>(
     oldList: T[],
     newList: T[]
   ): boolean {
     if (oldList.length !== newList.length) return true;
-    const oldMap = new Map(oldList.map(i => [i.id, i.updatedAt || i.createdAt || '']));
+    const signature = (i: T) =>
+      `${i.updatedAt || i.createdAt || ''}|${i.status || ''}|${i.completedAt || ''}|${i.paymentStatus || ''}|${i.deletedAt || ''}`;
+    const oldMap = new Map(oldList.map(i => [i.id, signature(i)]));
     for (const item of newList) {
-      const oldTs = oldMap.get(item.id);
-      if (oldTs === undefined || oldTs !== (item.updatedAt || item.createdAt || '')) return true;
+      const oldSig = oldMap.get(item.id);
+      if (oldSig === undefined || oldSig !== signature(item)) return true;
     }
     return false;
   }
@@ -625,7 +644,7 @@ export class LaughDryDatabase {
           (normalizePhoneForTracking(o.customerPhone) === normPhone || (customer.id && o.customerId === customer.id)) &&
           o.status !== OrderStatus.DIHAPUS
       )
-      .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+      .sort((a, b) => safeTimestampMs(b.createdAt || b.updatedAt) - safeTimestampMs(a.createdAt || a.updatedAt));
     const branch = branches.find((b) => b.id === customerOrders[0]?.branchId) || branches[0];
     const outletName =
       settings.customReceiptHeaderName ||
@@ -763,8 +782,21 @@ export class LaughDryDatabase {
 
     // 2) Backfill existing /tracking/{token} and /tracking_by_invoice/{invoiceDocId} so old links immediately carry phoneKey & points
     const recentOrders = [...orders]
-      .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''))
+      .sort((a, b) => safeTimestampMs(b.createdAt || b.updatedAt) - safeTimestampMs(a.createdAt || a.updatedAt))
       .slice(0, 150);
+    const claimedInvoiceIds = new Set<string>();
+    const invoiceSkipByOrderId = new Map<string, boolean>();
+    recentOrders.forEach((ord) => {
+      const invId = sanitizeTrackingInvoiceId(ord.invoiceNumber);
+      if (!invId) {
+        invoiceSkipByOrderId.set(ord.id, true);
+      } else if (claimedInvoiceIds.has(invId)) {
+        invoiceSkipByOrderId.set(ord.id, true);
+      } else {
+        claimedInvoiceIds.add(invId);
+        invoiceSkipByOrderId.set(ord.id, false);
+      }
+    });
 
     for (let i = 0; i < recentOrders.length; i += chunkSize) {
       const chunk = recentOrders.slice(i, i + chunkSize);
@@ -774,16 +806,22 @@ export class LaughDryDatabase {
           const phoneEntry = norm ? byPhone.get(norm) : undefined;
           const pts = phoneEntry?.points ?? (ord.customerId ? pointsByCustomerId.get(ord.customerId) || 0 : 0);
           const branch = branches.find((b) => b.id === ord.branchId) || branches[0];
+          const skipInvoiceIndex = invoiceSkipByOrderId.get(ord.id) === true;
           try {
-            await publishTrackingSnapshot(ownerUid, ord, {
-              outletName,
-              branchName: branch?.name || 'Cabang Utama',
-              branchAddress: branch?.address || '',
-              outletPhone: settings.branchPhone || branch?.phone || '',
-              logoUrl: logoCandidate,
-              loyaltyPoints: pts,
-              loyaltyStampsPerFreeWash: stampsTarget,
-            });
+            await publishTrackingSnapshot(
+              ownerUid,
+              ord,
+              {
+                outletName,
+                branchName: branch?.name || 'Cabang Utama',
+                branchAddress: branch?.address || '',
+                outletPhone: settings.branchPhone || branch?.phone || '',
+                logoUrl: logoCandidate,
+                loyaltyPoints: pts,
+                loyaltyStampsPerFreeWash: stampsTarget,
+              },
+              { skipInvoiceIndex }
+            );
           } catch (err) {
             hadError = true;
             console.warn(`[backfillPhoneTrackingHistory] gagal sinkron snapshot ${ord.invoiceNumber}:`, err);
@@ -847,9 +885,9 @@ export class LaughDryDatabase {
   }
   public static isValidOrder(o: any): boolean {
     if (!o || typeof o !== 'object') return false;
-    const hasItems = Array.isArray(o.items) || Array.isArray(o.services);
-    const hasAmount = typeof o.totalAmount === 'number' || typeof o.total === 'number' || !Number.isNaN(Number(o.totalAmount ?? o.total));
-    return !!(o.id && o.invoiceNumber && o.customerName && hasItems && hasAmount && o.status);
+    // After migrateOrderToV2, accept any order that has id + (invoiceNumber or customerName) + status
+    // so legacy/partial historical documents are never silently dropped.
+    return !!(o.id && (o.invoiceNumber || o.customerName) && o.status);
   }
   public static isValidExpense(e: any): boolean {
     return !!(e && typeof e === 'object' && e.id && e.description && e.category && typeof e.amount === 'number' && e.branchId);
@@ -1022,22 +1060,30 @@ export class LaughDryDatabase {
       let syncedOrders: Order[] = [];
       if (!missingBranchScope) {
         try {
-          const [activeOrders, completedPage, recentCompletedOrders, deletedOrders] = await Promise.all([
+          const [activeOrders, completedCreatedPage, completedFinishedPage, deletedOrders] = await Promise.all([
             LaundryService.getActiveOrders(branchScope),
-            LaundryService.getCompletedOrdersPage({ branchId: branchScope, pageSize: 50 }),
-            LaundryService.getCompletedOrders(branchScope, 200).catch((err) => {
-              SyncMonitorService.recordError('sync.completedOrders', err);
-              return [] as Order[];
+            LaundryService.getCompletedOrdersPage({ branchId: branchScope, pageSize: 200, orderByField: 'createdAt' }),
+            LaundryService.getCompletedOrdersPage({ branchId: branchScope, pageSize: 200, orderByField: 'completedAt' }).catch((err) => {
+              SyncMonitorService.recordError('sync.completedOrdersByCompletedAt', err);
+              return { orders: [] as Order[], lastDoc: null, hasMore: false, usedFallback: false };
             }),
             LaundryService.getDeletedOrders(branchScope, 200).catch((err) => {
               SyncMonitorService.recordError('sync.deletedOrders', err);
               return [] as Order[];
             }),
           ]);
-          this.completedCursor = completedPage.lastDoc;
-          this.completedHasMore = completedPage.hasMore;
+          // Align cursor with doc #200 of the createdAt page (never mismatched with a smaller 50-row page)
+          this.completedCursor = completedCreatedPage.lastDoc;
+          this.completedHasMore = completedCreatedPage.usedFallback || completedFinishedPage.usedFallback
+            ? false
+            : completedCreatedPage.hasMore;
 
-          const remoteCombined = [...activeOrders, ...completedPage.orders, ...recentCompletedOrders, ...deletedOrders]
+          const remoteCombined = [
+            ...activeOrders,
+            ...completedCreatedPage.orders,
+            ...completedFinishedPage.orders,
+            ...deletedOrders,
+          ]
             .map(o => migrateOrderToV2(o))
             .filter(o => this.isValidOrder(o));
 
@@ -1047,7 +1093,7 @@ export class LaughDryDatabase {
             this.getOrders(),
             saveIds,
             deleteIds
-          ).sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+          ).sort((a, b) => safeTimestampMs(b.createdAt || b.updatedAt) - safeTimestampMs(a.createdAt || a.updatedAt));
 
           syncedOrders = mergedOrders;
           this.saveKey('orders', mergedOrders);
@@ -1780,7 +1826,7 @@ export class LaughDryDatabase {
     });
 
     const mergedList = Array.from(mergedMap.values()).sort(
-      (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+      (a, b) => safeTimestampMs(b.createdAt || b.updatedAt) - safeTimestampMs(a.createdAt || a.updatedAt)
     );
     this.saveKey('orders', mergedList);
 
@@ -2637,7 +2683,7 @@ export class LaughDryDatabase {
           const currentLocal = this.loadKey<Order[]>('orders', []);
           const { saveIds, deleteIds } = this.getPendingIdsForType('order');
           const mergedList = mergeRecordsByUpdatedAt(validRemote, currentLocal, saveIds, deleteIds)
-            .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+            .sort((a, b) => safeTimestampMs(b.createdAt || b.updatedAt) - safeTimestampMs(a.createdAt || a.updatedAt));
 
           if (this.hasListChanged(currentLocal, mergedList)) {
             this.saveKey('orders', mergedList);
@@ -2691,20 +2737,20 @@ export class LaughDryDatabase {
         });
         this.unsubscribes.push(unsubDeletedOrders);
 
-        // 1c. Realtime listener khusus Transaksi Selesai & Dibatalkan (ordered newest-first, fallback unordered tanpa memotong data baru)
+        // 1c. Realtime listener khusus Transaksi Selesai & Dibatalkan (urut completedAt desc agar order lama yang baru selesai tetap masuk realtime)
         const completedOrdersOrderedQuery = cashierBranchScope
           ? query(
               collection(db, parent, 'orders'),
               where('branchId', '==', cashierBranchScope),
               where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN]),
-              orderBy('createdAt', 'desc'),
-              limit(200)
+              orderBy('completedAt', 'desc'),
+              limit(300)
             )
           : query(
               collection(db, parent, 'orders'),
               where('status', 'in', [OrderStatus.SELESAI, OrderStatus.DIBATALKAN]),
-              orderBy('createdAt', 'desc'),
-              limit(200)
+              orderBy('completedAt', 'desc'),
+              limit(300)
             );
         const completedOrdersFallbackQuery = cashierBranchScope
           ? query(

@@ -4,7 +4,9 @@
  */
 
 import type { Order, OrderDiscount, OrderItem, PaymentRecord, SystemSettings } from '../types';
+import { OrderStatus } from '../types';
 import { calcItemSubtotal, computeItemQuantities, DEFAULT_MIN_KILOAN_BILLING_KG, formatDiscountSummaryText, toIntRupiah } from './pricing';
+import { normalizeOrderStatus } from './syncMerge';
 
 export const CURRENT_SCHEMA_VERSION = 2;
 
@@ -69,9 +71,18 @@ export function migrateOrderToV2(
   if (paidAmount > totalAmount) paidAmount = totalAmount;
   const remainingAmount = Math.max(0, totalAmount - paidAmount);
 
+  const normalizedStatus = normalizeOrderStatus(raw.status) as OrderStatus;
+  const normalizedCustomerName = String(raw.customerName || '').trim() || 'Pelanggan';
+  const normalizedCompletedAt =
+    raw.completedAt ||
+    (normalizedStatus === OrderStatus.SELESAI ? (raw.updatedAt || raw.createdAt || undefined) : undefined);
+
   return {
     ...raw,
     schemaVersion: CURRENT_SCHEMA_VERSION,
+    status: normalizedStatus || OrderStatus.ANTRI,
+    customerName: normalizedCustomerName,
+    ...(normalizedCompletedAt ? { completedAt: normalizedCompletedAt } : {}),
     items,
     subtotal,
     discounts,

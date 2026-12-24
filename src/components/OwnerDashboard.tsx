@@ -69,7 +69,7 @@ import { LaundryService } from '../services/laundryService';
 import { FinancialLedgerService } from '../services/financialLedgerService';
 import { DailyStatsService } from '../services/dailyStatsService';
 import { ArchiveService } from '../services/archiveService';
-import type { DailyStatsRecord } from '../domain/syncMerge';
+import { normalizeOrderStatus, type DailyStatsRecord } from '../domain/syncMerge';
 import { toIntRupiah } from '../domain/pricing';
 import { Service, Expense, Branch, Order, OrderStatus, AuditLog, WhatsAppTemplate, Customer, SettingsVersion, User, SystemSettings, PaymentRecord } from '../types';
 import { CloudImage } from './CloudImage';
@@ -2550,7 +2550,9 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
   };
 
   // CALCULATIONS (with branch filters)
-  const filteredOrders = orders.filter(o => selectedBranch === 'all' || o.branchId === selectedBranch);
+  const filteredOrders = orders.filter(
+    o => selectedBranch === 'all' || o.branchId === selectedBranch || (!o.branchId && branches[0]?.id === selectedBranch)
+  );
   const filteredExpenses = sortExpenseItems(
     expenses.filter(e => {
       const branchMatch = selectedBranch === 'all' || e.branchId === selectedBranch;
@@ -2576,8 +2578,11 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
     .filter(o => o.paymentStatus !== 'Lunas' && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS)
     .reduce((sum, o) => sum + o.totalAmount, 0);
 
-  const activeOrdersCount = filteredOrders.filter(o => o.status !== OrderStatus.SELESAI && o.status !== OrderStatus.DIBATALKAN && o.status !== OrderStatus.DIHAPUS).length;
-  const completedOrdersCount = filteredOrders.filter(o => o.status === OrderStatus.SELESAI).length;
+  const activeOrdersCount = filteredOrders.filter(o => {
+    const st = normalizeOrderStatus(o.status);
+    return st !== OrderStatus.SELESAI && st !== OrderStatus.DIBATALKAN && st !== OrderStatus.DIHAPUS;
+  }).length;
+  const completedOrdersCount = filteredOrders.filter(o => normalizeOrderStatus(o.status) === OrderStatus.SELESAI).length;
   
   const totalOPEX = expenses
     .filter(e => selectedBranch === 'all' || e.branchId === selectedBranch)
