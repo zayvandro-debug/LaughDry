@@ -144,7 +144,9 @@ export class FinancialLedgerService {
     try {
       const seq = await runTransaction(db, async (tx) => {
         const snap = await tx.get(counterRef);
-        const currentSeq = snap.exists() ? Number(snap.data()?.lastSeq || 0) : 0;
+        const currentSeq = snap.exists()
+          ? Math.max(0, Math.floor(Number(snap.data()?.seq ?? snap.data()?.lastSeq ?? 0) || 0))
+          : 0;
         const nextSeq = currentSeq + 1;
         tx.set(
           counterRef,
@@ -154,7 +156,7 @@ export class FinancialLedgerService {
             branchCode,
             dateKey: yyyymmdd,
             timezone: tz,
-            lastSeq: nextSeq,
+            seq: nextSeq,
             updatedAt: new Date().toISOString(),
           },
           { merge: true }
@@ -208,7 +210,10 @@ export class FinancialLedgerService {
       const existing = orderSnap.data() as Order;
       if (existing.officialInvoiceClaimed) return existing;
 
-      const nextSeq = (counterSnap.exists() ? Number(counterSnap.data()?.lastSeq || 0) : 0) + 1;
+      const currentSeq = counterSnap.exists()
+        ? Math.max(0, Math.floor(Number(counterSnap.data()?.seq ?? counterSnap.data()?.lastSeq ?? 0) || 0))
+        : 0;
+      const nextSeq = currentSeq + 1;
       const officialInv = formatOfficialInvoiceNumber(branchCode, yymmdd, nextSeq);
       const invDocId = sanitizeInvoiceDocId(officialInv);
       const invIndexRef = doc(db, base, 'invoice_index', invDocId);
@@ -225,7 +230,7 @@ export class FinancialLedgerService {
         branchCode,
         dateKey: yyyymmdd,
         timezone: tz,
-        lastSeq: nextSeq,
+        seq: nextSeq,
         updatedAt: nowIso,
       });
       tx.set(invIndexRef, {

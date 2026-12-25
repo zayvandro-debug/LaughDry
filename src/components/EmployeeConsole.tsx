@@ -1025,7 +1025,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     filteredDeposits?: ReturnType<typeof LaughDryDatabase.getDeposits>;
     auditAction: string;
     auditDetails: string;
+    isCommitted?: boolean;
   } | null>(null);
+  const committedPendingOrderIdsRef = useRef<Set<string>>(new Set());
   const [showDuplicateOrderModal, setShowDuplicateOrderModal] = useState(false);
   const [duplicateOrderMatches, setDuplicateOrderMatches] = useState<DuplicateOrderMatch[]>([]);
   const [duplicateOrderReason, setDuplicateOrderReason] = useState('');
@@ -1172,6 +1174,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   const [deleteReasonError, setDeleteReasonError] = useState('');
   const [showRestoreConfirmOrderModal, setShowRestoreConfirmOrderModal] = useState(false);
   const [restoringOrderId, setRestoringOrderId] = useState<string | null>(null);
+  const [permanentDeleteTarget, setPermanentDeleteTarget] = useState<
+    | { mode: 'single'; order: Order }
+    | { mode: 'bulk'; orders: Order[] }
+    | null
+  >(null);
   const [readyOrderToNotify, setReadyOrderToNotify] = useState<Order | null>(null);
 
   // 5 Menu POS Navigation State
@@ -2906,13 +2913,14 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       // Publish snapshot tracking lebih awal agar link nota/WA langsung aktif sebelum tombol "Selesai" ditekan
       LaughDryDatabase.syncOrderTrackingSnapshot(newOrder);
 
-      // Transaksi baru ditahan sementara di pendingNewTransaction sampai kasir menekan tombol "Selesai"
+      // Transaksi baru ditahan sementara sampai WA dikirim, struk dicetak, atau tombol "Selesai" ditekan
       setPendingNewTransaction({
         order: newOrder,
         updatedCustomers,
         filteredDeposits: filteredDepositsToSave,
         auditAction: 'ORDER_CREATE',
-        auditDetails: `Membuat transaksi kasir ${invoiceNum} sebesar Rp ${totalCartAmount.toLocaleString()} via ${finalPaymentMethod}`
+        auditDetails: `Membuat transaksi kasir ${invoiceNum} sebesar Rp ${totalCartAmount.toLocaleString()} via ${finalPaymentMethod}`,
+        isCommitted: false,
       });
       setActiveInvoice(newOrder);
       setShowCheckoutConfirmModal(false);
@@ -2920,14 +2928,23 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       if (isAutoPrintEnabled) {
         handlePrintTrigger(newOrder);
         setShowInvoiceChoiceModal(false);
-        showToast(`🖨️ [AUTO-PRINT] Pilih template & klik Selesai untuk memasukkan ${invoiceNum} ke antrean.`);
+        showToast(`🖨️ [AUTO-PRINT] Pilih template & cetak/kirim WA untuk ${invoiceNum}.`);
       } else {
         setShowInvoiceChoiceModal(true);
       }
     }
   };
 
-  const resetNewTransactionForm = () => {
+  const resetNewTransactionForm = (options?: { clearPending?: boolean }) => {
+    if (options?.clearPending) {
+      setPendingNewTransaction(null);
+      setShowInvoiceChoiceModal(false);
+      setShowTemplateChoiceModal(false);
+      setShowThermalReceiptModal(false);
+      setShowCheckoutConfirmModal(false);
+      setShowProcessSuccessModal(false);
+      setWhatsAppPreviewModal(prev => ({ ...prev, isOpen: false }));
+    }
     setCartItems([]);
     setNotes('');
     setManualDiscountVal(0);
@@ -2937,6 +2954,9 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     setActiveInvoice(null);
     setSelectedCustomer(null);
     setSelectedCustomerId('');
+    setCustomerSearch('');
+    setSelectedCatalogService(null);
+    setActiveServiceGroupName(null);
     setPerfumeSelection(perfumes[0]?.name || 'Floral');
     setCustomEntryDate('');
     setCustomCompletionDate('');
@@ -2945,27 +2965,42 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     setPaymentMethod('Cash');
     setDpAmountInput('');
     setDpPaymentMethod('Cash');
+    setQrisCheckoutReference('');
+    setQrisReferenceDraft('');
+    setQrisModalStatus('idle');
     setShowDuplicateOrderModal(false);
     setDuplicateOrderMatches([]);
     setDuplicateOrderReason('');
     setDuplicateOrderReasonError('');
+    setDuplicateConfirmTarget('checkout');
     setConfirmedDuplicateMeta(null);
   };
 
-  const finalizePendingNewTransaction = (overrideReason?: string, overrideInvoices?: string) => {
-    if (!pendingNewTransaction) return;
-    const { order: rawNewOrder, updatedCustomers, filteredDeposits, auditAction, auditDetails } = pendingNewTransaction;
+  const commitPendingNewTransaction = (options?: {
+    overrideReason?: string;
+    overrideInvoices?: string;
+    silent?: boolean;
+  }): { ok: boolean; newlyCommitted: boolean } => {
+    if (!pendingNewTransaction) return { ok: false, newlyCommitted: false };
+    const { order: rawNewOrder, updatedCustomers, filteredDeposits, auditAction, auditDetails, isCommitted } = pendingNewTransaction;
+
+    // Idempotent guard: jika sudah masuk antrean (misal otomatis saat kirim WA / print struk), jangan duplikasi
+    if (isCommitted || committedPendingOrderIdsRef.current.has(rawNewOrder.id)) {
+      return { ok: true, newlyCommitted: false };
+    }
 
     const latestOrders = LaughDryDatabase.getOrders();
-    const effectiveOverrideReason = (typeof overrideReason === 'string' && overrideReason.trim()
-      ? overrideReason.trim()
+    const alreadyExistsInDb = latestOrders.some(o => o.id === rawNewOrder.id);
+
+    const effectiveOverrideReason = (typeof options?.overrideReason === 'string' && options.overrideReason.trim()
+      ? options.overrideReason.trim()
       : (rawNewOrder.duplicateOverrideReason || '')).slice(0, 500);
-    const effectiveOverrideInvoices = (typeof overrideInvoices === 'string' && overrideInvoices.trim()
-      ? overrideInvoices.trim()
+    const effectiveOverrideInvoices = (typeof options?.overrideInvoices === 'string' && options.overrideInvoices.trim()
+      ? options.overrideInvoices.trim()
       : (rawNewOrder.duplicateOfInvoice || '')).slice(0, 200);
 
-    // Guard terakhir sebelum menyimpan ke database (antisipasi transaksi ganda yang masuk bersamaan)
-    if (!effectiveOverrideReason) {
+    // Guard terakhir sebelum menyimpan ke database (lewati saat auto-commit dari WA/print agar nota yang sudah terkirim tidak pernah hilang)
+    if (!options?.silent && !effectiveOverrideReason && !alreadyExistsInDb) {
       const mergedMap = new Map<string, Order>();
       for (const o of [...latestOrders, ...orders]) {
         if (o && o.id) mergedMap.set(o.id, o);
@@ -2988,9 +3023,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         setDuplicateOrderReasonError('');
         setDuplicateConfirmTarget('finalize');
         setShowDuplicateOrderModal(true);
-        return;
+        return { ok: false, newlyCommitted: false };
       }
     }
+
+    committedPendingOrderIdsRef.current.add(rawNewOrder.id);
 
     const newOrder: Order = effectiveOverrideReason
       ? {
@@ -3007,8 +3044,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       LaughDryDatabase.saveDeposits(filteredDeposits);
     }
 
-    const alreadyExists = latestOrders.some(o => o.id === newOrder.id);
-    const activeOrders = alreadyExists
+    const activeOrders = alreadyExistsInDb
       ? latestOrders.map(o => o.id === newOrder.id ? newOrder : o)
       : [...latestOrders, newOrder];
 
@@ -3044,7 +3080,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
         }
       })
       .catch(err => {
-        console.warn('[finalizePendingNewTransaction] Atomic ledger write warning:', err);
+        console.warn('[commitPendingNewTransaction] Atomic ledger write warning:', err);
         if (initialPaymentPayload) {
           LaughDryDatabase.appendPayment({
             id: `pay-init-${newOrder.id}`,
@@ -3078,6 +3114,21 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       effectiveOverrideReason ? { reason: effectiveOverrideReason } : undefined
     );
 
+    setPendingNewTransaction(prev =>
+      prev && prev.order.id === newOrder.id
+        ? { ...prev, order: newOrder, isCommitted: true }
+        : prev
+    );
+    loadDB();
+    return { ok: true, newlyCommitted: true };
+  };
+
+  const finalizePendingNewTransaction = (overrideReason?: string, overrideInvoices?: string) => {
+    if (!pendingNewTransaction) return;
+    const invoiceNum = pendingNewTransaction.order.invoiceNumber;
+    const result = commitPendingNewTransaction({ overrideReason, overrideInvoices });
+    if (!result.ok) return;
+
     setPendingNewTransaction(null);
     setShowInvoiceChoiceModal(false);
     setShowTemplateChoiceModal(false);
@@ -3087,7 +3138,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     resetNewTransactionForm();
     loadDB();
     triggerConfetti();
-    showToast(`✅ Order ${newOrder.invoiceNumber} Selesai & Masuk ke Antrean!`);
+    showToast(
+      result.newlyCommitted
+        ? `✅ Order ${invoiceNum} Selesai & Masuk ke Antrean!`
+        : `✅ Order ${invoiceNum} sudah di antrean. Formulir siap untuk transaksi baru!`
+    );
   };
 
   // QRIS Statis outlet (langsung konfirmasi lunas tanpa kode referensi wajib atau persetujuan Owner)
@@ -5057,26 +5112,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   <button
                     type="button"
                     onClick={() => {
-                      if (cartItems.length > 0 && !confirm("Kosongkan keranjang belanja dan bersihkan semua masukan untuk transaksi baru?")) {
-                        return;
-                      }
-                      setCartItems([]);
-                      setNotes('');
-                      setManualDiscountVal(0);
-                      setManualDiscountType('nominal');
-                      setCarrierBagDiscountChecked(false);
-                      setIsLoyaltyRedeemed(false);
-                      setActiveInvoice(null);
-                      setSelectedCustomer(null);
-                      setSelectedCustomerId('');
-                      setPerfumeSelection(perfumes[0]?.name || 'Floral');
-                      setCustomEntryDate('');
-                      setCustomCompletionDate('');
-                      setIsCompletionDateManuallyEdited(false);
-                      setPaidStatus('Belum Lunas');
-                      setDpAmountInput('');
-                      setDpPaymentMethod('Cash');
-                      showToast("Formulir transaksi berhasil di-reset untuk pelanggan baru.");
+                      resetNewTransactionForm({ clearPending: true });
+                      showToast("🔄 Formulir transaksi langsung di-reset. Siap untuk transaksi baru!");
                     }}
                     className="w-full py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 font-extrabold text-[11px] rounded-xl transition flex items-center justify-center gap-1 cursor-pointer shadow-2xs active:scale-[0.98]"
                     id="btn-reset-cart"
@@ -6083,7 +6120,25 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                     }
 
                     return (
-                      <div className="max-h-[550px] overflow-y-auto p-3 space-y-2.5">
+                      <div className="space-y-2.5">
+                        {effectiveRole === 'owner' && filteredDeleted.length > 0 && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-3">
+                            <span className="text-[10px] font-bold text-slate-500">
+                              Menampilkan {filteredDeleted.length} transaksi terhapus
+                            </span>
+                            <button
+                              type="button"
+                              id="btn-permanent-delete-all-orders"
+                              onClick={() => setPermanentDeleteTarget({ mode: 'bulk', orders: filteredDeleted })}
+                              className="px-2.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-lg text-[10px] font-black transition flex items-center gap-1 cursor-pointer shadow-3xs active:scale-95"
+                              title="Hapus permanen semua transaksi yang tampil di daftar ini"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                              <span>Hapus Semua Permanen ({filteredDeleted.length})</span>
+                            </button>
+                          </div>
+                        )}
+                        <div className="max-h-[550px] overflow-y-auto p-3 space-y-2.5">
                         {filteredDeleted.map(o => {
                           const deletedDateStr = o.deletedAt || o.updatedAt || o.createdAt;
                           const restoreTargetStatus = resolveRestoreTargetStatus(o);
@@ -6119,7 +6174,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                   </div>
                                 </div>
 
-                                <div className="flex items-center gap-1.5 shrink-0">
+                                <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
                                   <button
                                     type="button"
                                     id={`btn-restore-order-${o.id}`}
@@ -6130,6 +6185,18 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                                     <RotateCcw className="w-3 h-3" />
                                     <span>Restore</span>
                                   </button>
+                                  {effectiveRole === 'owner' && (
+                                    <button
+                                      type="button"
+                                      id={`btn-permanent-delete-order-${o.id}`}
+                                      onClick={() => setPermanentDeleteTarget({ mode: 'single', order: o })}
+                                      className="px-2 py-1 sm:px-2.5 sm:py-1.5 bg-rose-50 hover:bg-rose-600 hover:text-white border border-rose-200 text-rose-700 rounded-lg text-[10px] font-black transition flex items-center gap-1 cursor-pointer shadow-3xs active:scale-95"
+                                      title="Hapus transaksi ini secara permanen dari database"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                      <span className="hidden sm:inline">Hapus Permanen</span>
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => setShowOrderDetailModal(o)}
@@ -6186,6 +6253,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             </div>
                           );
                         })}
+                        </div>
                       </div>
                     );
                   })()}
@@ -7772,18 +7840,34 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       {/* ========================================================= */}
       {showInvoiceChoiceModal && activeInvoice && (() => {
         const isPendingNew = !!pendingNewTransaction && pendingNewTransaction.order.id === activeInvoice.id;
+        const isPendingCommitted = isPendingNew && (
+          !!pendingNewTransaction?.isCommitted ||
+          committedPendingOrderIdsRef.current.has(activeInvoice.id)
+        );
         return (
           <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4 z-50" id="modal-invoice-options-choice">
             <div className="bg-white rounded-3xl p-6 max-w-sm w-full border border-slate-150 shadow-2xl space-y-4">
               <div className="text-center space-y-1">
-                <div className="text-3xl">{isPendingNew ? '🧾' : '🎉'}</div>
+                <div className="text-3xl">{isPendingCommitted ? '✅' : isPendingNew ? '🧾' : '🎉'}</div>
                 <h4 className="font-extrabold text-slate-900 text-sm">
-                  {isPendingNew ? 'Cetak Struk & Kirim WA' : 'Pesanan Sukses Dibuat!'}
+                  {isPendingCommitted
+                    ? 'Sudah Masuk ke Antrean!'
+                    : isPendingNew
+                    ? 'Cetak Struk & Kirim WA'
+                    : 'Pesanan Sukses Dibuat!'}
                 </h4>
                 <p className="text-slate-500 font-mono text-[10px]">No. Nota: {activeInvoice.invoiceNumber}</p>
+                {isPendingCommitted && (
+                  <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold">
+                    <CheckCircle className="w-3 h-3" />
+                    <span>Tersimpan otomatis di antrean cucian</span>
+                  </div>
+                )}
                 <p className="text-slate-500 text-[11px] leading-relaxed">
-                  {isPendingNew
-                    ? 'Silakan kirim WA atau cetak struk, lalu tekan tombol "Selesai" agar transaksi masuk ke antrean dan form otomatis di-reset.'
+                  {isPendingCommitted
+                    ? 'Transaksi ini sudah tercatat di antrean (tidak akan ganda). Klik "Selesai & Transaksi Baru" untuk menutup dan mereset formulir.'
+                    : isPendingNew
+                    ? 'Setelah kirim WA atau cetak struk, transaksi otomatis masuk ke antrean. Anda juga bisa klik "Selesai & Masuk Antrean".'
                     : 'Silakan pilih langkah lanjutan berikutnya untuk struk pelanggan ini:'}
                 </p>
               </div>
@@ -7834,20 +7918,22 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                       id="btn-invoice-choice-selesai"
                     >
                       <CheckCircle className="w-4 h-4" />
-                      <span>Selesai &amp; Masuk Antrean</span>
+                      <span>{isPendingCommitted ? 'Selesai & Transaksi Baru' : 'Selesai & Masuk Antrean'}</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setPendingNewTransaction(null);
-                        setShowInvoiceChoiceModal(false);
-                        setActiveInvoice(null);
-                        showToast("Transaksi dibatalkan dan tidak dimasukkan ke antrean.");
-                      }}
-                      className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-center text-[11px] transition cursor-pointer"
-                    >
-                      Batal (Jangan Masukkan Antrean)
-                    </button>
+                    {!isPendingCommitted && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPendingNewTransaction(null);
+                          setShowInvoiceChoiceModal(false);
+                          setActiveInvoice(null);
+                          showToast("Transaksi dibatalkan dan tidak dimasukkan ke antrean.");
+                        }}
+                        className="w-full py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl text-center text-[11px] transition cursor-pointer"
+                      >
+                        Batal (Jangan Masukkan Antrean)
+                      </button>
+                    )}
                   </>
                 ) : (
                   <button
@@ -8528,10 +8614,15 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   const txt = generateTextReceipt(activeInvoice, settings, currentUser, receiptTemplateMode);
                   printToBluetoothPrinter(txt);
                   const isPendingNew = !!pendingNewTransaction && pendingNewTransaction.order.id === activeInvoice.id;
-                  setShowThermalReceiptModal(false);
                   if (isPendingNew) {
+                    const commitRes = commitPendingNewTransaction({ silent: true });
+                    setShowThermalReceiptModal(false);
                     setShowInvoiceChoiceModal(true);
+                    if (commitRes.newlyCommitted) {
+                      showToast(`🖨️ Struk dicetak & Order ${activeInvoice.invoiceNumber} otomatis masuk ke antrean!`);
+                    }
                   } else {
+                    setShowThermalReceiptModal(false);
                     setShowProcessSuccessModal(true);
                   }
                 }}
@@ -8586,7 +8677,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   id="btn-thermal-selesai"
                 >
                   <CheckCircle className="w-4 h-4" />
-                  <span>Selesai &amp; Masuk Antrean</span>
+                  <span>
+                    {(pendingNewTransaction.isCommitted || committedPendingOrderIdsRef.current.has(activeInvoice.id))
+                      ? 'Selesai & Transaksi Baru'
+                      : 'Selesai & Masuk Antrean'}
+                  </span>
                 </button>
               )}
             </div>
@@ -10565,6 +10660,99 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       })()}
 
       {/* ========================================================= */}
+      {/* 5C. POPUP KONFIRMASI HAPUS PERMANEN (KHUSUS OWNER)        */}
+      {/* ========================================================= */}
+      {permanentDeleteTarget && effectiveRole === 'owner' && (() => {
+        const isBulk = permanentDeleteTarget.mode === 'bulk';
+        const targetOrders = isBulk ? permanentDeleteTarget.orders : [permanentDeleteTarget.order];
+        if (targetOrders.length === 0) return null;
+
+        const handleConfirmPermanentDelete = () => {
+          const ids = targetOrders.map(o => o.id).filter(Boolean);
+          if (ids.length === 0) {
+            setPermanentDeleteTarget(null);
+            return;
+          }
+          LaughDryDatabase.deleteOrdersByIds(ids);
+          if (isBulk) {
+            LaughDryDatabase.logActivity(
+              auth.currentUser?.uid || currentUser.id,
+              currentUser.name,
+              currentUser.role,
+              'ORDER_PERMANENT_DELETE_BULK',
+              `Menghapus permanen ${ids.length} transaksi dari Riwayat Dihapus: ${targetOrders.slice(0, 10).map(o => o.invoiceNumber).join(', ')}${targetOrders.length > 10 ? ', ...' : ''}`
+            );
+            showToast(`🗑️ ${ids.length} transaksi berhasil dihapus permanen!`);
+          } else {
+            const ord = targetOrders[0];
+            LaughDryDatabase.logActivity(
+              auth.currentUser?.uid || currentUser.id,
+              currentUser.name,
+              currentUser.role,
+              'ORDER_PERMANENT_DELETE',
+              `Menghapus permanen transaksi ${ord.invoiceNumber} atas nama ${ord.customerName} (Rp ${(ord.totalAmount || 0).toLocaleString('id-ID')})`
+            );
+            showToast(`🗑️ Transaksi ${ord.invoiceNumber} berhasil dihapus permanen!`);
+          }
+          setOrders(LaughDryDatabase.getOrders());
+          setPermanentDeleteTarget(null);
+        };
+
+        return (
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 z-50" id="modal-permanent-delete-order-confirm">
+            <div className="bg-white rounded-3xl p-5 sm:p-6 max-w-sm w-full border border-rose-100 shadow-2xl space-y-4 animate-scaleIn animate-fadeIn">
+              <div className="space-y-1.5 text-center select-none">
+                <div className="w-12 h-12 rounded-2xl bg-rose-50 border border-rose-200 text-rose-600 flex items-center justify-center mx-auto">
+                  <Trash2 className="w-6 h-6" />
+                </div>
+                <h4 className="font-extrabold text-slate-900 text-xs uppercase tracking-wider pt-1">
+                  {isBulk ? `Hapus Permanen ${targetOrders.length} Transaksi?` : 'Hapus Permanen Transaksi?'}
+                </h4>
+                <div className="bg-slate-50 border border-slate-200/80 rounded-xl px-3 py-2 text-[11px] text-slate-700 font-semibold space-y-0.5">
+                  {isBulk ? (
+                    <>
+                      <div className="font-black text-rose-700">{targetOrders.length} transaksi di daftar terhapus</div>
+                      <div className="text-[10px] text-slate-500 font-mono truncate">
+                        {targetOrders.slice(0, 5).map(o => o.invoiceNumber).join(', ')}
+                        {targetOrders.length > 5 ? ` +${targetOrders.length - 5} lainnya` : ''}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="font-mono font-black text-slate-900">{targetOrders[0].invoiceNumber}</div>
+                      <div className="truncate">{targetOrders[0].customerName} • Rp {(targetOrders[0].totalAmount || 0).toLocaleString('id-ID')}</div>
+                    </>
+                  )}
+                </div>
+                <p className="text-rose-700 font-bold text-[11px] leading-relaxed pt-1">
+                  Tindakan ini tidak dapat dibatalkan. Data transaksi dan link tracking publiknya akan dihapus permanen dari database.
+                </p>
+              </div>
+
+              <div className="flex gap-2 text-xs pt-1 select-none">
+                <button
+                  type="button"
+                  onClick={() => setPermanentDeleteTarget(null)}
+                  className="flex-1 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition cursor-pointer"
+                >
+                  Batal
+                </button>
+                <button
+                  type="button"
+                  id="btn-confirm-permanent-delete-order"
+                  onClick={handleConfirmPermanentDelete}
+                  className="flex-1 py-2.5 bg-rose-600 hover:bg-rose-700 text-white font-black rounded-xl transition shadow-md cursor-pointer active:scale-95 flex items-center justify-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Ya, Hapus Permanen</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* ========================================================= */}
       {/* 6B. POPUP KONFIRMASI METODE PENYERAHAN & PEMBAYARAN       */}
       {/* ========================================================= */}
       {handoverModalOrderId && (() => {
@@ -11624,15 +11812,24 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                 <button
                   type="button"
                   onClick={() => {
+                    const isPendingWaNew = !!pendingNewTransaction && whatsAppPreviewModal.order?.id === pendingNewTransaction.order.id;
+                    let newlyCommitted = false;
+                    if (isPendingWaNew) {
+                      const commitRes = commitPendingNewTransaction({ silent: true });
+                      newlyCommitted = commitRes.newlyCommitted;
+                    }
                     const encodedText = encodeURIComponent(whatsAppPreviewModal.messageText);
                     const waUrl = `https://wa.me/${whatsAppPreviewModal.cleanPhone}?text=${encodedText}`;
                     window.open(waUrl, '_blank', 'noopener,noreferrer');
-                    const isPendingWaNew = !!pendingNewTransaction && whatsAppPreviewModal.order?.id === pendingNewTransaction.order.id;
                     setWhatsAppPreviewModal(prev => ({ ...prev, isOpen: false }));
                     if (isPendingWaNew) {
                       setShowInvoiceChoiceModal(true);
                     }
-                    showToast("🚀 Mengarahkan langsung ke aplikasi WhatsApp...");
+                    showToast(
+                      newlyCommitted
+                        ? `🚀 Membuka WhatsApp & Order ${whatsAppPreviewModal.order?.invoiceNumber || ''} otomatis masuk ke antrean!`
+                        : "🚀 Mengarahkan langsung ke aplikasi WhatsApp..."
+                    );
                   }}
                   className="flex-1 py-2.5 px-3 bg-emerald-500 hover:bg-emerald-600 active:scale-98 text-white rounded-xl font-black text-xs transition cursor-pointer flex items-center justify-center gap-1.5 shadow-md shadow-emerald-500/20"
                   id="btn-send-direct-wa"
@@ -11650,7 +11847,11 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                   id="btn-wa-preview-selesai"
                 >
                   <CheckCircle className="w-4 h-4" />
-                  <span>Selesai &amp; Masuk Antrean</span>
+                  <span>
+                    {(pendingNewTransaction.isCommitted || (whatsAppPreviewModal.order?.id && committedPendingOrderIdsRef.current.has(whatsAppPreviewModal.order.id)))
+                      ? 'Selesai & Transaksi Baru'
+                      : 'Selesai & Masuk Antrean'}
+                  </span>
                 </button>
               )}
 

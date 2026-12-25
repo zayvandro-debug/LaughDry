@@ -1863,12 +1863,13 @@ export class LaughDryDatabase {
       window.dispatchEvent(new CustomEvent('laughdry_orders_updated'));
     }
 
+    const ownerUid = this.getEffectiveTenantOwnerUid();
     removed.forEach((prevItem) => {
       this.queueSync('order', 'delete', prevItem.id, null, { explicitDelete: true }).catch((err) => {
         console.warn(`[deleteOrdersByIds] queueSync delete gagal untuk order ${prevItem.id}:`, err);
       });
-      if (isValidTrackingToken(prevItem.trackingToken)) {
-        deleteTrackingSnapshot(prevItem.trackingToken);
+      if (isValidTrackingToken(prevItem.trackingToken) || prevItem.invoiceNumber) {
+        deleteTrackingSnapshot(prevItem.trackingToken, prevItem.invoiceNumber, ownerUid);
       }
     });
   }

@@ -533,14 +533,35 @@ export async function publishPhoneTrackingHistory(
   return record.phoneKey;
 }
 
-export async function deleteTrackingSnapshot(token?: string | null): Promise<void> {
-  if (!isValidTrackingToken(token)) return;
+export async function deleteTrackingSnapshot(
+  token?: string | null,
+  invoiceNumber?: string | null,
+  ownerUid?: string | null
+): Promise<void> {
   if (isFirebaseQuotaExceeded()) return;
   if (!auth.currentUser) return;
-  try {
-    await deleteDoc(doc(db, 'tracking', token!.trim()));
-  } catch (err) {
-    console.warn('[trackingService] Gagal menghapus tracking token doc:', err);
+  if (ownerUid && ownerUid.startsWith('offline_')) return;
+
+  const tryDeleteExisting = async (colName: 'tracking' | 'tracking_by_invoice', docId: string) => {
+    try {
+      const ref = doc(db, colName, docId);
+      const snap = await getDoc(ref);
+      // firestore.rules enforces `resource != null` on delete; skip missing docs to avoid permission-denied noise
+      if (!snap.exists()) return;
+      const docOwnerUid = snap.data()?.ownerUid;
+      if (ownerUid && docOwnerUid && docOwnerUid !== ownerUid) return;
+      await deleteDoc(ref);
+    } catch (err) {
+      console.warn(`[trackingService] Gagal menghapus ${colName} (${docId}):`, err);
+    }
+  };
+
+  if (isValidTrackingToken(token)) {
+    await tryDeleteExisting('tracking', token!.trim());
+  }
+  const invoiceDocId = sanitizeTrackingInvoiceId(invoiceNumber);
+  if (isValidTrackingInvoiceId(invoiceDocId)) {
+    await tryDeleteExisting('tracking_by_invoice', invoiceDocId);
   }
 }
 

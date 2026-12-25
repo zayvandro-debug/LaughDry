@@ -87,3 +87,38 @@ test('mergeActiveWindowOrders preserves completed orders with legacy status and 
     ['ord-active-1', 'ord-done-new', 'ord-done-legacy']
   );
 });
+
+test('financialLedgerService writes InvoiceCounter seq field matching firestore.rules', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const serviceSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/financialLedgerService.ts'),
+    'utf8'
+  );
+  const rulesSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'firestore.rules'),
+    'utf8'
+  );
+
+  assert.match(rulesSource, /function isValidInvoiceCounterDoc\(data\)[\s\S]*?'seq'/);
+  assert.doesNotMatch(serviceSource, /^\s*lastSeq\s*:/m);
+  const seqWrites = serviceSource.match(/^\s*seq:\s*nextSeq\s*,/gm) || [];
+  assert.equal(seqWrites.length, 2, 'Expected both generateInvoiceNumber and claimOfficialInvoice to write seq: nextSeq');
+});
+
+test('deleteTrackingSnapshot guards deleteDoc behind snap.exists() and ownerUid check', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const trackingSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src/services/trackingService.ts'),
+    'utf8'
+  );
+  const fnMatch = trackingSource.match(/export async function deleteTrackingSnapshot[\s\S]*?\n\}/);
+  assert.ok(fnMatch, 'Expected deleteTrackingSnapshot function in trackingService.ts');
+  const fnBody = fnMatch[0];
+  assert.match(fnBody, /await getDoc\(ref\)/);
+  assert.match(fnBody, /if \(!snap\.exists\(\)\) return;/);
+  assert.match(fnBody, /if \(ownerUid && docOwnerUid && docOwnerUid !== ownerUid\) return;/);
+  assert.match(fnBody, /await deleteDoc\(ref\);/);
+});
+
