@@ -81,6 +81,7 @@ import {
   formatDiscountSummaryText,
   toIntRupiah,
 } from '../domain/pricing';
+import { getNextStepActionLabel, getNextWorkflowStep } from '../domain/workflow';
 import {
   calcEarnedPoints,
   calcFreeWashDiscount,
@@ -979,6 +980,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   const [gpsDistance, setGpsDistance] = useState<number | null>(null);
   const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
   const [gpsStatusText, setGpsStatusText] = useState<string>('Mendeteksi GPS...');
+  const [isSubmittingAttendance, setIsSubmittingAttendance] = useState<boolean>(false);
   const [startingCashBalanceInput, setStartingCashBalanceInput] = useState<string>('200000');
   const [endingCashDrawerInputVal, setEndingCashDrawerInputVal] = useState<string>('');
   const [expectedCashDrawerValue, setExpectedCashDrawerValue] = useState<number>(0);
@@ -1375,11 +1377,20 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
   const takeNativePhoto = async () => {
     try {
+      const permStatus = await CapCamera.checkPermissions();
+      if (permStatus.camera !== 'granted') {
+        const reqPerm = await CapCamera.requestPermissions({ permissions: ['camera'] });
+        if (reqPerm.camera !== 'granted') {
+          showToast("⛔ Izin Kamera ditolak. Aktifkan izin Kamera di Pengaturan HP terlebih dahulu.");
+          return;
+        }
+      }
+
       const image = await CapCamera.getPhoto({
-        quality: 90,
+        quality: 72,
         allowEditing: false,
         resultType: CameraResultType.DataUrl,
-        source: CameraSource.Camera // launch native camera
+        source: CameraSource.Camera // launch live native camera only (never gallery)
       });
       
       if (image.dataUrl) {
@@ -1401,14 +1412,19 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
     let lat = 0;
     let lng = 0;
     let obtained = false;
-    let finalAccuracy = 12;
+    let finalAccuracy: number | null = null;
 
     try {
       const canReq = await CapGeolocation.checkPermissions();
       if (canReq.location !== 'granted') {
         const reqResult = await CapGeolocation.requestPermissions();
         if (reqResult.location !== 'granted') {
-          console.warn("Izin GPS ditolak oleh pengguna");
+          setCapturedCoordinates(null);
+          setGpsDistance(null);
+          setGpsAccuracy(null);
+          setGpsStatusText('⛔ Izin lokasi GPS ditolak. Buka Pengaturan HP lalu izinkan akses Lokasi.');
+          showToast('⛔ Izin lokasi ditolak. Aktifkan izin Lokasi di Pengaturan HP untuk melakukan absensi.');
+          return;
         }
       }
       
@@ -1551,168 +1567,197 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
   };
 
   const executeSubmitAttendance = async () => {
-    // 1. GPS Accuracy Safety Check
-    if (gpsAccuracy !== null && gpsAccuracy > 50) {
-      showToast(`⚠️ Sinyal GPS lemah (akurasi ${Math.round(gpsAccuracy)}m, butuh < 50m). Coba di area terbuka lalu kirim ulang.`);
+    if (isSubmittingAttendance) return;
+
+    // 0. Mandatory Real GPS Check — NEVER allow check-in/out with missing or hardcoded coordinates
+    if (
+      !capturedCoordinates ||
+      !Number.isFinite(capturedCoordinates.lat) ||
+      !Number.isFinite(capturedCoordinates.lng) ||
+      (capturedCoordinates.lat === 0 && capturedCoordinates.lng === 0)
+    ) {
+      showToast("⛔ Koordinat GPS asli belum terdeteksi. Pastikan GPS aktif & izin lokasi diizinkan lalu ulangi pemindaian.");
       return;
     }
 
-    // 2. Maximum Limit Distance Check (2KM / 2000 meters)
-    if (gpsDistance !== null && gpsDistance > 2000) {
-      const distKm = (gpsDistance / 1000).toFixed(2);
-      const startCash = parseFloat(startingCashBalanceInput) || 200000;
-      const attId = `att-failed-${Date.now()}`;
-      let safeSelfieUri = '';
-      if (capturedPhotoUrl) {
+    // 1. GPS Accuracy Safety Check (null accuracy is NOT accepted)
+    if (gpsAccuracy === null || !Number.isFinite(gpsAccuracy) || gpsAccuracy > 50) {
+      const accLabel = gpsAccuracy !== null && Number.isFinite(gpsAccuracy) ? `${Math.round(gpsAccuracy)}m` : 'tidak tersedia';
+      showToast(`⚠️ Sinyal GPS lemah (akurasi ${accLabel}, butuh <= 50m). Coba di area terbuka lalu kirim ulang.`);
+      return;
+    }
+
+    const realLatLong = `${capturedCoordinates.lat.toFixed(6)}, ${capturedCoordinates.lng.toFixed(6)}`;
+    const branchObj = LaughDryDatabase.getBranches().find(b => b.id === currentUser.branchId);
+    const branchHasGeofence = Boolean(branchObj && branchObj.latitude && branchObj.longitude);
+
+    if (branchHasGeofence && gpsDistance === null) {
+      showToast("⚠️ Jarak GPS ke cabang belum terhitung. Tekan ulang pindai lokasi GPS terlebih dahulu.");
+      return;
+    }
+
+    setIsSubmittingAttendance(true);
+    try {
+      // 2. Maximum Limit Distance Check (2KM / 2000 meters)
+      if (gpsDistance !== null && gpsDistance > 2000) {
+        const distKm = (gpsDistance / 1000).toFixed(2);
+        const startCash = parseFloat(startingCashBalanceInput) || 200000;
+        const attId = `att-failed-${Date.now()}`;
+        let safeSelfieUri = '';
+        if (capturedPhotoUrl) {
+          try {
+            safeSelfieUri = await uploadAttendanceSelfie(attId, capturedPhotoUrl);
+          } catch (err) {
+            console.warn('Gagal mengunggah foto absensi ditolak:', err);
+            safeSelfieUri = '';
+          }
+        }
+        
+        // Save rejected attendance log to database so owner can check and review in the list
+        const records = LaughDryDatabase.getAttendance();
+        const newRejectedRecord: AttendanceRecord = {
+          id: attId,
+          userId: currentUser.id,
+          userName: currentUser.name,
+          branchId: currentUser.branchId || 'br-1',
+          checkIn: new Date().toISOString(),
+          status: 'Ditolak',
+          notes: `DITOLAK: Jarak upaya absensi (${distKm} KM) melebih ambang batas legal operasional (2 KM Maksimal).`,
+          latLong: realLatLong,
+          photoUrl: safeSelfieUri,
+          startingCashDrawer: startCash
+        };
+
+        const updated = [newRejectedRecord, ...records];
+        LaughDryDatabase.saveAttendance(updated);
+        setAttendanceRecords(updated);
+        setAttendanceNotes('');
+        setShowAttendanceModal(false);
+
+        showToast(`⛔ PRESENSI DITOLAK: Jarak Anda ${distKm} KM melebihi batas 2 KM dari outlet. Riwayat tercatat untuk verifikasi Owner.`);
+
+        LaughDryDatabase.logActivity(
+          currentUser.id,
+          currentUser.name,
+          currentUser.role,
+          'Presensi Ditolak',
+          `Staf mencoba absen diluar geofence. Status: Ditolak, Jarak: ${distKm} KM dari outlet, GPS: ${newRejectedRecord.latLong}`
+        );
+        stopCameraStream();
+        return;
+      }
+
+      if (!capturedPhotoUrl) {
+        showToast("⚠️ Silakan ambil foto selfie wajah terlebih dahulu!");
+        return;
+      }
+
+      if (attendanceMode === 'checkin') {
+        const startCash = parseFloat(startingCashBalanceInput);
+        if (isNaN(startCash) || startCash < 0) {
+          showToast("⚠️ Saldo awal kas kasir harus berupa angka positif!");
+          return;
+        }
+
+        const attId = `att-${Date.now()}`;
+        let safeSelfieUri = '';
         try {
           safeSelfieUri = await uploadAttendanceSelfie(attId, capturedPhotoUrl);
-        } catch (err) {
-          console.warn('Gagal mengunggah foto absensi ditolak:', err);
-          safeSelfieUri = '';
+        } catch (err: any) {
+          showToast(`⚠️ ${err?.message || 'Gagal mengunggah foto selfie check-in.'}`);
+          return;
         }
-      }
-      
-      // Save rejected attendance log to database so owner can check and review in the list
-      const records = LaughDryDatabase.getAttendance();
-      const newRejectedRecord: AttendanceRecord = {
-        id: attId,
-        userId: currentUser.id,
-        userName: currentUser.name,
-        branchId: currentUser.branchId || 'br-1',
-        checkIn: new Date().toISOString(),
-        status: 'Ditolak',
-        notes: `DITOLAK: Jarak upaya absensi (${distKm} KM) melebih ambang batas legal operasional (2 KM Maksimal).`,
-        latLong: capturedCoordinates ? `${capturedCoordinates.lat.toFixed(6)}, ${capturedCoordinates.lng.toFixed(6)}` : '-6.255, 106.715',
-        photoUrl: safeSelfieUri,
-        startingCashDrawer: startCash
-      };
-
-      const updated = [newRejectedRecord, ...records];
-      LaughDryDatabase.saveAttendance(updated);
-      setAttendanceRecords(updated);
-      setAttendanceNotes('');
-      setShowAttendanceModal(false);
-
-      showToast(`⛔ PRESENSI DITOLAK: Jarak Anda ${distKm} KM melebihi batas 2 KM dari outlet. Riwayat tercatat untuk verifikasi Owner.`);
-
-      LaughDryDatabase.logActivity(
-        currentUser.id,
-        currentUser.name,
-        currentUser.role,
-        'Presensi Ditolak',
-        `Staf mencoba absen diluar geofence. Status: Ditolak, Jarak: ${distKm} KM dari outlet, GPS: ${newRejectedRecord.latLong}`
-      );
-      return;
-    }
-
-    if (!capturedPhotoUrl) {
-      showToast("⚠️ Silakan ambil foto selfie wajah terlebih dahulu!");
-      return;
-    }
-
-    if (attendanceMode === 'checkin') {
-      const startCash = parseFloat(startingCashBalanceInput);
-      if (isNaN(startCash) || startCash < 0) {
-        showToast("⚠️ Saldo awal kas kasir harus berupa angka positif!");
-        return;
-      }
-
-      const attId = `att-${Date.now()}`;
-      let safeSelfieUri = '';
-      try {
-        safeSelfieUri = await uploadAttendanceSelfie(attId, capturedPhotoUrl);
-      } catch (err: any) {
-        showToast(`⚠️ ${err?.message || 'Gagal mengunggah foto selfie check-in.'}`);
-        return;
-      }
-      
-      const records = LaughDryDatabase.getAttendance();
-      const newRecord: AttendanceRecord = {
-        id: attId,
-        userId: currentUser.id,
-        userName: currentUser.name,
-        branchId: currentUser.branchId || 'br-1',
-        checkIn: new Date().toISOString(),
-        status: 'Hadir',
-        notes: attendanceNotes || 'Check-in Shift Kerja Baru',
-        latLong: capturedCoordinates ? `${capturedCoordinates.lat.toFixed(6)}, ${capturedCoordinates.lng.toFixed(6)}` : '-6.255, 106.715',
-        photoUrl: safeSelfieUri,
-        startingCashDrawer: startCash
-      };
-      
-      const updated = [newRecord, ...records];
-      LaughDryDatabase.saveAttendance(updated);
-      setAttendanceRecords(updated);
-      setAttendanceNotes('');
-      setShowAttendanceModal(false);
-      showToast("🟢 Check-In Harian dengan Selfie & GPS Berhasil!");
-      LaughDryDatabase.logActivity(currentUser.id, currentUser.name, currentUser.role, 'Check-In', `Kasir melakukan check-in selfie di cabang ${currentUser.branchId || 'br-1'} dengan kas drawer awal: Rp ${startCash.toLocaleString('id-ID')}`);
-    } else {
-      const endCash = parseFloat(endingCashDrawerInputVal);
-      if (isNaN(endCash) || endCash < 0) {
-        showToast("⚠️ Nominal fisik uang tunai di laci harus berupa angka positif!");
-        return;
-      }
-      
-      const records = LaughDryDatabase.getAttendance();
-      const activeIdx = records.findIndex(r => r.userId === currentUser.id && r.status === 'Hadir');
-      if (activeIdx === -1) {
-        showToast("⚠️ Tidak menemukan riwayat Check-In aktif Anda!");
-        return;
-      }
-      
-      const activeRecord = records[activeIdx];
-      const checkOutTime = new Date();
-      const durationMinutes = Math.round((checkOutTime.getTime() - new Date(activeRecord.checkIn).getTime()) / 60000);
-      const variance = endCash - expectedCashDrawerValue;
-      
-      if (variance !== 0 && !reconciliationNotesVal.trim()) {
-        showToast("⚠️ Terdeteksi selisih keuangan kasir! Silakan tulis alasan/keterangan selisih pada kolom catatan.");
-        return;
-      }
-
-      let safeSelfieUri = activeRecord.photoUrl || '';
-      try {
-        safeSelfieUri = await uploadAttendanceSelfie(`${activeRecord.id}_out`, capturedPhotoUrl);
-      } catch (err: any) {
-        showToast(`⚠️ ${err?.message || 'Gagal mengunggah foto selfie check-out.'}`);
-        return;
-      }
-      
-      const updatedRecord: AttendanceRecord = {
-        ...activeRecord,
-        checkOut: checkOutTime.toISOString(),
-        workDuration: durationMinutes,
-        status: 'Selesai',
-        photoUrl: safeSelfieUri,
-        endingCashDrawerInput: endCash,
-        expectedCashBalance: expectedCashDrawerValue,
-        cashDifference: variance,
-        reconciliationNotes: reconciliationNotesVal,
-        notes: attendanceNotes ? `${activeRecord.notes} | Checkout notes: ${attendanceNotes}` : activeRecord.notes
-      };
-      
-      const updated = [...records];
-      updated[activeIdx] = updatedRecord;
-      
-      LaughDryDatabase.saveAttendance(updated);
-      setAttendanceRecords(updated);
-      setAttendanceNotes('');
-      setShowAttendanceModal(false);
-      
-      if (!canViewReports) {
-        showToast(`🔴 Check-out sukses! Kas fisik Rp ${endCash.toLocaleString('id-ID')} (${durationMinutes} mnt). Laporan dikirim ke Owner.`);
-      } else if (variance === 0) {
-        showToast(`🔴 Check-out sukses! Keuangan COCOK (0 selisih). Kas fisik Rp ${endCash.toLocaleString('id-ID')}.`);
+        
+        const records = LaughDryDatabase.getAttendance();
+        const newRecord: AttendanceRecord = {
+          id: attId,
+          userId: currentUser.id,
+          userName: currentUser.name,
+          branchId: currentUser.branchId || 'br-1',
+          checkIn: new Date().toISOString(),
+          status: 'Hadir',
+          notes: attendanceNotes || 'Check-in Shift Kerja Baru',
+          latLong: realLatLong,
+          photoUrl: safeSelfieUri,
+          startingCashDrawer: startCash
+        };
+        
+        const updated = [newRecord, ...records];
+        LaughDryDatabase.saveAttendance(updated);
+        setAttendanceRecords(updated);
+        setAttendanceNotes('');
+        setShowAttendanceModal(false);
+        showToast("🟢 Check-In Harian dengan Selfie & GPS Berhasil!");
+        LaughDryDatabase.logActivity(currentUser.id, currentUser.name, currentUser.role, 'Check-In', `Kasir melakukan check-in selfie di cabang ${currentUser.branchId || 'br-1'} dengan kas drawer awal: Rp ${startCash.toLocaleString('id-ID')}`);
       } else {
-        const type = variance > 0 ? "SURPLUS" : "DEFISIT";
-        showToast(`⚠️ Check-out selesai dengan selisih ${type} Rp ${variance.toLocaleString('id-ID')}. Rekonsiliasi tercatat untuk Owner.`);
+        const endCash = parseFloat(endingCashDrawerInputVal);
+        if (isNaN(endCash) || endCash < 0) {
+          showToast("⚠️ Nominal fisik uang tunai di laci harus berupa angka positif!");
+          return;
+        }
+        
+        const records = LaughDryDatabase.getAttendance();
+        const activeIdx = records.findIndex(r => r.userId === currentUser.id && r.status === 'Hadir');
+        if (activeIdx === -1) {
+          showToast("⚠️ Tidak menemukan riwayat Check-In aktif Anda!");
+          return;
+        }
+        
+        const activeRecord = records[activeIdx];
+        const checkOutTime = new Date();
+        const durationMinutes = Math.round((checkOutTime.getTime() - new Date(activeRecord.checkIn).getTime()) / 60000);
+        const variance = endCash - expectedCashDrawerValue;
+        
+        if (variance !== 0 && !reconciliationNotesVal.trim()) {
+          showToast("⚠️ Terdeteksi selisih keuangan kasir! Silakan tulis alasan/keterangan selisih pada kolom catatan.");
+          return;
+        }
+
+        let safeSelfieUri = activeRecord.photoUrl || '';
+        try {
+          safeSelfieUri = await uploadAttendanceSelfie(`${activeRecord.id}_out`, capturedPhotoUrl);
+        } catch (err: any) {
+          showToast(`⚠️ ${err?.message || 'Gagal mengunggah foto selfie check-out.'}`);
+          return;
+        }
+        
+        const updatedRecord: AttendanceRecord = {
+          ...activeRecord,
+          checkOut: checkOutTime.toISOString(),
+          workDuration: durationMinutes,
+          status: 'Selesai',
+          photoUrl: safeSelfieUri,
+          endingCashDrawerInput: endCash,
+          expectedCashBalance: expectedCashDrawerValue,
+          cashDifference: variance,
+          reconciliationNotes: reconciliationNotesVal,
+          notes: attendanceNotes ? `${activeRecord.notes} | Checkout notes: ${attendanceNotes}` : activeRecord.notes
+        };
+        
+        const updated = [...records];
+        updated[activeIdx] = updatedRecord;
+        
+        LaughDryDatabase.saveAttendance(updated);
+        setAttendanceRecords(updated);
+        setAttendanceNotes('');
+        setShowAttendanceModal(false);
+        
+        if (!canViewReports) {
+          showToast(`🔴 Check-out sukses! Kas fisik Rp ${endCash.toLocaleString('id-ID')} (${durationMinutes} mnt). Laporan dikirim ke Owner.`);
+        } else if (variance === 0) {
+          showToast(`🔴 Check-out sukses! Keuangan COCOK (0 selisih). Kas fisik Rp ${endCash.toLocaleString('id-ID')}.`);
+        } else {
+          const type = variance > 0 ? "SURPLUS" : "DEFISIT";
+          showToast(`⚠️ Check-out selesai dengan selisih ${type} Rp ${variance.toLocaleString('id-ID')}. Rekonsiliasi tercatat untuk Owner.`);
+        }
+        
+        LaughDryDatabase.logActivity(currentUser.id, currentUser.name, currentUser.role, 'Check-Out', `Kasir check-out selfie. Rekonsiliasi Kas: Fisik=Rp ${endCash}, Sistem=Rp ${expectedCashDrawerValue}, Selisih=Rp ${variance}`);
       }
       
-      LaughDryDatabase.logActivity(currentUser.id, currentUser.name, currentUser.role, 'Check-Out', `Kasir check-out selfie. Rekonsiliasi Kas: Fisik=Rp ${endCash}, Sistem=Rp ${expectedCashDrawerValue}, Selisih=Rp ${variance}`);
+      stopCameraStream();
+    } finally {
+      setIsSubmittingAttendance(false);
     }
-    
-    stopCameraStream();
   };
   
   // Discount states
@@ -3164,55 +3209,23 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
 
   // Status transition handler
   const handleTransitionStatus = (orderId: string, currentStatus: OrderStatus) => {
-    // Default standard laundry workflow transitions:
-    let statuses: OrderStatus[] = [
-      OrderStatus.ANTRI,
-      OrderStatus.DICUCI,
-      OrderStatus.DISETRIKA_DILIPAT,
-      OrderStatus.DIKEMAS,
-      OrderStatus.SIAP_DIAMBIL,
-      OrderStatus.SELESAI
-    ];
-
-    // Check if the order has custom workflow steps defined on its primary service
     const orderObj = orders.find(o => o.id === orderId);
-    if (orderObj && orderObj.items.length > 0) {
-      const primaryItem = orderObj.items[0];
-      const databaseServices = LaughDryDatabase.getServices();
-      const associatedService = databaseServices.find(s => s.id === primaryItem.serviceId || s.name === primaryItem.serviceName);
-      if (associatedService && associatedService.workflowSteps && associatedService.workflowSteps.length > 0) {
-        statuses = associatedService.workflowSteps as OrderStatus[];
-      }
-    }
-
-    const curIdx = statuses.indexOf(currentStatus);
-    let nextStatus: OrderStatus | null = null;
-    
-    if (curIdx === -1 || curIdx === statuses.length - 1) {
-      // Fallback: If not found in custom steps, try standard statuses
-      const fallbackStatuses = [
-        OrderStatus.ANTRI,
-        OrderStatus.DICUCI,
-        OrderStatus.DISETRIKA_DILIPAT,
-        OrderStatus.DIKEMAS,
-        OrderStatus.SIAP_DIAMBIL,
-        OrderStatus.SELESAI
-      ];
-      const fbIdx = fallbackStatuses.indexOf(currentStatus);
-      if (fbIdx !== -1 && fbIdx < fallbackStatuses.length - 1) {
-        nextStatus = fallbackStatuses[fbIdx + 1];
-      }
-    } else {
-      nextStatus = statuses[curIdx + 1];
-    }
+    const databaseServices = LaughDryDatabase.getServices();
+    const { nextStatus, includesWash } = getNextWorkflowStep(
+      orderObj ? { ...orderObj, status: currentStatus } : null,
+      databaseServices
+    );
 
     if (!nextStatus) return;
 
-    // INTERCEPT transition to Cuci, Setrika/Lipat, or Packing to prompt for clothes count confirmation!
+    // Only prompt for mandatory clothes count confirmation when the order's workflow includes the washing stage ("Dicuci").
+    // Services that skip "Dicuci" (e.g., Setrika Saja / Lipat Saja) proceed directly without requiring a wash confirmation popup.
     if (
-      nextStatus === OrderStatus.DICUCI ||
-      nextStatus === OrderStatus.DISETRIKA_DILIPAT ||
-      nextStatus === OrderStatus.DIKEMAS
+      includesWash && (
+        nextStatus === OrderStatus.DICUCI ||
+        nextStatus === OrderStatus.DISETRIKA_DILIPAT ||
+        nextStatus === OrderStatus.DIKEMAS
+      )
     ) {
       setStageTransitionOrderId(orderId);
       setStageTransitionCurrentStatus(currentStatus);
@@ -3222,10 +3235,10 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
       return;
     }
 
-    // INTERCEPT transition from Packing to Siap Ambil (Ready):
-    // Do NOT update status immediately! Show confirmation modal first.
+    // INTERCEPT transition to Siap Ambil (Ready):
+    // Do NOT update status immediately! Show confirmation modal first even if "Dikemas" was skipped.
     // Clicking "Nanti Saja" will NOT change status to Ready!
-    if (nextStatus === OrderStatus.SIAP_DIAMBIL && currentStatus === OrderStatus.DIKEMAS) {
+    if (nextStatus === OrderStatus.SIAP_DIAMBIL) {
       if (orderObj) {
         setReadyOrderToNotify(orderObj);
       }
@@ -5377,13 +5390,8 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
                             return (
                               <>
                                 {paginatedQueueOrders.map(o => {
-                    let nextStepLabel = '';
-                    if (o.status === OrderStatus.ANTRI) nextStepLabel = 'Cuci 💦';
-                    else if (o.status === OrderStatus.DICUCI) nextStepLabel = 'Setrika/Lipat 👔';
-                    else if (o.status === OrderStatus.DISETRIKA_DILIPAT) nextStepLabel = 'Kemas 📦';
-                    else if (o.status === OrderStatus.DIKEMAS) nextStepLabel = 'Siap Ambil ✅';
-                    else if (o.status === OrderStatus.SIAP_DIAMBIL) nextStepLabel = 'Serahkan 🎉';
-                    else if (o.status === OrderStatus.DISERAHKAN_BELUM_LUNAS) nextStepLabel = 'Lunasi & Selesai 💳';
+                    const { nextStatus: resolvedNextStatus } = getNextWorkflowStep(o, services);
+                    const nextStepLabel = getNextStepActionLabel(o.status, resolvedNextStatus);
 
                     const isExpanded = !!expandedOrders[o.id];
                     const dueState = getQueueDueState(o);
@@ -6598,6 +6606,7 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
             customers={customers}
             setCustomers={setCustomers}
             currentUser={currentUser}
+            effectiveRole={effectiveRole}
             onShowToast={showToast}
             loadDB={loadDB}
           />
@@ -7363,25 +7372,29 @@ export default function EmployeeConsole({ loggedInUser, onLogout }: EmployeeCons
             <div className="bg-slate-50 px-6 py-4 border-t border-slate-100 flex items-center gap-3 justify-end">
               <button
                 type="button"
+                disabled={isSubmittingAttendance}
                 onClick={() => {
                   stopCameraStream();
                   setShowAttendanceModal(false);
                 }}
-                className="px-4 py-2.5 bg-white border border-slate-200 hover:bg-slate-100 text-slate-600 font-extrabold rounded-xl transition-all"
+                className="px-4 py-2.5 bg-white border border-slate-200 hover:bg-slate-100 disabled:opacity-50 text-slate-600 font-extrabold rounded-xl transition-all"
               >
                 Batal
               </button>
               <button
                 type="button"
+                disabled={isSubmittingAttendance || !capturedPhotoUrl || !capturedCoordinates}
                 onClick={executeSubmitAttendance}
                 className={`px-5 py-2.5 font-black text-white rounded-xl transition-all shadow-md active:scale-95 flex items-center gap-1.5 ${
-                  capturedPhotoUrl 
+                  capturedPhotoUrl && capturedCoordinates && !isSubmittingAttendance
                   ? 'bg-slate-900 hover:bg-slate-800 cursor-pointer' 
                   : 'bg-slate-300 cursor-not-allowed opacity-60'
                 }`}
-                title={!capturedPhotoUrl ? "Silakan ambil foto selfie untuk memverifikasi wajah" : "Kirim presensi"}
+                title={!capturedPhotoUrl ? "Silakan ambil foto selfie untuk memverifikasi wajah" : !capturedCoordinates ? "Menunggu koordinat GPS asli" : "Kirim presensi"}
               >
-                Kirim Presensi {attendanceMode === 'checkin' ? 'Check-In' : 'Check-Out'} ➔
+                {isSubmittingAttendance
+                  ? 'Menyimpan Presensi...'
+                  : `Kirim Presensi ${attendanceMode === 'checkin' ? 'Check-In' : 'Check-Out'} ➔`}
               </button>
             </div>
 

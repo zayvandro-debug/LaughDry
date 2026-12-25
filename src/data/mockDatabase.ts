@@ -30,6 +30,7 @@ import {
   safeTimestampMs,
 } from '../domain/syncMerge';
 import { buildLegacyBackfillPayments, CURRENT_SCHEMA_VERSION, migrateOrderToV2 } from '../domain/migration';
+import { toIntRupiah } from '../domain/pricing';
 import {
   db,
   auth,
@@ -1908,6 +1909,17 @@ export class LaughDryDatabase {
 
   public static getDeposits(): DepositMutation[] { return this.loadKey('deposits', INITIAL_DEPOSITS); }
   public static saveDeposits(data: DepositMutation[]) { this.saveKey('deposits', data); }
+
+  public static applyLocalDepositSnapshot(mutation: DepositMutation): void {
+    const customers = this.getCustomers().map((c) =>
+      c.id === mutation.customerId
+        ? { ...c, depositBalance: toIntRupiah(mutation.balanceAfter), lastActive: mutation.date }
+        : c
+    );
+    this.saveKey('customers', customers);
+    const deposits = [mutation, ...this.getDeposits().filter((d) => d.id !== mutation.id)];
+    this.saveKey('deposits', deposits);
+  }
 
   public static getLoyalty(): LoyaltyPointMutation[] { return this.loadKey('loyalty', INITIAL_LOYALTY); }
   public static saveLoyalty(data: LoyaltyPointMutation[]) { this.saveKey('loyalty', data); }

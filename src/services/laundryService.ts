@@ -20,7 +20,7 @@ import {
   onSnapshot,
   type QueryDocumentSnapshot
 } from '../lib/firebase';
-import { deleteField } from 'firebase/firestore';
+import { deleteField, serverTimestamp } from 'firebase/firestore';
 import { Order, OrderStatus, Customer, Service, Expense, Branch, SystemSettings, AttendanceRecord, User, PushNotification, WhatsAppTemplate, AuditLog } from '../types';
 import { sanitizeUserForStorage } from '../utils/rbac';
 import { sanitizeMediaFieldForFirestore, sanitizeSettingsForFirestore } from './storageService';
@@ -868,6 +868,7 @@ export class LaundryService {
       const cleanRecord = sanitizeFirestoreData({
         ...record,
         ...(record.photoUrl !== undefined ? { photoUrl: sanitizeMediaFieldForFirestore(record.photoUrl) } : {}),
+        serverRecordedAt: serverTimestamp(),
       });
       await setDoc(doc(db, parent, 'attendance', record.id), cleanRecord);
     } catch (error) {

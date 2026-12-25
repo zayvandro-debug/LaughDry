@@ -34,7 +34,11 @@ service cloud.firestore {
       return isTenantOwner(ownerUid) || (
         isSignedIn() &&
         !exists(/databases/$(database)/documents/staff_directory/$(request.auth.uid)) && (
-          exists(/databases/$(database)/documents/users_db/$(ownerUid)/authorized_uids/$(request.auth.uid)) ||
+          (
+            exists(/databases/$(database)/documents/users_db/$(ownerUid)/authorized_uids/$(request.auth.uid)) &&
+            !('role' in get(/databases/$(database)/documents/users_db/$(ownerUid)/authorized_uids/$(request.auth.uid)).data &&
+              get(/databases/$(database)/documents/users_db/$(ownerUid)/authorized_uids/$(request.auth.uid)).data.role == 'karyawan')
+          ) ||
           (hasVerifiedEmail() && exists(/databases/$(database)/documents/users_db/$(ownerUid)/authorized_emails/$(request.auth.token.email.lower())))
         )
       );
@@ -127,6 +131,7 @@ service cloud.firestore {
     function isValidAuthorizedAccess(data) {
       return data.keys().hasAll(['id'])
         && data.id is string && data.id.size() > 0 && data.id.size() <= 200
+        && (!('role' in data) || (data.role is string && data.role != 'karyawan'))
         && (!('label' in data) || (data.label is string && data.label.size() <= 120))
         && (!('grantedAt' in data) || (data.grantedAt is string && data.grantedAt.size() <= 64))
         && (!('grantedBy' in data) || (data.grantedBy is string && data.grantedBy.size() <= 128));
@@ -370,14 +375,16 @@ service cloud.firestore {
     function isValidAttendanceDoc(data) {
       return data.keys().hasAll(['id', 'userId', 'userName', 'branchId', 'checkIn', 'status'])
         && data.id is string && data.id.size() > 0 && data.id.size() <= 128
-        && data.userId is string && data.userId.size() <= 128
+        && data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128
         && data.userName is string && data.userName.size() <= 150
         && data.branchId is string && data.branchId.size() > 0 && data.branchId.size() <= 128
-        && data.checkIn is string && data.checkIn.size() <= 64
+        && data.checkIn is string && data.checkIn.size() > 0 && data.checkIn.size() <= 64
         && data.status is string && data.status.size() <= 20 && (data.status == 'Hadir' || data.status == 'Selesai' || data.status == 'Ditolak')
+        && (!('latLong' in data) || data.latLong == null || (data.latLong is string && data.latLong.size() <= 64))
         && (!('photoUrl' in data) || data.photoUrl == null || isNoDataUri(data.photoUrl, 1000))
         && (!('notes' in data) || data.notes == null || (data.notes is string && data.notes.size() <= 500))
-        && (!('reconciliationNotes' in data) || data.reconciliationNotes == null || (data.reconciliationNotes is string && data.reconciliationNotes.size() <= 500));
+        && (!('reconciliationNotes' in data) || data.reconciliationNotes == null || (data.reconciliationNotes is string && data.reconciliationNotes.size() <= 500))
+        && (!('serverRecordedAt' in data) || data.serverRecordedAt is timestamp);
     }
 
     function isValidPushNotificationDoc(data) {
@@ -919,7 +926,7 @@ service cloud.firestore {
           && canAccessBranch(ownerUid, existing().branchId);
       }
 
-      // Attendance records (branch-isolated & restricted by manage_attendance permission, zero base64 data URIs)
+      // Attendance records (branch-isolated, actor-locked, GPS required for cashier check-in, anti-tamper on Ditolak)
       match /attendance/{attendanceId} {
         allow get: if isValidId(attendanceId)
           && isAuthorizedUsersDbMember(ownerUid)
@@ -929,12 +936,29 @@ service cloud.firestore {
         allow create: if isValidId(attendanceId)
           && hasOperationalPermission(ownerUid, 'manage_attendance')
           && isValidAttendanceDoc(incoming())
-          && canAccessBranch(ownerUid, incoming().branchId);
+          && canAccessBranch(ownerUid, incoming().branchId)
+          && (!('serverRecordedAt' in incoming()) || incoming().serverRecordedAt == request.time)
+          && (
+            isAuthorizedDeviceOwner(ownerUid) || (
+              isAuditActorSelf(ownerUid, incoming().userId)
+              && ('latLong' in incoming() && incoming().latLong is string && incoming().latLong.matches('^-?[0-9]+(\\.[0-9]+)?,\\s*-?[0-9]+(\\.[0-9]+)?$'))
+            )
+          );
         allow update: if isValidId(attendanceId)
           && hasOperationalPermission(ownerUid, 'manage_attendance')
           && isValidAttendanceDoc(incoming())
           && canAccessBranch(ownerUid, existing().branchId)
-          && canAccessBranch(ownerUid, incoming().branchId);
+          && canAccessBranch(ownerUid, incoming().branchId)
+          && (!('serverRecordedAt' in incoming()) || incoming().serverRecordedAt == request.time || ('serverRecordedAt' in existing() && incoming().serverRecordedAt == existing().serverRecordedAt))
+          && (
+            isAuthorizedDeviceOwner(ownerUid) || (
+              isAuditActorSelf(ownerUid, existing().userId)
+              && incoming().userId == existing().userId
+              && incoming().checkIn == existing().checkIn
+              && existing().status != 'Ditolak'
+              && incoming().status != 'Ditolak'
+            )
+          );
         allow delete: if isValidId(attendanceId) && isAuthorizedDeviceOwner(ownerUid);
       }
 

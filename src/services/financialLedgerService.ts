@@ -284,12 +284,22 @@ export class FinancialLedgerService {
           : null;
 
       // Firestore requires all reads before writes
-      const invSnap = await tx.get(invIndexRef);
+      const [orderSnap, invSnap, orderStatSnap, payStatSnap] = await Promise.all([
+        tx.get(orderRef),
+        tx.get(invIndexRef),
+        tx.get(orderStatRef),
+        payStatRef ? tx.get(payStatRef) : Promise.resolve(null),
+      ]);
+
+      // Idempotency guard: if this order was already persisted (e.g. retry after dropped connection),
+      // do not overwrite it or double-count orderCount / revenue in daily_stats.
+      if (orderSnap.exists()) {
+        return;
+      }
+
       if (invSnap.exists() && invSnap.data()?.orderId !== order.id) {
         throw new Error(`Nomor nota ${order.invoiceNumber} sudah digunakan oleh transaksi lain.`);
       }
-      const orderStatSnap = await tx.get(orderStatRef);
-      const payStatSnap = payStatRef ? await tx.get(payStatRef) : null;
 
       const nowIso = new Date().toISOString();
       tx.set(invIndexRef, {
@@ -384,27 +394,65 @@ export class FinancialLedgerService {
     const payRef = doc(db, base, 'payments', payment.id);
     const orderRef = doc(db, base, 'orders', payment.orderId);
 
-    // Query existing payments before transaction to compute net ledger total (branch-scoped for cashier rules)
-    const existingSnap = await getDocs(
-      query(
-        collection(db, base, 'payments'),
-        where('branchId', '==', payment.branchId),
-        where('orderId', '==', payment.orderId)
-      )
-    );
-    const existingPayments: PaymentRecord[] = [];
-    existingSnap.forEach((d) => {
-      existingPayments.push(d.data() as PaymentRecord);
-    });
-
     await runTransaction(db, async (tx) => {
       const statMeta = buildDailyStatsDocId(payment.branchId, payment.paidAt);
       const statRef = doc(db, base, 'daily_stats', statMeta.id);
 
-      // Reads before writes
+      // Reads before writes — authoritative state fetched inside transaction to prevent races
       const [orderSnap, statSnap] = await Promise.all([tx.get(orderRef), tx.get(statRef)]);
 
+      let orderUpdatePayload: Record<string, any> | null = null;
       const nowIso = new Date().toISOString();
+
+      if (orderSnap.exists()) {
+        const order = orderSnap.data() as Order;
+        const orderTotal = Math.max(0, toIntRupiah(order.total ?? order.totalAmount));
+        const currentPaid = Math.max(0, toIntRupiah(order.paidAmount));
+        const currentRemaining = Math.max(0, orderTotal - currentPaid);
+
+        if (payment.amount === 0) {
+          throw new Error('Nominal pembayaran harus lebih dari Rp 0.');
+        }
+
+        if (payment.amount > 0 && orderTotal > 0 && payment.amount > currentRemaining) {
+          throw new Error(
+            currentRemaining <= 0
+              ? `Transaksi ${order.invoiceNumber} sudah lunas.`
+              : `Nominal pembayaran (Rp ${payment.amount.toLocaleString('id-ID')}) melebihi sisa tagihan (Rp ${currentRemaining.toLocaleString('id-ID')}).`
+          );
+        }
+
+        if (payment.amount < 0 && Math.abs(payment.amount) > currentPaid) {
+          throw new Error(
+            `Nominal refund (Rp ${Math.abs(payment.amount).toLocaleString('id-ID')}) melebihi total pembayaran tercatat (Rp ${currentPaid.toLocaleString('id-ID')}).`
+          );
+        }
+
+        const nextPaid = Math.max(0, Math.min(orderTotal > 0 ? orderTotal : Number.MAX_SAFE_INTEGER, currentPaid + payment.amount));
+        const nextRemaining = Math.max(0, orderTotal - nextPaid);
+        const derived = deriveOrderPaymentState(orderTotal, [
+          {
+            amount: nextPaid,
+            method: payment.method,
+            kind: 'settlement',
+            paidAt: payment.paidAt,
+          },
+        ]);
+
+        orderUpdatePayload = sanitizeFirestoreData({
+          ...order,
+          paidAmount: nextPaid,
+          remainingAmount: nextRemaining,
+          paymentStatus: derived.paymentStatus,
+          paymentMethod: payment.amount > 0 ? payment.method : order.paymentMethod,
+          paymentDate: payment.amount > 0 ? payment.paidAt : order.paymentDate,
+          ...(payment.reference ? { qrisReference: payment.reference } : {}),
+          ...(payment.proofUrl ? { qrisProofUrl: payment.proofUrl } : {}),
+          needsReconciliation: Boolean(payment.needsReconciliation || order.needsReconciliation),
+          updatedAt: nowIso,
+        });
+      }
+
       tx.set(
         payRef,
         sanitizeFirestoreData({
@@ -423,25 +471,8 @@ export class FinancialLedgerService {
       );
       tx.set(statRef, sanitizeFirestoreData(nextStat));
 
-      if (orderSnap.exists()) {
-        const order = orderSnap.data() as Order;
-        const orderTotal = toIntRupiah(order.total ?? order.totalAmount);
-        const derived = deriveOrderPaymentState(orderTotal, [...existingPayments, payment]);
-        tx.set(
-          orderRef,
-          sanitizeFirestoreData({
-            ...order,
-            paidAmount: derived.paidAmount,
-            remainingAmount: derived.remainingAmount,
-            paymentStatus: derived.paymentStatus,
-            paymentMethod: payment.amount > 0 ? payment.method : order.paymentMethod,
-            paymentDate: payment.amount > 0 ? payment.paidAt : order.paymentDate,
-            ...(payment.reference ? { qrisReference: payment.reference } : {}),
-            ...(payment.proofUrl ? { qrisProofUrl: payment.proofUrl } : {}),
-            needsReconciliation: derived.hasReconciliationPending,
-            updatedAt: nowIso,
-          })
-        );
+      if (orderUpdatePayload) {
+        tx.set(orderRef, orderUpdatePayload);
       }
     });
 
@@ -617,7 +648,7 @@ export class FinancialLedgerService {
       }
     }
 
-    const updatedOrder: Order = {
+    let finalUpdatedOrder: Order = {
       ...order,
       status: OrderStatus.DIBATALKAN,
       paidAmount: 0,
@@ -642,13 +673,38 @@ export class FinancialLedgerService {
         const statMeta = buildDailyStatsDocId(branchId, nowIso);
         const statRef = doc(db, base, 'daily_stats', statMeta.id);
 
-        // Reads before writes
-        const [custSnap, statSnap] = await Promise.all([
+        // Reads before writes — read authoritative order doc inside tx to prevent double void/refund!
+        const [orderSnap, custSnap, statSnap] = await Promise.all([
+          tx.get(orderRef),
           custRef ? tx.get(custRef) : Promise.resolve(null),
           tx.get(statRef),
         ]);
 
-        tx.set(orderRef, sanitizeFirestoreData(updatedOrder));
+        if (!orderSnap.exists()) {
+          throw new Error('Transaksi tidak ditemukan di database cloud.');
+        }
+
+        const liveOrder = orderSnap.data() as Order;
+        if (liveOrder.status === OrderStatus.DIBATALKAN || Boolean(liveOrder.voidApprovedAt)) {
+          throw new Error(`Transaksi ${liveOrder.invoiceNumber || order.invoiceNumber} sudah dibatalkan/di-void sebelumnya.`);
+        }
+
+        const txUpdatedOrder: Order = {
+          ...liveOrder,
+          status: OrderStatus.DIBATALKAN,
+          paidAmount: 0,
+          remainingAmount: toIntRupiah(liveOrder.total ?? liveOrder.totalAmount),
+          paymentStatus: 'Belum Lunas',
+          voidApprovedAt: nowIso,
+          voidApprovedBy: ownerUser.name,
+          deletedReason: liveOrder.voidReason || liveOrder.deleteReason || order.voidReason || order.deleteReason,
+          deletedBy: liveOrder.voidRequestedByName || ownerUser.name,
+          deletedAt: nowIso,
+          updatedAt: nowIso,
+        } as Order;
+        finalUpdatedOrder = txUpdatedOrder;
+
+        tx.set(orderRef, sanitizeFirestoreData(txUpdatedOrder));
 
         let nextStat = statSnap.exists()
           ? (statSnap.data() as DailyStatsRecord)
@@ -696,7 +752,7 @@ export class FinancialLedgerService {
             tx.set(doc(db, base, 'deposit_mutations', depMut.id), sanitizeFirestoreData(depMut));
           }
 
-          const reversal = calcOrderPointsReversal(order);
+          const reversal = calcOrderPointsReversal(liveOrder);
           if (reversal.earnedToDeduct > 0) {
             nextPoints = Math.max(0, nextPoints - reversal.earnedToDeduct);
             const revMut: LoyaltyPointMutation = {
@@ -752,19 +808,19 @@ export class FinancialLedgerService {
           userName: ownerUser.name,
           role: 'owner',
           action: 'VOID_APPROVED',
-          details: `Menyetujui pembatalan/void ${order.invoiceNumber}. Refund: Rp ${netPaid.toLocaleString('id-ID')}. Alasan: ${order.voidReason || '-'}`,
+          details: `Menyetujui pembatalan/void ${liveOrder.invoiceNumber || order.invoiceNumber}. Refund: Rp ${netPaid.toLocaleString('id-ID')}. Alasan: ${liveOrder.voidReason || order.voidReason || '-'}`,
           timestamp: nowIso,
-          branchId: order.branchId || 'br-1',
+          branchId: liveOrder.branchId || order.branchId || 'br-1',
           targetId: order.id,
-          reason: (order.voidReason || '').slice(0, 500),
-          before: JSON.stringify({ status: order.voidPreviousStatus || order.status, paidAmount: netPaid, paymentStatus: order.paymentStatus }),
+          reason: (liveOrder.voidReason || order.voidReason || '').slice(0, 500),
+          before: JSON.stringify({ status: liveOrder.voidPreviousStatus || liveOrder.status, paidAmount: netPaid, paymentStatus: liveOrder.paymentStatus }),
           after: JSON.stringify({ status: OrderStatus.DIBATALKAN, paidAmount: 0, paymentStatus: 'Belum Lunas' }),
         };
         tx.set(auditRef, sanitizeFirestoreData(auditEntry));
       });
     }
 
-    return { updatedOrder, refundPayments };
+    return { updatedOrder: finalUpdatedOrder, refundPayments };
   }
 
   static async getPayments(branchId?: string): Promise<PaymentRecord[]> {

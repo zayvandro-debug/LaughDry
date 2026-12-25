@@ -2871,6 +2871,9 @@ export default function OwnerDashboard({ sessionRole, onLogout, onSwitchConsole 
       triggerToast('⛔ Hanya Owner yang dapat menyetujui void & refund.');
       return;
     }
+    if (processingVoidOrderId === order.id) {
+      return;
+    }
     setProcessingVoidOrderId(order.id);
     try {
       const ownerUid = auth.currentUser?.uid || 'owner';

@@ -212,6 +212,18 @@ export async function compressImageToDataUrl(
   const targetMime = options?.mimeType ?? 'image/webp';
   const initialQuality = options?.initialQuality ?? 0.82;
 
+  const MAX_PRE_READ_BYTES = 10 * 1024 * 1024;
+  if (typeof input !== 'string') {
+    if (input.size > MAX_PRE_READ_BYTES) {
+      throw new Error('Ukuran file gambar terlalu besar (maksimal 10MB).');
+    }
+    if (!/^image\/(jpeg|jpg|png|webp|gif)$/i.test(input.type || '')) {
+      throw new Error('Format file harus berupa gambar (JPEG, PNG, WebP, atau GIF).');
+    }
+  } else if (!/^data:image\/(jpeg|jpg|png|webp|gif);base64,/i.test(input.trim()) && !/^https?:\/\//i.test(input.trim())) {
+    throw new Error('Sumber gambar tidak valid.');
+  }
+
   const rawDataUrl = typeof input === 'string' ? input : await readFileAsDataUrl(input);
   if (!rawDataUrl) {
     throw new Error('Data gambar kosong.');
@@ -372,6 +384,15 @@ export async function uploadAttendanceSelfie(
   const ownerUid = getEffectiveOwnerUid(explicitOwnerUid);
   if (!ownerUid || ownerUid.startsWith('offline_')) {
     return '';
+  }
+
+  if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!/^data:image\/(jpeg|jpg|png|webp);base64,/i.test(trimmed)) {
+      throw new Error('Foto absensi wajib berasal dari tangkapan kamera valid (JPEG/PNG/WebP).');
+    }
+  } else if (!/^image\/(jpeg|jpg|png|webp)$/i.test(input.type || '')) {
+    throw new Error('Format foto absensi tidak didukung.');
   }
 
   const { dataUrl, mimeType, byteLength } = await compressImageToDataUrl(input, {

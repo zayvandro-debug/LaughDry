@@ -11,9 +11,9 @@ import {
   signOut as rawSignOut,
   User as FirebaseUser,
 } from 'firebase/auth';
-import { deleteField } from 'firebase/firestore';
+import { deleteField, writeBatch } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
-import { auth, db, doc, getDoc, setDoc, deleteDoc, isOfflineSentinelUid, sanitizeFirestoreData } from '../lib/firebase';
+import { auth, db, doc, getDoc, setDoc, isOfflineSentinelUid, sanitizeFirestoreData } from '../lib/firebase';
 import type { User } from '../types';
 import {
   AppRole,
@@ -150,15 +150,9 @@ export async function publishStaffAccessRecords(
     })
   );
 
-  await setDoc(
-    doc(db, `users_db/${ownerUid}/authorized_uids`, staffAuthUid),
-    sanitizeFirestoreData({
-      id: staffAuthUid,
-      role: 'karyawan',
-      grantedAt: nowIso,
-      grantedBy: ownerUid,
-    })
-  );
+  // NOTE: Cashiers MUST NEVER be added to users_db/{ownerUid}/authorized_uids.
+  // authorized_uids is strictly reserved for secondary Owner device UIDs so a
+  // partial revocation or missing staff_directory doc can never escalate a cashier to Owner.
 
   // Persist sanitized user doc (never store plaintext password)
   const cleanUser = sanitizeUserForStorage({
@@ -180,37 +174,34 @@ export async function publishStaffAccessRecords(
 }
 
 /**
- * Revoke cashier access documents in Firestore when Owner deletes a cashier.
+ * Atomically revoke cashier access documents in Firestore when Owner deletes a cashier.
+ * Deletes legacy authorized_uids, members, staff_usernames, and staff_directory in one batch
+ * so a partial failure can never leave a revoked cashier with Owner privileges.
  */
 export async function revokeStaffAccessRecords(
   ownerUid: string,
   staffUser: Pick<User, 'id' | 'username' | 'authUid'>
 ): Promise<void> {
   const cleanUsername = normalizeUsername(staffUser.username);
+  const batch = writeBatch(db);
+  let hasOps = false;
+
   if (staffUser.authUid) {
-    try {
-      await deleteDoc(doc(db, 'staff_directory', staffUser.authUid));
-    } catch (e) {
-      console.warn('Gagal menghapus staff_directory:', e);
-    }
-    try {
-      await deleteDoc(doc(db, `users_db/${ownerUid}/members`, staffUser.authUid));
-    } catch (e) {
-      console.warn('Gagal menghapus member doc:', e);
-    }
-    try {
-      await deleteDoc(doc(db, `users_db/${ownerUid}/authorized_uids`, staffUser.authUid));
-    } catch (e) {
-      console.warn('Gagal menghapus authorized_uid:', e);
-    }
+    // Delete legacy authorized_uids entry first (if one was created by older versions)
+    batch.delete(doc(db, `users_db/${ownerUid}/authorized_uids`, staffUser.authUid));
+    batch.delete(doc(db, `users_db/${ownerUid}/members`, staffUser.authUid));
+    batch.delete(doc(db, 'staff_directory', staffUser.authUid));
+    hasOps = true;
   }
+
   if (cleanUsername) {
-    try {
-      await deleteDoc(doc(db, `users_db/${ownerUid}/staff_usernames`, cleanUsername));
-    } catch (e) {
-      console.warn('Gagal menghapus staff_username mapping:', e);
-    }
+    batch.delete(doc(db, `users_db/${ownerUid}/staff_usernames`, cleanUsername));
+    hasOps = true;
   }
+
+  if (!hasOps) return;
+
+  await batch.commit();
 }
 
 /**

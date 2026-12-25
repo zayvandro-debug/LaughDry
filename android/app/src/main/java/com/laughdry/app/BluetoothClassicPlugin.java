@@ -1,6 +1,7 @@
 package com.laughdry.app;
 
 import android.Manifest;
+import android.app.Activity;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
@@ -14,47 +15,88 @@ import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.CapacitorPlugin;
+import com.getcapacitor.annotation.Permission;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.lang.reflect.Method;
 import java.util.Set;
 import java.util.UUID;
-import org.json.JSONArray;
-import org.json.JSONException;
 
-@CapacitorPlugin(name = "BluetoothClassicPlugin")
+@CapacitorPlugin(
+    name = "BluetoothClassicPlugin",
+    permissions = {
+        @Permission(
+            alias = "bluetooth",
+            strings = {
+                Manifest.permission.BLUETOOTH_CONNECT,
+                Manifest.permission.BLUETOOTH_SCAN
+            }
+        )
+    }
+)
 public class BluetoothClassicPlugin extends Plugin {
     private static final String TAG = "BluetoothClassicPlugin";
+    private static final int WRITE_CHUNK_SIZE = 512;
     private final UUID sppUuid = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
+    private final Object ioLock = new Object();
     private BluetoothAdapter bluetoothAdapter = null;
-    private BluetoothSocket socket = null;
-    private OutputStream outputStream = null;
+    private volatile BluetoothSocket socket = null;
+    private volatile OutputStream outputStream = null;
 
     @Override
     public void load() {
         bluetoothAdapter = BluetoothAdapter.getDefaultAdapter();
     }
 
+    private void runOnUi(Runnable action) {
+        Activity activity = getActivity();
+        if (activity != null && !activity.isFinishing() && !activity.isDestroyed()) {
+            activity.runOnUiThread(action);
+        } else {
+            // Avoid NPE if plugin callback fires while Activity is torn down/backgrounded
+            action.run();
+        }
+    }
+
     private boolean checkPermission(String permission) {
+        if (getContext() == null) return false;
         return ActivityCompat.checkSelfPermission(getContext(), permission) == PackageManager.PERMISSION_GRANTED;
     }
 
-    private boolean hasRequiredPermissions() {
+    private boolean hasConnectPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             return checkPermission(Manifest.permission.BLUETOOTH_CONNECT);
         }
         return checkPermission(Manifest.permission.BLUETOOTH);
     }
 
+    private boolean hasScanPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return checkPermission(Manifest.permission.BLUETOOTH_SCAN);
+        }
+        return checkPermission(Manifest.permission.BLUETOOTH);
+    }
+
+    @PluginMethod
+    public void requestBluetoothPermissions(PluginCall call) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || (hasConnectPermission() && hasScanPermission())) {
+            JSObject res = new JSObject();
+            res.put("granted", true);
+            runOnUi(() -> call.resolve(res));
+            return;
+        }
+        requestPermissionForAlias("bluetooth", call, "permissionsCallback");
+    }
+
     @PluginMethod
     public void listDevices(PluginCall call) {
         if (bluetoothAdapter == null) {
-            getActivity().runOnUiThread(() -> call.reject("Bluetooth tidak tersedia di perangkat ini"));
+            runOnUi(() -> call.reject("Bluetooth tidak tersedia di perangkat ini"));
             return;
         }
 
-        if (!hasRequiredPermissions()) {
-            getActivity().runOnUiThread(() -> call.reject("Izin Bluetooth (BLUETOOTH_CONNECT) tidak diberikan"));
+        if (!hasConnectPermission()) {
+            runOnUi(() -> call.reject("Izin Bluetooth (BLUETOOTH_CONNECT) tidak diberikan"));
             return;
         }
 
@@ -72,9 +114,11 @@ public class BluetoothClassicPlugin extends Plugin {
             }
             JSObject result = new JSObject();
             result.put("devices", devicesArray);
-            getActivity().runOnUiThread(() -> call.resolve(result));
+            runOnUi(() -> call.resolve(result));
+        } catch (SecurityException se) {
+            runOnUi(() -> call.reject("Akses daftar perangkat Bluetooth ditolak: " + se.getMessage()));
         } catch (Exception e) {
-            getActivity().runOnUiThread(() -> call.reject("Gagal mengambil daftar perangkat: " + e.getMessage()));
+            runOnUi(() -> call.reject("Gagal mengambil daftar perangkat: " + e.getMessage()));
         }
     }
 
@@ -82,82 +126,96 @@ public class BluetoothClassicPlugin extends Plugin {
     public void connect(PluginCall call) {
         String address = call.getString("address");
         if (address == null || address.trim().isEmpty()) {
-            getActivity().runOnUiThread(() -> call.reject("Alamat MAC printer tidak boleh kosong"));
+            runOnUi(() -> call.reject("Alamat MAC printer tidak boleh kosong"));
             return;
         }
 
         if (bluetoothAdapter == null) {
-            getActivity().runOnUiThread(() -> call.reject("Bluetooth tidak tersedia"));
+            runOnUi(() -> call.reject("Bluetooth tidak tersedia"));
             return;
         }
 
-        if (!hasRequiredPermissions()) {
-            getActivity().runOnUiThread(() -> call.reject("Izin Bluetooth tidak diberikan"));
+        if (!hasConnectPermission()) {
+            runOnUi(() -> call.reject("Izin Bluetooth (BLUETOOTH_CONNECT) tidak diberikan"));
             return;
         }
 
         new Thread(() -> {
-            try {
-                disconnectInternal();
-
-                BluetoothDevice device = bluetoothAdapter.getRemoteDevice(address);
-                String devName = device.getName();
-                Log.d(TAG, "Mencoba menghubungkan ke: " + (devName != null ? devName : "Unknown") + " (" + address + ")");
-
-                if (bluetoothAdapter.isDiscovering()) {
-                    bluetoothAdapter.cancelDiscovery();
-                }
-
-                boolean connected = false;
-                Exception connectionError = null;
-
-                // Cara 1: Standard SPP Connection
+            synchronized (ioLock) {
                 try {
-                    socket = device.createRfcommSocketToServiceRecord(sppUuid);
-                    socket.connect();
-                    connected = true;
-                    Log.d(TAG, "Koneksi standard berhasil!");
-                } catch (Exception e) {
-                    connectionError = e;
-                    Log.e(TAG, "Koneksi standard gagal: " + e.getMessage());
                     disconnectInternal();
-                }
 
-                // Cara 2: Fallback via reflection (sangat berguna untuk printer thermal China / POS)
-                if (!connected) {
-                    Log.d(TAG, "Mencoba fallback dengan refleksi...");
-                    try {
-                        Method m = device.getClass().getMethod("createRfcommSocket", int.class);
-                        socket = (BluetoothSocket) m.invoke(device, 1);
-                        if (socket != null) {
-                            socket.connect();
-                            connected = true;
-                            Log.d(TAG, "Koneksi fallback berhasil!");
+                    BluetoothDevice device = bluetoothAdapter.getRemoteDevice(address);
+                    String devName = device.getName();
+                    Log.d(TAG, "Mencoba menghubungkan ke: " + (devName != null ? devName : "Unknown") + " (" + address + ")");
+
+                    // Android 12+ requires BLUETOOTH_SCAN before checking or cancelling discovery
+                    if (hasScanPermission()) {
+                        try {
+                            if (bluetoothAdapter.isDiscovering()) {
+                                bluetoothAdapter.cancelDiscovery();
+                            }
+                        } catch (SecurityException se) {
+                            Log.w(TAG, "Tidak dapat membatalkan discovery karena izin scan: " + se.getMessage());
                         }
-                    } catch (Exception e) {
-                        disconnectInternal();
-                        String errMsg = "Koneksi standard gagal: " + (connectionError != null ? connectionError.getMessage() : "null") + " | Fallback gagal: " + e.getMessage();
-                        Log.e(TAG, "Koneksi gagal total: " + errMsg);
-                        getActivity().runOnUiThread(() -> call.reject("Koneksi gagal: " + errMsg));
-                        return;
                     }
-                }
 
-                if (socket != null) {
-                    outputStream = socket.getOutputStream();
-                    Log.d(TAG, "OutputStream berhasil diperoleh!");
+                    boolean connected = false;
+                    Exception connectionError = null;
 
-                    JSObject res = new JSObject();
-                    res.put("success", true);
-                    res.put("name", devName != null ? devName : "Thermal Printer");
-                    res.put("address", address);
-                    getActivity().runOnUiThread(() -> call.resolve(res));
-                } else {
-                    getActivity().runOnUiThread(() -> call.reject("Socket Bluetooth null"));
+                    // Cara 1: Standard SPP Connection
+                    try {
+                        socket = device.createRfcommSocketToServiceRecord(sppUuid);
+                        socket.connect();
+                        connected = true;
+                        Log.d(TAG, "Koneksi standard berhasil!");
+                    } catch (Exception e) {
+                        connectionError = e;
+                        Log.e(TAG, "Koneksi standard gagal: " + e.getMessage());
+                        disconnectInternal();
+                    }
+
+                    // Cara 2: Fallback via reflection (sangat berguna untuk printer thermal China / POS)
+                    if (!connected) {
+                        Log.d(TAG, "Mencoba fallback dengan refleksi...");
+                        try {
+                            Method m = device.getClass().getMethod("createRfcommSocket", int.class);
+                            socket = (BluetoothSocket) m.invoke(device, 1);
+                            if (socket != null) {
+                                socket.connect();
+                                connected = true;
+                                Log.d(TAG, "Koneksi fallback berhasil!");
+                            }
+                        } catch (Exception e) {
+                            disconnectInternal();
+                            String errMsg = "Koneksi standard gagal: " + (connectionError != null ? connectionError.getMessage() : "null") + " | Fallback gagal: " + e.getMessage();
+                            Log.e(TAG, "Koneksi gagal total: " + errMsg);
+                            runOnUi(() -> call.reject("Koneksi gagal: " + errMsg));
+                            return;
+                        }
+                    }
+
+                    if (socket != null && socket.isConnected()) {
+                        outputStream = socket.getOutputStream();
+                        Log.d(TAG, "OutputStream berhasil diperoleh!");
+
+                        JSObject res = new JSObject();
+                        res.put("success", true);
+                        res.put("name", devName != null ? devName : "Thermal Printer");
+                        res.put("address", address);
+                        runOnUi(() -> call.resolve(res));
+                    } else {
+                        disconnectInternal();
+                        runOnUi(() -> call.reject("Socket Bluetooth tidak terhubung"));
+                    }
+                } catch (SecurityException se) {
+                    disconnectInternal();
+                    runOnUi(() -> call.reject("Izin Bluetooth ditolak saat menghubungkan: " + se.getMessage()));
+                } catch (Exception e) {
+                    disconnectInternal();
+                    Log.e(TAG, "Error alur koneksi: " + e.getMessage());
+                    runOnUi(() -> call.reject("Koneksi gagal karena error: " + e.getMessage()));
                 }
-            } catch (Exception e) {
-                Log.e(TAG, "Error alur koneksi: " + e.getMessage());
-                getActivity().runOnUiThread(() -> call.reject("Koneksi gagal karena error: " + e.getMessage()));
             }
         }).start();
     }
@@ -166,35 +224,45 @@ public class BluetoothClassicPlugin extends Plugin {
     public void write(PluginCall call) {
         JSArray arr = call.getArray("bytes");
         if (arr == null) {
-            getActivity().runOnUiThread(() -> call.reject("Data 'bytes' tidak ditemukan"));
-            return;
-        }
-
-        if (outputStream == null) {
-            getActivity().runOnUiThread(() -> call.reject("Printer belum terhubung (OutputStream null)"));
+            runOnUi(() -> call.reject("Data 'bytes' tidak ditemukan"));
             return;
         }
 
         new Thread(() -> {
-            try {
-                int length = arr.length();
-                byte[] bytes = new byte[length];
-                for (int i = 0; i < length; i++) {
-                    bytes[i] = (byte) arr.getInt(i);
+            synchronized (ioLock) {
+                if (socket == null || !socket.isConnected() || outputStream == null) {
+                    runOnUi(() -> call.reject("Printer belum terhubung (OutputStream null)"));
+                    return;
                 }
 
-                outputStream.write(bytes);
-                Thread.sleep(80);
-                outputStream.flush();
-                Thread.sleep(150);
+                try {
+                    int length = arr.length();
+                    byte[] bytes = new byte[length];
+                    for (int i = 0; i < length; i++) {
+                        bytes[i] = (byte) arr.getInt(i);
+                    }
 
-                Log.d(TAG, "Berhasil menulis " + bytes.length + " byte ke printer!");
-                JSObject res = new JSObject();
-                res.put("success", true);
-                getActivity().runOnUiThread(() -> call.resolve(res));
-            } catch (Exception e) {
-                Log.e(TAG, "Gagal menulis data ke printer: " + e.getMessage());
-                getActivity().runOnUiThread(() -> call.reject("Gagal mencetak: " + e.getMessage()));
+                    // Write in bounded chunks so large raster logos do not overflow SPP buffers
+                    int offset = 0;
+                    while (offset < bytes.length) {
+                        int count = Math.min(WRITE_CHUNK_SIZE, bytes.length - offset);
+                        outputStream.write(bytes, offset, count);
+                        outputStream.flush();
+                        offset += count;
+                        if (offset < bytes.length) {
+                            Thread.sleep(20);
+                        }
+                    }
+                    Thread.sleep(100);
+
+                    Log.d(TAG, "Berhasil menulis " + bytes.length + " byte ke printer!");
+                    JSObject res = new JSObject();
+                    res.put("success", true);
+                    runOnUi(() -> call.resolve(res));
+                } catch (Exception e) {
+                    Log.e(TAG, "Gagal menulis data ke printer: " + e.getMessage());
+                    runOnUi(() -> call.reject("Gagal mencetak: " + e.getMessage()));
+                }
             }
         }).start();
     }
@@ -207,23 +275,21 @@ public class BluetoothClassicPlugin extends Plugin {
     @PluginMethod
     public void disconnect(PluginCall call) {
         new Thread(() -> {
-            try {
-                disconnectInternal();
-                JSObject res = new JSObject();
-                res.put("success", true);
-                getActivity().runOnUiThread(() -> call.resolve(res));
-            } catch (Exception e) {
-                getActivity().runOnUiThread(() -> call.reject("Gagal memutuskan koneksi: " + e.getMessage()));
+            synchronized (ioLock) {
+                try {
+                    disconnectInternal();
+                    JSObject res = new JSObject();
+                    res.put("success", true);
+                    runOnUi(() -> call.resolve(res));
+                } catch (Exception e) {
+                    runOnUi(() -> call.reject("Gagal memutuskan koneksi: " + e.getMessage()));
+                }
             }
         }).start();
     }
 
-    private synchronized void disconnectInternal() {
-        try {
-            Thread.sleep(800);
-        } catch (InterruptedException e) {
-            Log.e(TAG, "Sleep terinterupsi: " + e.getMessage());
-        }
+    private void disconnectInternal() {
+        boolean hadActiveConnection = (outputStream != null || socket != null);
 
         if (outputStream != null) {
             try {
@@ -242,6 +308,15 @@ public class BluetoothClassicPlugin extends Plugin {
                 Log.e(TAG, "Gagal menutup socket: " + e.getMessage());
             } finally {
                 socket = null;
+            }
+        }
+
+        if (hadActiveConnection) {
+            try {
+                Thread.sleep(150);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                Log.w(TAG, "Sleep terinterupsi: " + e.getMessage());
             }
         }
     }

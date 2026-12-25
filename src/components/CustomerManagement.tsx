@@ -4,11 +4,15 @@ import { Customer, User } from '../types';
 import { LaughDryDatabase } from '../data/mockDatabase';
 import { pickDeviceContact } from '../utils/contactPicker';
 import { toIntRupiah } from '../domain/pricing';
+import { AppRole, hasPermission } from '../utils/rbac';
+import { FinancialLedgerService } from '../services/financialLedgerService';
+import { auth } from '../lib/firebase';
 
 interface CustomerManagementProps {
   customers: Customer[];
   setCustomers: React.Dispatch<React.SetStateAction<Customer[]>>;
   currentUser: User;
+  effectiveRole?: AppRole;
   onShowToast: (msg: string) => void;
   loadDB: () => void;
 }
@@ -17,9 +21,13 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
   customers,
   setCustomers,
   currentUser,
+  effectiveRole,
   onShowToast,
   loadDB,
 }) => {
+  const resolvedRole: AppRole = effectiveRole || (currentUser?.role === 'owner' ? 'owner' : 'karyawan');
+  const canDeleteCustomer = resolvedRole === 'owner';
+  const canManageDeposit = resolvedRole === 'owner' || hasPermission(currentUser, 'manage_deposit', resolvedRole);
   const [customerSearch, setCustomerSearch] = useState('');
   const [sortBy, setSortBy] = useState<'A-Z' | 'Z-A' | 'poin'>('A-Z');
   const [currentPage, setCurrentPage] = useState(1);
@@ -79,19 +87,25 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
   };
   const [topUpCustomer, setTopUpCustomer] = useState<Customer | null>(null);
   const [topUpModalAmount, setTopUpModalAmount] = useState('');
+  const [isToppingUp, setIsToppingUp] = useState(false);
   const [deleteConfirmCustomer, setDeleteConfirmCustomer] = useState<Customer | null>(null);
   const [selectedMobileCustomer, setSelectedMobileCustomer] = useState<Customer | null>(null);
 
   const executeDeleteCustomer = (customerId: string) => {
+    if (!canDeleteCustomer) {
+      onShowToast('⛔ Akses ditolak: hanya Owner yang diizinkan menghapus pelanggan.');
+      setDeleteConfirmCustomer(null);
+      return;
+    }
     const latestCustomers = LaughDryDatabase.getCustomers();
     const cust = latestCustomers.find(c => c.id === customerId) || customers.find(c => c.id === customerId);
     if (!cust) return;
     LaughDryDatabase.deleteCustomerById(customerId);
     setCustomers(LaughDryDatabase.getCustomers());
     LaughDryDatabase.logActivity(
-      currentUser.id,
+      auth.currentUser?.uid || currentUser.id,
       currentUser.name,
-      currentUser.role,
+      resolvedRole,
       'CUSTOMER_DELETE',
       `Menghapus pelanggan ${cust.name}`
     );
@@ -163,9 +177,15 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
     loadDB();
   };
 
-  const handleTopUpSubmit = (e: React.FormEvent) => {
+  const handleTopUpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!topUpCustomer) return;
+    if (!topUpCustomer || isToppingUp) return;
+    if (!canManageDeposit) {
+      onShowToast('⛔ Akses ditolak: Anda tidak memiliki izin mengelola top-up deposit.');
+      setTopUpCustomer(null);
+      return;
+    }
+
     const rawNum = Number(topUpModalAmount);
     const amountVal = Number.isFinite(rawNum) ? Math.round(rawNum) : 0;
     if (!Number.isFinite(rawNum) || amountVal <= 0) {
@@ -181,36 +201,52 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
       return;
     }
 
-    const newBalance = toIntRupiah(target.depositBalance) + amountVal;
-    const updated = latestCustomers.map(c => {
-      if (c.id === target.id) {
-        return {
-          ...c,
-          depositBalance: newBalance,
-          lastActive: new Date().toISOString(),
-        };
+    setIsToppingUp(true);
+    try {
+      const mutation = await FinancialLedgerService.applyDepositMutation({
+        customerId: target.id,
+        customerName: target.name,
+        type: 'top_up',
+        amount: amountVal,
+        branchId: currentUser.branchId || 'br-1',
+        cashierId: auth.currentUser?.uid || currentUser.id,
+        note: `Top up deposit oleh ${currentUser.name}`,
+      });
+
+      if (!mutation) {
+        onShowToast('⚠️ Nominal top up tidak valid.');
+        return;
       }
-      return c;
-    });
-    LaughDryDatabase.saveCustomers(updated);
-    setCustomers(LaughDryDatabase.getCustomers());
 
-    const activeMutations = LaughDryDatabase.getDeposits();
-    const mut = {
-      id: `mut-${Date.now()}`,
-      customerId: target.id,
-      customerName: target.name,
-      type: 'top_up' as 'top_up',
-      amount: amountVal,
-      balanceAfter: newBalance,
-      date: new Date().toISOString(),
-    };
-    LaughDryDatabase.saveDeposits([mut, ...activeMutations]);
+      // Compute local balance fallback when offline (applyDepositMutation returns balanceAfter = 0 offline)
+      const resolvedBalanceAfter =
+        mutation.balanceAfter > 0
+          ? mutation.balanceAfter
+          : toIntRupiah(target.depositBalance) + amountVal;
 
-    setTopUpCustomer(null);
-    setTopUpModalAmount('');
-    onShowToast(`Berhasil Top Up Deposit Rp ${amountVal.toLocaleString('id-ID')} untuk ${target.name}!`);
-    loadDB();
+      LaughDryDatabase.applyLocalDepositSnapshot({
+        ...mutation,
+        balanceAfter: resolvedBalanceAfter,
+      });
+      setCustomers(LaughDryDatabase.getCustomers());
+      LaughDryDatabase.logActivity(
+        auth.currentUser?.uid || currentUser.id,
+        currentUser.name,
+        resolvedRole,
+        'DEPOSIT_TOPUP',
+        `Top up deposit Rp ${amountVal.toLocaleString('id-ID')} untuk ${target.name} (saldo akhir: Rp ${resolvedBalanceAfter.toLocaleString('id-ID')})`
+      );
+
+      setTopUpCustomer(null);
+      setTopUpModalAmount('');
+      onShowToast(`Berhasil Top Up Deposit Rp ${amountVal.toLocaleString('id-ID')} untuk ${target.name}!`);
+      loadDB();
+    } catch (err: any) {
+      console.error('[CustomerManagement] Top up deposit gagal:', err);
+      onShowToast(`❌ Top up deposit gagal: ${err?.message || 'Periksa izin akses atau koneksi internet.'}`);
+    } finally {
+      setIsToppingUp(false);
+    }
   };
 
   const query = customerSearch.toLowerCase().trim();
@@ -364,24 +400,28 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
                         ✏️ Edit Profil
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => setDeleteConfirmCustomer(c)}
-                        className="px-2.5 py-1.5 bg-red-50 hover:bg-red-100 text-red-650 rounded-lg text-[10px] font-bold transition cursor-pointer"
-                      >
-                        🗑️ Hapus
-                      </button>
+                      {canDeleteCustomer && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteConfirmCustomer(c)}
+                          className="px-2.5 py-1.5 bg-red-50 hover:bg-red-100 text-red-650 rounded-lg text-[10px] font-bold transition cursor-pointer"
+                        >
+                          🗑️ Hapus
+                        </button>
+                      )}
 
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTopUpCustomer(c);
-                          setTopUpModalAmount('');
-                        }}
-                        className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-250 rounded-lg text-[10px] font-extrabold transition cursor-pointer"
-                      >
-                        💰 Top Up
-                      </button>
+                      {canManageDeposit && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setTopUpCustomer(c);
+                            setTopUpModalAmount('');
+                          }}
+                          className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-250 rounded-lg text-[10px] font-extrabold transition cursor-pointer"
+                        >
+                          💰 Top Up
+                        </button>
+                      )}
                     </div>
                   </div>
                 </React.Fragment>
@@ -486,7 +526,13 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
               </div>
             </div>
 
-            <div className="pt-3 border-t border-slate-100 grid grid-cols-3 gap-1.5">
+            <div className={`pt-3 border-t border-slate-100 grid gap-1.5 ${
+              1 + (canDeleteCustomer ? 1 : 0) + (canManageDeposit ? 1 : 0) === 3
+                ? 'grid-cols-3'
+                : 1 + (canDeleteCustomer ? 1 : 0) + (canManageDeposit ? 1 : 0) === 2
+                  ? 'grid-cols-2'
+                  : 'grid-cols-1'
+            }`}>
               <button
                 type="button"
                 onClick={() => {
@@ -499,28 +545,32 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
                 ✏️ Edit
               </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  setDeleteConfirmCustomer(selectedMobileCustomer);
-                  setSelectedMobileCustomer(null);
-                }}
-                className="py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-650 border border-rose-250 rounded-xl text-[10px] font-bold text-center cursor-pointer transition"
-              >
-                🗑️ Hapus
-              </button>
+              {canDeleteCustomer && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeleteConfirmCustomer(selectedMobileCustomer);
+                    setSelectedMobileCustomer(null);
+                  }}
+                  className="py-2.5 bg-rose-50 hover:bg-rose-100 text-rose-650 border border-rose-250 rounded-xl text-[10px] font-bold text-center cursor-pointer transition"
+                >
+                  🗑️ Hapus
+                </button>
+              )}
 
-              <button
-                type="button"
-                onClick={() => {
-                  setTopUpCustomer(selectedMobileCustomer);
-                  setTopUpModalAmount('');
-                  setSelectedMobileCustomer(null);
-                }}
-                className="py-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-250 rounded-xl text-[10px] font-extrabold text-center cursor-pointer transition"
-              >
-                💰 Top Up
-              </button>
+              {canManageDeposit && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTopUpCustomer(selectedMobileCustomer);
+                    setTopUpModalAmount('');
+                    setSelectedMobileCustomer(null);
+                  }}
+                  className="py-2.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-250 rounded-xl text-[10px] font-extrabold text-center cursor-pointer transition"
+                >
+                  💰 Top Up
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -656,16 +706,18 @@ export const CustomerManagement: React.FC<CustomerManagementProps> = ({
             <div className="border-t border-slate-100 pt-3 flex gap-2">
               <button
                 type="button"
+                disabled={isToppingUp}
                 onClick={() => setTopUpCustomer(null)}
-                className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 text-slate-705 rounded-xl font-bold text-xs"
+                className="flex-1 py-2 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-705 rounded-xl font-bold text-xs cursor-pointer"
               >
                 Batal
               </button>
               <button
                 type="submit"
-                className="flex-1 py-2 bg-emerald-500 hover:bg-emerald-600 text-slate-950 rounded-xl font-black text-xs"
+                disabled={isToppingUp}
+                className="flex-1 py-2 bg-emerald-500 hover:bg-emerald-600 disabled:opacity-60 disabled:cursor-not-allowed text-slate-950 rounded-xl font-black text-xs cursor-pointer"
               >
-                Proses Top Up
+                {isToppingUp ? 'Memproses...' : 'Proses Top Up'}
               </button>
             </div>
           </form>
